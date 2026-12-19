@@ -1,0 +1,7 @@
+Package: tbb
+Version: 2022.2.0
+Depends: vcpkg-cmake:x64-windows, vcpkg-cmake-config:x64-windows
+Architecture: x64-windows-static
+Multi-Arch: same
+Abi: 1120265298b681fe492f2d8743ff2763863e61349532a1567653347d393e5b69
+Description: Intel's Threading Building Blocks.

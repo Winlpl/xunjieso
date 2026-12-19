@@ -1,0 +1,508 @@
+// SQL/聚合.cpp
+#include "聚合.h"
+
+#include "AST工具.h"
+
+#include "../公共/JSON读取.h"
+
+#include <string>
+#include <unordered_map>
+
+namespace 迅捷搜::SQL {
+
+namespace {
+
+using 公共::JSON类型;
+using 公共::JSON值;
+using AST::取对象;
+using AST::取函数名末段;
+using AST::取函数参数;
+using AST::取位置;
+
+聚合函数 函数名到枚举(std::string_view 名) {
+    if (名 == "count") return 聚合函数::计数;
+    if (名 == "sum") return 聚合函数::求和;
+    if (名 == "avg") return 聚合函数::平均;
+    if (名 == "min") return 聚合函数::最小;
+    if (名 == "max") return 聚合函数::最大;
+    if (名 == "maxlen") return 聚合函数::最大长度;
+    if (名 == "minlen") return 聚合函数::最小长度;
+    if (名 == "maxlenfile") return 聚合函数::最大长度文件;
+    if (名 == "minlenfile") return 聚合函数::最小长度文件;
+    return 聚合函数::无;
+}
+
+// FuncCall 的 args[0] 必须是裸列引用；count(*) 无 args
+bool 取函数目标列(const JSON值 *funcCall, 列类型 &列, std::string &错误) {
+    if (取对象(funcCall, "agg_star") != nullptr) {
+        return true;  // count(*)，目标列保持未知
+    }
+    const JSON值 *args = 取对象(funcCall, "args");
+    if (args == nullptr || args->类型 != JSON类型::数组 || args->数组.empty()) {
+        错误 = "聚合函数缺少参数";
+        return false;
+    }
+    const JSON值 *col = 取对象(&args->数组[0], "ColumnRef");
+    if (col == nullptr) {
+        错误 = "聚合函数只支持直接列引用（表达式/函数参数不支持）";
+        return false;
+    }
+    const JSON值 *fields = 取对象(col, "fields");
+    if (fields == nullptr || fields->类型 != JSON类型::数组 || fields->数组.empty()) {
+        错误 = "聚合函数列名为空";
+        return false;
+    }
+    const JSON值 *名 = 取对象(&fields->数组.back(), "String");
+    const std::string_view 文本 = (名 != nullptr) ? 名->取文本("sval") : std::string_view{};
+    列 = 列名到类型(文本);
+    if (列 == 列类型::未知) {
+        错误 = "聚合函数未知列名: ";
+        错误 += 文本;
+        return false;
+    }
+    return true;
+}
+
+bool 同聚合项(const 聚合项 &a, const 聚合项 &b) {
+    return a.函数 == b.函数 && a.目标列 == b.目标列 && a.目标为星号 == b.目标为星号 &&
+           a.是否DISTINCT == b.是否DISTINCT;
+}
+
+// 旧源 SQL查询:209 `构建输出字段映射`：把 SELECT 项顺序映射成
+// 分组键 / 聚合值 / 普通列。分组键按“表达式同构”绑定，不再按业务词匹配。
+void 构建输出列(const JSON值 *targets, 聚合计划 &输出) {
+    if (targets == nullptr || targets->类型 != JSON类型::数组) {
+        return;
+    }
+    for (const JSON值 &项 : targets->数组) {
+        const JSON值 *res = 取对象(&项, "ResTarget");
+        if (res == nullptr) continue;
+        const JSON值 *val = 取对象(res, "val");
+        if (val == nullptr) continue;
+        const JSON值 *别名 = 取对象(res, "name");
+        const std::string 别名文本 =
+            (别名 != nullptr && 别名->类型 == JSON类型::字符串) ? 别名->字符串 : std::string{};
+
+        // 聚合函数优先：它不能走标量表达式编译。
+        if (const JSON值 *fc = 取对象(val, "FuncCall");
+            fc != nullptr && 函数名到枚举(取函数名末段(fc)) != 聚合函数::无) {
+            聚合项 目标;
+            std::string 临时错误;
+            if (!解析聚合函数项(fc, 目标, 临时错误)) continue;
+            for (std::size_t i = 0; i < 输出.聚合.size(); ++i) {
+                if (!同聚合项(输出.聚合[i], 目标)) continue;
+                聚合输出列 新项;
+                新项.种类 = 聚合输出列种类::聚合;
+                新项.索引 = i;
+                新项.名称 = !别名文本.empty() ? 别名文本 : 输出.聚合[i].别名;
+                新项.列 = 输出.聚合[i].目标列;
+                输出.输出列.push_back(std::move(新项));
+                break;
+            }
+            continue;
+        }
+
+        标量表达式 表达式;
+        std::string 表达式错误;
+        int 表达式位置 = -1;
+        if (!编译标量表达式(*val, 表达式, 表达式错误, 表达式位置)) continue;
+
+        bool 是分组键 = false;
+        for (std::size_t i = 0; i < 输出.分组.size(); ++i) {
+            if (!表达式相同(输出.分组[i].键, 表达式)) continue;
+            聚合输出列 新项;
+            新项.种类 = 聚合输出列种类::分组键;
+            新项.索引 = i;
+            新项.名称 = !别名文本.empty() ? 别名文本 : 输出.分组[i].列名;
+            新项.列 = 输出.分组[i].列;
+            输出.输出列.push_back(std::move(新项));
+            是分组键 = true;
+            break;
+        }
+        if (是分组键) continue;
+
+        // 非分组裸列：聚合查询里仍是可输出的普通列（旧源行为）
+        if (表达式.类型 == 表达式节点类型::列) {
+            聚合输出列 新项;
+            新项.种类 = 聚合输出列种类::普通列;
+            新项.索引 = 0;
+            新项.名称 = !别名文本.empty() ? 别名文本
+                                          : std::string{列类型到列名(表达式.列)};
+            新项.列 = 表达式.列;
+            输出.输出列.push_back(std::move(新项));
+        }
+    }
+    if (输出.输出列.empty()) {
+        for (std::size_t i = 0; i < 输出.分组.size(); ++i) {
+            聚合输出列 新项;
+            新项.种类 = 聚合输出列种类::分组键;
+            新项.索引 = i;
+            新项.名称 = 输出.分组[i].列名;
+            新项.列 = 输出.分组[i].列;
+            输出.输出列.push_back(std::move(新项));
+        }
+        for (std::size_t i = 0; i < 输出.聚合.size(); ++i) {
+            聚合输出列 新项;
+            新项.种类 = 聚合输出列种类::聚合;
+            新项.索引 = i;
+            新项.名称 = 输出.聚合[i].别名.empty() ? 聚合默认列名(输出.聚合[i]) : 输出.聚合[i].别名;
+            新项.列 = (输出.聚合[i].函数 == 聚合函数::最大长度 ||
+                       输出.聚合[i].函数 == 聚合函数::最小长度)
+                          ? 列类型::统计列
+                          : 输出.聚合[i].目标列;
+            输出.输出列.push_back(std::move(新项));
+        }
+    }
+}
+
+}  // namespace
+
+// 旧源 rg_QuChangLiangWenBen（vpkg_SQL编译.cpp:3553-3576）：sval→原文、ival→十进制、
+// boolval→true/false、fval→数值文本。CASE WHEN 的 THEN/ELSE 输出数值/布尔常量时
+// 旧源出 "1"/"true"，仅识别 sval 会输出空串。
+// AST 形态（同 取常量整数）：A_Const → {键: {键: 值}}，也可能裸字符串。
+// 归在聚合侧：CASE 分组键（@分组:大小区间）与 SELECT 投影共用这一份常量文本口径。
+std::string 取常量文本值(const 公共::JSON值 *常量节点) {
+    if (常量节点 == nullptr) return {};
+    auto 数字文本 = [](double 值) {
+        if (值 == static_cast<long long>(值)) {
+            return std::to_string(static_cast<long long>(值));
+        }
+        std::string 文本 = std::to_string(值);
+        文本.erase(文本.find_last_not_of('0') + 1, std::string::npos);
+        if (!文本.empty() && 文本.back() == '.') 文本.pop_back();
+        return 文本;
+    };
+    auto 内层 = [&](const char *键) -> const JSON值 * {
+        const JSON值 *外 = 取对象(常量节点, 键);
+        return (外 != nullptr && 外->类型 == JSON类型::对象) ? 取对象(外, 键) : nullptr;
+    };
+    if (const JSON值 *内 = 内层("sval")) {
+        if (内->类型 == JSON类型::字符串) return 内->字符串;
+    }
+    if (const JSON值 *内 = 内层("ival")) {
+        if (内->类型 == JSON类型::数字) return 数字文本(内->数字);
+    }
+    if (const JSON值 *内 = 内层("boolval")) {
+        if (内->类型 == JSON类型::布尔) return 内->布尔 ? "true" : "false";
+    }
+    if (const JSON值 *内 = 内层("fval")) {
+        if (内->类型 == JSON类型::字符串 && !内->字符串.empty()) {
+            return 数字文本(std::strtod(内->字符串.c_str(), nullptr));
+        }
+    }
+    // 裸字符串形态（sval 直接是字符串）
+    const JSON值 *sv = 取对象(常量节点, "sval");
+    if (sv != nullptr && sv->类型 == JSON类型::字符串) return sv->字符串;
+    return {};
+}
+
+// 供查询计划层识别 ORDER BY 聚合函数
+聚合函数 函数名到聚合函数(std::string_view 名) { return 函数名到枚举(名); }
+
+
+bool 解析聚合函数项(const 公共::JSON值 *funcCall, 聚合项 &输出, std::string &错误) {
+    if (funcCall == nullptr) {
+        错误 = "聚合函数节点为空";
+        return false;
+    }
+    输出 = 聚合项{};
+    输出.函数 = 函数名到枚举(取函数名末段(funcCall));
+    if (输出.函数 == 聚合函数::无) {
+        错误 = "不是聚合函数: " + std::string{取函数名末段(funcCall)};
+        return false;
+    }
+    if (!取函数目标列(funcCall, 输出.目标列, 错误)) return false;
+    if ((输出.函数 == 聚合函数::最大长度 || 输出.函数 == 聚合函数::最小长度 ||
+         输出.函数 == 聚合函数::最大长度文件 || 输出.函数 == 聚合函数::最小长度文件) &&
+        !是否文本列(输出.目标列)) {
+        错误 = "MAXLEN/MINLEN 只接受文本列";
+        return false;
+    }
+    输出.目标为星号 = 取对象(funcCall, "agg_star") != nullptr;
+    输出.是否DISTINCT = 取对象(funcCall, "agg_distinct") != nullptr;
+    输出.位置 = 取位置(funcCall);
+    输出.别名 = std::string{取函数名末段(funcCall)};
+    return true;
+}
+
+namespace {
+
+int 绑定一个HAVING聚合(const 聚合项 &项, 聚合计划 &输出) {
+    for (std::size_t i = 0; i < 输出.聚合.size(); ++i) {
+        if (同聚合项(输出.聚合[i], 项)) return static_cast<int>(i);
+    }
+    输出.聚合.push_back(项);
+    return static_cast<int>(输出.聚合.size()) - 1;
+}
+
+// HAVING 谓词树里的聚合叶子统一绑定到 聚合[] 下标；不在 SELECT 的聚合会被追加，
+// 保证执行期每个 HAVING 聚合都有累加器。
+void 绑定HAVING聚合(谓词 &条件, 聚合计划 &输出) {
+    if (条件.是聚合) 条件.聚合索引 = 绑定一个HAVING聚合(条件.聚合, 输出);
+    if (条件.右是聚合) 条件.右聚合索引 = 绑定一个HAVING聚合(条件.右聚合, 输出);
+    if (条件.子条件 != nullptr) 绑定HAVING聚合(*条件.子条件, 输出);
+    for (谓词 &子 : 条件.子) 绑定HAVING聚合(子, 输出);
+}
+
+// GROUP BY 的输出列别名：只对裸单段列名生效；多段名按真实列处理，避免把
+// table.column 误当别名。值保留 AST 指针，解析期间不复制表达式树。
+struct 输出别名项 {
+    const JSON值 *值 = nullptr;
+    bool 是聚合 = false;
+};
+
+bool 取单段列名(const JSON值 &项, std::string &名) {
+    const JSON值 *列 = 取对象(&项, "ColumnRef");
+    if (列 == nullptr) return false;
+    const JSON值 *字段 = 取对象(列, "fields");
+    if (字段 == nullptr || 字段->类型 != JSON类型::数组 || 字段->数组.size() != 1) {
+        return false;
+    }
+    const JSON值 *串 = 取对象(&字段->数组[0], "String");
+    if (串 == nullptr) return false;
+    const std::string_view 文本 = 串->取文本("sval");
+    if (文本.empty()) return false;
+    名.assign(文本);
+    return true;
+}
+
+std::unordered_map<std::string, 输出别名项> 收集输出别名(const JSON值 *select) {
+    std::unordered_map<std::string, 输出别名项> 别名;
+    const JSON值 *targets = 取对象(select, "targetList");
+    if (targets == nullptr || targets->类型 != JSON类型::数组) return 别名;
+    for (const JSON值 &项 : targets->数组) {
+        const JSON值 *res = 取对象(&项, "ResTarget");
+        if (res == nullptr) continue;
+        const JSON值 *名 = 取对象(res, "name");
+        const JSON值 *值 = 取对象(res, "val");
+        if (名 == nullptr || 名->类型 != JSON类型::字符串 || 名->字符串.empty() ||
+            值 == nullptr) {
+            continue;
+        }
+        bool 是聚合 = false;
+        if (const JSON值 *函数 = 取对象(值, "FuncCall"); 函数 != nullptr) {
+            是聚合 = 函数名到枚举(取函数名末段(函数)) != 聚合函数::无;
+        }
+        别名.emplace(名->字符串, 输出别名项{值, 是聚合});
+    }
+    return 别名;
+}
+
+}  // namespace
+
+bool 解析聚合_自AST(const 公共::JSON值 &AST根, 聚合计划 &输出, std::string &错误,
+                    int &错误字节位置) {
+    输出 = 聚合计划{};
+    错误.clear();
+    错误字节位置 = -1;
+
+    const JSON值 *stmts = 取对象(&AST根, "stmts");
+    if (stmts == nullptr || stmts->类型 != JSON类型::数组 || stmts->数组.empty()) {
+        错误 = "SQL 无可执行语句";
+        return false;
+    }
+    const JSON值 *select = 取对象(取对象(&stmts->数组[0], "stmt"), "SelectStmt");
+    if (select == nullptr) {
+        错误 = "只支持 SELECT 查询";
+        return false;
+    }
+
+    // SELECT DISTINCT：distinctClause 存在（形如 [{}]）
+    if (const JSON值 *distinct = 取对象(select, "distinctClause")) {
+        if (distinct->类型 == JSON类型::数组) {
+            输出.是否DISTINCT = true;
+        }
+    }
+
+    // GROUP BY：列、标量函数、CASE 全部编译成同一棵表达式树。
+    // 引擎不再按“首字母/大小区间”这类业务词分支；宿主拼什么 SQL 就求值什么。
+    // 裸单段列名先按真实列解析，未命中再查 SELECT 输出别名（PostgreSQL 输入列优先）。
+    const std::unordered_map<std::string, 输出别名项> 输出别名 = 收集输出别名(select);
+    if (const JSON值 *groups = 取对象(select, "groupClause")) {
+        if (groups->类型 == JSON类型::数组) {
+            for (const JSON值 &项 : groups->数组) {
+                分组项 新项;
+                标量表达式 键;
+                std::string 表达式错误;
+                int 表达式位置 = -1;
+                const JSON值 *待编译 = &项;
+                std::string 裸列名;
+                if (取单段列名(项, 裸列名) && 列名到类型(裸列名) == 列类型::未知) {
+                    const auto 别名 = 输出别名.find(裸列名);
+                    if (别名 == 输出别名.end()) {
+                        错误 = "GROUP BY 未知列或别名: " + 裸列名;
+                        错误字节位置 = 取位置(&项);
+                        return false;
+                    }
+                    if (别名->second.是聚合) {
+                        错误 = "GROUP BY 不能引用聚合函数别名: " + 裸列名;
+                        错误字节位置 = 取位置(&项);
+                        return false;
+                    }
+                    待编译 = 别名->second.值;
+                }
+                if (!编译标量表达式(*待编译, 键, 表达式错误, 表达式位置)) {
+                    错误 = "GROUP BY " + 表达式错误;
+                    错误字节位置 = 表达式位置;
+                    return false;
+                }
+                新项.键 = std::move(键);
+                新项.列名 = 表达式列名(新项.键);
+                // 派生执行期快路径标签：裸列 / MD5(列) / DATE_TRUNC(单位,列)。
+                if (新项.键.类型 == 表达式节点类型::列) {
+                    新项.列 = 新项.键.列;
+                } else if (新项.键.类型 == 表达式节点类型::函数) {
+                    if (新项.键.函数 == 标量函数::MD5 && !新项.键.参数.empty() &&
+                        新项.键.参数[0].类型 == 表达式节点类型::列) {
+                        新项.函数 = 分组函数::MD5;
+                        新项.列 = 新项.键.参数[0].列;
+                    } else if (新项.键.函数 == 标量函数::日期截断 && !新项.键.参数.empty() &&
+                               新项.键.参数[0].类型 == 表达式节点类型::列) {
+                        新项.函数 = 分组函数::DATE_TRUNC;
+                        新项.列 = 新项.键.参数[0].列;
+                        新项.单位 = static_cast<时间截断单位>(新项.键.参数1);
+                    }
+                }
+                输出.分组.push_back(std::move(新项));
+            }
+        }
+        输出.是否聚合查询 = !输出.分组.empty();
+    }
+
+    // 聚合函数：只从 targetList 里认，HAVING/ORDER BY 里的聚合引用另行处理
+    if (const JSON值 *targets = 取对象(select, "targetList")) {
+        if (targets->类型 == JSON类型::数组) {
+            for (const JSON值 &项 : targets->数组) {
+                const JSON值 *res = 取对象(&项, "ResTarget");
+                if (res == nullptr) continue;
+                const JSON值 *val = 取对象(res, "val");
+                const JSON值 *funcCall = 取对象(val, "FuncCall");
+                if (funcCall == nullptr) continue;
+
+                const 聚合函数 函数 = 函数名到枚举(取函数名末段(funcCall));
+                if (函数 == 聚合函数::无) {
+                    continue;  // 非聚合函数（如其他标量函数）不在此处处理
+                }
+
+                聚合项 新项;
+                新项.函数 = 函数;
+                if (!取函数目标列(funcCall, 新项.目标列, 错误)) {
+                    错误字节位置 = 取位置(funcCall);
+                    return false;
+                }
+                新项.目标为星号 = 取对象(funcCall, "agg_star") != nullptr;
+                新项.是否DISTINCT = 取对象(funcCall, "agg_distinct") != nullptr;
+                新项.位置 = 取位置(funcCall);
+                const JSON值 *别名 = 取对象(res, "name");
+                新项.别名 = (别名 != nullptr && 别名->类型 == JSON类型::字符串)
+                                ? 别名->字符串
+                                : std::string{取函数名末段(funcCall)};
+                输出.聚合.push_back(std::move(新项));
+            }
+        }
+        输出.是否聚合查询 = 输出.是否聚合查询 || !输出.聚合.empty();
+    }
+
+    // ORDER BY 里的聚合若不在 SELECT（@分组:大小区间 默认的 MIN(Size) ASC），补进 聚合[]：
+    // 排序执行按 聚合[] 找累加器/组字段，缺项时所有组取同一个回退值 → 组序退化成
+    // 候选出现序（五档乱序）。PostgreSQL 允许只出现在 ORDER BY 的聚合，口径同 HAVING。
+    if (输出.是否聚合查询) {
+        const JSON值 *sorts = 取对象(select, "sortClause");
+        if (sorts != nullptr && sorts->类型 == JSON类型::数组) {
+            for (const JSON值 &项 : sorts->数组) {
+                const JSON值 *sortBy = 取对象(&项, "SortBy");
+                const JSON值 *node = 取对象(sortBy, "node");
+                const JSON值 *fc = (node != nullptr) ? 取对象(node, "FuncCall") : nullptr;
+                if (fc == nullptr) continue;
+                const 聚合函数 函数 = 函数名到枚举(取函数名末段(fc));
+                if (函数 == 聚合函数::无) continue;
+                聚合项 目标;
+                目标.函数 = 函数;
+                std::string 临时错误;
+                if (!取函数目标列(fc, 目标.目标列, 临时错误)) continue;
+                目标.目标为星号 = 取对象(fc, "agg_star") != nullptr;
+                目标.是否DISTINCT = 取对象(fc, "agg_distinct") != nullptr;
+                bool 已有 = false;
+                for (const 聚合项 &项2 : 输出.聚合) {
+                    if (同聚合项(项2, 目标)) { 已有 = true; break; }
+                }
+                if (已有) continue;
+                目标.位置 = 取位置(fc);
+                目标.别名 = std::string{取函数名末段(fc)};
+                输出.聚合.push_back(std::move(目标));
+            }
+        }
+    }
+
+    // P2-36：ORDER BY 聚合值但 SELECT/GROUP BY 均没有聚合（纯标量查询）→ Postgres 报错。
+    if (!输出.是否聚合查询) {
+        const JSON值 *sorts = 取对象(select, "sortClause");
+        if (sorts != nullptr && sorts->类型 == JSON类型::数组) {
+            for (const JSON值 &项 : sorts->数组) {
+                const JSON值 *sortBy = 取对象(&项, "SortBy");
+                const JSON值 *node = 取对象(sortBy, "node");
+                const JSON值 *fc = 取对象(node, "FuncCall");
+                if (fc != nullptr && 函数名到枚举(取函数名末段(fc)) != 聚合函数::无) {
+                    错误 = "ORDER BY 聚合函数必须配合 GROUP BY 或 SELECT 聚合";
+                    错误字节位置 = 取位置(node);
+                    return false;
+                }
+            }
+        }
+    }
+
+    // SELECT 输出列顺序（分组键列/聚合列）
+    构建输出列(取对象(select, "targetList"), 输出);
+
+    // 聚合但无 GROUP BY 且无聚合函数引用 → 不设为聚合查询（纯标量 SELECT）
+    if (!输出.是否聚合查询 && 输出.是否DISTINCT) {
+        // DISTINCT 不需要分组，走结果集去重
+    }
+
+    // HAVING：复用 WHERE 谓词树（与/或/非/比较/函数/CAST），比较操作数可为聚合。
+    if (const JSON值 *having = 取对象(select, "havingClause")) {
+        std::string 条件错误;
+        int 条件位置 = -1;
+        auto 条件 = 编译HAVING节点(*having, 条件错误, 条件位置);
+        if (!条件) {
+            错误 = "HAVING 不支持: " + 条件错误;
+            错误字节位置 = 条件位置 >= 0 ? 条件位置 : 取位置(having);
+            return false;
+        }
+        绑定HAVING聚合(*条件, 输出);
+        输出.HAVING = std::shared_ptr<谓词>(std::move(条件));
+        输出.是否聚合查询 = true;
+    }
+    return true;
+}
+
+bool 解析聚合(std::string_view ASTJSON, 聚合计划 &输出, std::string &错误, int &错误字节位置) {
+    公共::JSON值 根;
+    std::string JSON错误;
+    if (!公共::解析JSON(ASTJSON, 根, JSON错误)) {
+        输出 = 聚合计划{};
+        错误 = "PG AST JSON 解析失败: ";
+        错误 += JSON错误;
+        错误字节位置 = -1;
+        return false;
+    }
+    return 解析聚合_自AST(根, 输出, 错误, 错误字节位置);
+}
+
+std::string 聚合默认列名(const 聚合项 &项) {
+    switch (项.函数) {
+        case 聚合函数::计数: return "count";
+        case 聚合函数::求和: return "sum";
+        case 聚合函数::平均: return "avg";
+        case 聚合函数::最小: return "min";
+        case 聚合函数::最大: return "max";
+        case 聚合函数::最大长度: return "maxlen";
+        case 聚合函数::最小长度: return "minlen";
+        case 聚合函数::最大长度文件: return "maxlenfile";
+        case 聚合函数::最小长度文件: return "minlenfile";
+        default: return "";
+    }
+}
+
+}  // namespace 迅捷搜::SQL

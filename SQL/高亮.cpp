@@ -1,0 +1,66 @@
+// SQL/高亮.cpp
+#include "高亮.h"
+
+namespace 迅捷搜::SQL {
+
+namespace {
+
+void 收集片段(const 谓词 &节点, std::string_view 文本, std::vector<匹配::匹配区间> &出) {
+    switch (节点.类型) {
+        case 谓词类型::与:
+        case 谓词类型::或:
+            for (const 谓词 &子 : 节点.子) {
+                收集片段(子, 文本, 出);
+            }
+            return;
+        case 谓词类型::非:
+            if (!节点.子.empty()) {
+                收集片段(节点.子[0], 文本, 出);
+            }
+            return;
+        case 谓词类型::比较:
+            if (节点.运算 == 比较运算::模糊匹配 ||
+                节点.运算 == 比较运算::模糊匹配不区分大小写) {
+                const std::uint32_t 掩码 =
+                    (节点.运算 == 比较运算::模糊匹配) ? LIKE掩码 : ILIKE掩码;
+                auto 片段 = 模式高亮片段(文本, 节点.常量.文本, 掩码);
+                出.insert(出.end(), 片段.begin(), 片段.end());
+            }
+            return;
+        default:
+            return;
+    }
+}
+
+}  // namespace
+
+std::vector<匹配::匹配区间> 模式高亮片段(std::string_view 文本UTF8, std::string_view 模式UTF8,
+                                        std::uint32_t 掩码) {
+    if (文本UTF8.empty() || 模式UTF8.empty()) {
+        return {};
+    }
+    // PG 的 % / _ 与通配内核的 * / ? 是同一语义的两种记号，这里统一成后者
+    std::string 转换;
+    转换.reserve(模式UTF8.size());
+    bool 有换 = false;
+    for (const char 字符 : 模式UTF8) {
+        if (字符 == '%') {
+            转换.push_back('*');
+            有换 = true;
+        } else if (字符 == '_') {
+            转换.push_back('?');
+            有换 = true;
+        } else {
+            转换.push_back(字符);
+        }
+    }
+    return 匹配::通配匹配(文本UTF8, 有换 ? std::string_view{转换} : 模式UTF8, 掩码).片段;
+}
+
+std::vector<匹配::匹配区间> 条件高亮片段(const 谓词 &条件, std::string_view 文本UTF8) {
+    std::vector<匹配::匹配区间> 出;
+    收集片段(条件, 文本UTF8, 出);
+    return 出;
+}
+
+}  // namespace 迅捷搜::SQL

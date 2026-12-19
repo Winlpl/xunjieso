@@ -1,0 +1,400 @@
+// 查询/文本高亮.cpp
+// 旧源：搜索查询:2056-2091（高亮_正则）、:2093-2304（高亮_SQL）、:1958-2613（通配高亮族）。
+// 与查询端同口径的三条（改之前先读被搬走函数上的旧源注释）：
+//   ① 正则忽略大小写跟随搜索设置，主文件名/扩展名目标先切片再匹配、区间回填起点；
+//   ② SQL 只认单引号字面量，紧邻关键字决定 LIKE/正则/普通；无字面量 → 空高亮；
+//   ③ 通配先 /→\\ 归一，含未引号反斜杠时拆目录/文件名两段各自提取，取首个命中的或组。
+#include "../匹配/条件匹配器.h"
+#include "../匹配/正则引擎.h"
+#include "../匹配/通配内核.h"
+#include "../SQL/高亮.h"
+#include "多重搜索解析.h"
+#include "文本高亮.h"
+#include "../平台/平台.h"
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace 迅捷搜::查询 {
+namespace {
+
+bool SQL标识符字节(char 字符) {
+    return (字符 >= 'a' && 字符 <= 'z') || (字符 >= 'A' && 字符 <= 'Z') ||
+           (字符 >= '0' && 字符 <= '9') || 字符 == '_';
+}
+
+// 旧源 文本比较(..., 假)：只折 ASCII 大小写的等词判定
+bool SQL词相等(std::string_view 词, std::string_view 目标) {
+    if (词.size() != 目标.size()) return false;
+    for (std::size_t i = 0; i < 词.size(); ++i) {
+        char 甲 = 词[i];
+        char 乙 = 目标[i];
+        if (甲 >= 'A' && 甲 <= 'Z') 甲 = static_cast<char>(甲 - 'A' + 'a');
+        if (乙 >= 'A' && 乙 <= 'Z') 乙 = static_cast<char>(乙 - 'A' + 'a');
+        if (甲 != 乙) return false;
+    }
+    return true;
+}
+
+// 旧源 文本条件匹配器（匹配算法:27-1290）在高亮侧的同一口径：
+// 搜索词没有 * ? 时自动前后加星；按设置的「或/且」拆组，双引号内不拆；
+// 命中后收集真实文本区间。此前直接拿原始搜索词喂 通配匹配，裸词会被当成整串精确匹配，
+// 于是能搜到的文件反而一个高亮片段都拿不到（GetMatchKeywords 的根因）。
+std::vector<std::string_view> 拆分高亮段(std::string_view 表达式, char 分隔符) {
+    std::vector<std::string_view> 段;
+    std::size_t 起 = 0;
+    bool 引号中 = false;
+    for (std::size_t i = 0; i < 表达式.size(); ++i) {
+        const char 字符 = 表达式[i];
+        if (字符 == '"') {
+            引号中 = !引号中;
+            continue;
+        }
+        if (!引号中 && 字符 == 分隔符) {
+            段.push_back(表达式.substr(起, i - 起));
+            起 = i + 1;
+        }
+    }
+    段.push_back(表达式.substr(起));
+    return 段;
+}
+
+std::string_view 去高亮引号(std::string_view 段) {
+    while (!段.empty() && 段.front() == '"') 段.remove_prefix(1);
+    while (!段.empty() && 段.back() == '"') 段.remove_suffix(1);
+    return 段;
+}
+
+std::string_view 裁高亮空白(std::string_view 段, bool 删首尾空) {
+    if (!删首尾空) return 段;
+    static const std::string_view 全角空格 = "\xE3\x80\x80";
+    auto 是空白 = [](std::string_view 文本, std::size_t 位, std::size_t& 步) {
+        const char 字符 = 文本[位];
+        if (字符 == ' ' || 字符 == '\t' || 字符 == '\r' || 字符 == '\n') {
+            步 = 1;
+            return true;
+        }
+        if (位 + 3 <= 文本.size() && 文本.substr(位, 3) == 全角空格) {
+            步 = 3;
+            return true;
+        }
+        步 = 0;
+        return false;
+    };
+    for (std::size_t 步 = 0; !段.empty() && 是空白(段, 0, 步); 段.remove_prefix(步)) {
+    }
+    while (!段.empty()) {
+        if (段.size() >= 3 && 段.substr(段.size() - 3) == 全角空格) {
+            段.remove_suffix(3);
+            continue;
+        }
+        const char 字符 = 段.back();
+        if (字符 == ' ' || 字符 == '\t' || 字符 == '\r' || 字符 == '\n') {
+            段.remove_suffix(1);
+            continue;
+        }
+        break;
+    }
+    return 段;
+}
+
+// 旧源 通配符_单表达式高亮 把命中表达式按 * 拆成若干字面段，逐段在文本里找命中位置
+// （等价于每段都按「包含」口径匹配）。这里无条件前后补 *：已带 * 也只会被内核折叠，
+// 之前「无 * 且无 ?」才补星会让 a?c 这类模式退化成整串相等，能搜到却拿不到高亮。
+std::string 构造高亮模式(std::string_view 词) {
+    std::string 模式;
+    模式.reserve(词.size() + 2);
+    模式.push_back('*');
+    模式.append(词.data(), 词.size());
+    模式.push_back('*');
+    return 模式;
+}
+
+// 旧源 搜索查询:1958-1960：/ 先替换为 \ 再提取，否则带 / 的搜索词能搜到但高亮取不到。
+// 跨平台：Windows 形路径统一成 '\'；POSIX 原生路径统一成 '/'，文件名里的 '\' 保持字面量。
+std::string 斜杠归一(std::string_view 表达式) {
+    std::string 归一(表达式);
+    const char 规范分隔符 = 迅捷搜::平台::是Windows形路径(表达式) ? '\\'
+                                                                : 迅捷搜::平台::路径分隔符();
+    for (auto& 字符 : 归一) {
+        if (字符 != 规范分隔符 && 迅捷搜::平台::是路径分隔符(表达式, 字符)) {
+            字符 = 规范分隔符;
+        }
+    }
+    return 归一;
+}
+
+std::size_t 最后未引号路径分隔符(std::string_view 表达式) {
+    std::size_t 位置 = std::string_view::npos;
+    bool 引号中 = false;
+    for (std::size_t i = 0; i < 表达式.size(); ++i) {
+        if (表达式[i] == '"') {
+            引号中 = !引号中;
+        } else if (!引号中 && 迅捷搜::平台::是路径分隔符(表达式, 表达式[i])) {
+            位置 = i;
+        }
+    }
+    return 位置;
+}
+
+// 旧源 搜索查询:2569-2613 取比对文本：先取最后一个路径分隔符之后的名称，
+// 再按 主文件名=最后一个 . 之前 / 扩展名=. 之后（不含 .）切。
+std::string_view 目标切片(std::string_view 文本, std::size_t& 起点,
+                         迅捷搜::查询::匹配目标类型 目标) {
+    起点 = 0;
+    if (文本.empty()) return {};
+    std::size_t 名称起 = 0;
+    for (std::size_t i = 0; i < 文本.size(); ++i) {
+        if (迅捷搜::平台::是路径分隔符(文本, 文本[i])) 名称起 = i + 1;
+    }
+    std::size_t 点位置 = std::string_view::npos;
+    for (std::size_t i = 名称起; i < 文本.size(); ++i) {
+        if (文本[i] == '.') 点位置 = i;
+    }
+    if (目标 == 迅捷搜::查询::匹配目标类型::主文件名) {
+        起点 = 名称起;
+        if (点位置 == std::string_view::npos) return 文本.substr(名称起);
+        return 文本.substr(名称起, 点位置 - 名称起);
+    }
+    if (点位置 == std::string_view::npos) return {};
+    起点 = 点位置 + 1;
+    return 文本.substr(点位置 + 1);
+}
+
+// 旧源 通配符_单表达式高亮：英文缩写位必须按本行文本收口（搜索端 条件数组_是否匹配
+// 只在 .lnk/.exe/.rar/.zip/.7z 上开放缩写），否则非白名单后缀会被高亮点出搜索没吃到的片段。
+bool 追加模式命中(std::string_view 文本, std::string_view 词段, std::uint32_t 掩码,
+                  std::vector<迅捷搜::匹配::匹配区间>& 输出, std::size_t 偏移) {
+    const std::string_view 净词 = 去高亮引号(词段);
+    if (净词.empty()) return false;
+    std::uint32_t 有效掩码 = 掩码;
+    if ((有效掩码 & 迅捷搜::匹配::掩码_英文缩写) != 0 &&
+        !迅捷搜::匹配::是否启用英文缩写搜索(文本)) {
+        有效掩码 &= ~迅捷搜::匹配::掩码_英文缩写;
+    }
+    const auto 结果 = 迅捷搜::匹配::通配匹配(文本, 构造高亮模式(净词), 有效掩码);
+    if (!结果.命中) return false;
+    for (const auto& 项 : 结果.片段) {
+        if (项.长度 == 0) continue;
+        迅捷搜::匹配::匹配区间 区间 = 项;
+        区间.起点 += 偏移;
+        输出.push_back(区间);
+    }
+    return true;
+}
+
+// 一个或组内全部 AND 词都命中才算该组命中；与搜索同一口径，取首个命中的或组。
+std::vector<迅捷搜::匹配::匹配区间> 通配单表达式高亮(
+    std::string_view 文本, std::string_view 表达式, char 或符号, char 且符号,
+    bool 删首尾空, std::uint32_t 掩码, std::size_t 偏移 = 0) {
+    std::vector<迅捷搜::匹配::匹配区间> 片段;
+    if (文本.empty() || 表达式.empty()) return 片段;
+    for (const std::string_view 或段 : 拆分高亮段(表达式, 或符号)) {
+        std::vector<迅捷搜::匹配::匹配区间> 本组片段;
+        bool 本组命中 = true;
+        std::size_t 项数 = 0;
+        for (const std::string_view 原且段 : 拆分高亮段(或段, 且符号)) {
+            const std::string_view 且段 = 裁高亮空白(去高亮引号(原且段), 删首尾空);
+            if (且段.empty()) continue;
+            ++项数;
+            if (!追加模式命中(文本, 且段, 掩码, 本组片段, 偏移)) {
+                本组命中 = false;
+                break;
+            }
+        }
+        if (本组命中 && 项数 != 0) {
+            return 本组片段;
+        }
+    }
+    return 片段;
+}
+
+}  // namespace
+
+// 旧源 搜索查询:2056-2091 高亮_正则：
+//   ① 区分大小写按搜索端设置（默认不分大小写）+ 多重搜索阶段按 匹配目标 先切片；
+//   ② 切片后区间相对切片文本，返回给界面时要回填切片起点；
+//   ③ 循环匹配取组 0，空匹配不入高亮。
+std::vector<迅捷搜::匹配::匹配区间> 正则高亮片段(
+    std::string_view 文本, std::string_view 表达式, bool 忽略大小写,
+    迅捷搜::查询::匹配目标类型 目标) {
+    std::vector<迅捷搜::匹配::匹配区间> 片段;
+    if (表达式.empty()) return 片段;
+    std::string_view 比对 = 文本;
+    std::size_t 文本起点 = 0;
+    if (目标 == 迅捷搜::查询::匹配目标类型::主文件名 ||
+        目标 == 迅捷搜::查询::匹配目标类型::扩展名) {
+        比对 = 目标切片(文本, 文本起点, 目标);
+    }
+    if (比对.empty()) return 片段;
+    迅捷搜::匹配::正则引擎 引擎;
+    std::uint32_t 选项 = 迅捷搜::匹配::正则选项_启用UTF模式;
+    if (忽略大小写) 选项 |= 迅捷搜::匹配::正则选项_忽略大小写;
+    if (!引擎.创建(表达式, 选项)) return 片段;
+    迅捷搜::匹配::正则搜索结果 结果;
+    结果.创建(引擎.原生());
+    std::size_t 扫描 = 0;
+    while (扫描 <= 比对.size()) {
+        const int 匹配组 = 引擎.匹配(比对, 扫描, 迅捷搜::匹配::正则匹配选项_禁用UTF检查, &结果);
+        if (匹配组 < 0) break;
+        const std::size_t 起点 = 结果.取开始位置(0);
+        const std::size_t 终点 = 结果.取结束位置(0);
+        if (终点 > 起点 && 起点 < 比对.size() && 终点 <= 比对.size()) {
+            片段.push_back({文本起点 + 起点, 终点 - 起点});
+        }
+        扫描 = 终点 > 扫描 ? 终点 : 扫描 + 1;
+    }
+    return 片段;
+}
+
+// 旧源 搜索查询:2093-2304 高亮_SQL 的 1:1 复刻：
+//   只认单引号字符串字面量（'' 转义）；-- 行注释、/* */ 块注释按空白跳过；
+//   字面量紧邻的前一个「词」判定模式：LIKE/ILIKE/~~/~~* → 按 % _ 当通配片段，
+//   ~/~* → 正则，其余（= / IN / 函数参数等）→ 字面量按出现即高亮。
+//   **SQL 里没有字面量 → 空高亮**；旧实现这里兜底「整串文本一个区间」，
+//   导致 ModTime 这类无字面量命中的 SQL 把每一行整列点亮（GetMatchKeywords 误报的根因）。
+std::vector<迅捷搜::匹配::匹配区间> 提取SQL高亮(std::string_view 文本, std::string_view SQL) {
+    std::vector<迅捷搜::匹配::匹配区间> 片段;
+    if (文本.empty() || SQL.empty()) return 片段;
+    std::string 当前词;              // 紧邻字面量之前的关键字/操作符
+    bool 正在累积单词 = false;       // 区分 LIKE 与 ABCLIKE 这类连写
+    const std::size_t 长度 = SQL.size();
+    std::size_t i = 0;
+    while (i < 长度) {
+        const char 字符 = SQL[i];
+        if (字符 == '-' && i + 1 < 长度 && SQL[i + 1] == '-') {  // 行注释：视同空白
+            i += 2;
+            while (i < 长度 && SQL[i] != '\n' && SQL[i] != '\r') ++i;
+            正在累积单词 = false;
+            continue;
+        }
+        if (字符 == '/' && i + 1 < 长度 && SQL[i + 1] == '*') {  // 块注释：视同空白
+            i += 2;
+            while (i + 1 < 长度 && !(SQL[i] == '*' && SQL[i + 1] == '/')) ++i;
+            i = (i + 1 < 长度) ? i + 2 : 长度;
+            正在累积单词 = false;
+            continue;
+        }
+        if (字符 == '\'') {  // 字符串字面量：依据前面的关键字/操作符决定高亮方式
+            int 模式类型 = 0;  // 0=普通字面量，1=LIKE/ILIKE，2=正则
+            bool 是ILIKE = false;
+            if (SQL词相等(当前词, "~") || SQL词相等(当前词, "~*")) {
+                模式类型 = 2;
+            } else if (SQL词相等(当前词, "~~") || SQL词相等(当前词, "~~*") ||
+                       SQL词相等(当前词, "LIKE") || SQL词相等(当前词, "ILIKE")) {
+                模式类型 = 1;
+                是ILIKE = SQL词相等(当前词, "ILIKE") || SQL词相等(当前词, "~~*");
+            }
+            ++i;
+            std::string 字面量;
+            字面量.reserve(64);
+            while (i < 长度) {
+                if (SQL[i] != '\'') {
+                    字面量.push_back(SQL[i]);
+                    ++i;
+                    continue;
+                }
+                if (i + 1 < 长度 && SQL[i + 1] == '\'') {  // '' 转义
+                    字面量.push_back('\'');
+                    i += 2;
+                    continue;
+                }
+                ++i;  // 越过结束引号
+                break;
+            }
+            if (模式类型 == 2 && !字面量.empty()) {
+                // 与 SQL 编译端同源：~ 恒区分大小写、~* 恒忽略大小写（不跟随全局设置）
+                const bool 忽略大小写 = SQL词相等(当前词, "~*");
+                const auto 命中 = 正则高亮片段(文本, 字面量, 忽略大小写);
+                for (const auto& 项 : 命中) 片段.push_back(项);
+            } else if (模式类型 == 1 && !字面量.empty()) {
+                const auto 命中 = 迅捷搜::SQL::模式高亮片段(
+                    文本, 字面量, 是ILIKE ? 迅捷搜::SQL::ILIKE掩码 : 迅捷搜::SQL::LIKE掩码);
+                for (const auto& 项 : 命中) 片段.push_back(项);
+            } else if (模式类型 == 0 && !字面量.empty()) {
+                // 普通字面量：旧源 匹配高亮文本 对无通配片段即「出现即高亮」，
+                // 与通配高亮的裸词口径一致（前后加星取命中区间）。
+                std::string 模式文本;
+                模式文本.reserve(字面量.size() + 2);
+                模式文本.push_back('*');
+                模式文本 += 字面量;
+                模式文本.push_back('*');
+                const auto 命中 = 迅捷搜::匹配::通配匹配(文本, 模式文本,
+                                                      迅捷搜::SQL::LIKE掩码);
+                for (const auto& 项 : 命中.片段) 片段.push_back(项);
+            }
+            当前词.clear();
+            正在累积单词 = false;
+            continue;
+        }
+        if (字符 == '~') {  // 正则/LIKE 操作符首字符
+            if (!正在累积单词 && !当前词.empty() && 当前词.front() == '~') {
+                当前词.push_back(字符);  // 连写操作符 ~~ ~~* ~*
+            } else {
+                当前词 = "~";
+            }
+            正在累积单词 = false;
+            ++i;
+            continue;
+        }
+        if (字符 == '*' && !正在累积单词 && !当前词.empty() && 当前词.front() == '~') {
+            当前词.push_back(字符);  // 操作符尾部的 *
+            ++i;
+            continue;
+        }
+        if (SQL标识符字节(字符)) {  // 标识符/关键字字符（LIKE/ILIKE 等）
+            if (!正在累积单词) 当前词.clear();
+            当前词.push_back(字符);
+            正在累积单词 = true;
+            ++i;
+            continue;
+        }
+        if (字符 == ' ' || 字符 == '\t' || 字符 == '\r' || 字符 == '\n') {
+            正在累积单词 = false;  // 空白保留当前词（关键字与字面量之间可有空白）
+            ++i;
+            continue;
+        }
+        当前词.clear();  // 其他符号(= < ( ) , ; 等)：当前词作废
+        正在累积单词 = false;
+        ++i;
+    }
+    return 片段;
+}
+
+std::vector<迅捷搜::匹配::匹配区间> 通配高亮片段(
+    std::string_view 文本, std::string_view 表达式, char 或符号, char 且符号,
+    bool 删首尾空, std::uint32_t 掩码,
+    迅捷搜::查询::匹配目标类型 目标) {
+    if (文本.empty() || 表达式.empty()) return {};
+    // 旧源 搜索查询:1964：先 /→\ 归一（与查询参数初始化同口径）。
+    const std::string 归一 = 斜杠归一(表达式);
+    if (目标 == 迅捷搜::查询::匹配目标类型::主文件名 ||
+        目标 == 迅捷搜::查询::匹配目标类型::扩展名) {
+        // 该目标下搜索词本就只吃名称：切出那一段后整条表达式只对它提取，不再拆段。
+        std::size_t 起点 = 0;
+        const std::string_view 比对 = 目标切片(文本, 起点, 目标);
+        return 通配单表达式高亮(比对, 归一, 或符号, 且符号, 删首尾空, 掩码, 起点);
+    }
+    // 旧源 :1972-1998：只要含未引号路径分隔符就无条件按最后一个拆成目录/文件名两段，
+    // 两段各自对同一文本提取，谁命中谁贡献高亮（不先试整段）。
+    const std::size_t 分段 = 最后未引号路径分隔符(归一);
+    if (分段 == std::string_view::npos) {
+        return 通配单表达式高亮(文本, 归一, 或符号, 且符号, 删首尾空, 掩码);
+    }
+    std::vector<迅捷搜::匹配::匹配区间> 片段;
+    const std::string_view 目录模式(归一.data(), 分段);
+    const std::string_view 文件名模式(归一.data() + 分段 + 1, 归一.size() - 分段 - 1);
+    if (!目录模式.empty()) {
+        auto 命中 = 通配单表达式高亮(文本, 目录模式, 或符号, 且符号, 删首尾空, 掩码);
+        片段.insert(片段.end(), 命中.begin(), 命中.end());
+    }
+    if (!文件名模式.empty()) {
+        auto 命中 = 通配单表达式高亮(文本, 文件名模式, 或符号, 且符号, 删首尾空, 掩码);
+        片段.insert(片段.end(), 命中.begin(), 命中.end());
+    }
+    return 片段;
+}
+
+}  // namespace 迅捷搜::查询

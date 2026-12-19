@@ -1,0 +1,58 @@
+# 构建产物
+build/
+build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+Testing/
+out/
+bin/
+obj/
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.res
+*.exe
+*.dll
+*.lib
+*.a
+*.so
+*.dylib
+*.log
+
+# IDE / 系统杂项
+.vs/
+.vscode/
+.idea/
+*.user
+*.user.*
+.DS_Store
+Thumbs.db
+
+# 第三方依赖的预编译库 / 对象（保留源码与头文件）
+依赖/**/*.lib
+依赖/**/*.obj
+依赖/**/*.dll
+依赖/**/*.a
+依赖/**/*.so
+依赖/**/*.dylib
+*.tar.gz
+*.zip
+*.7z
+
+# 文档（本地使用，不入库）
+/文档/
+
+# 运行期 / 临时
+dumps/
+xunjieso_*捕获崩溃*.txt
+.screenshots/
+*.pid
+*.tmp
+*.bak
+
+# 本地基准测试结果（不入库）
+/测试/基准结果/
