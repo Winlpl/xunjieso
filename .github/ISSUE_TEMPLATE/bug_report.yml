@@ -1,0 +1,60 @@
+name: 问题反馈 / Bug report
+description: 报告可复现的引擎问题 / Report a reproducible engine problem
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请先搜索已有 Issues，并尽量附上最小复现和日志。
+        Thanks for reporting! Please search existing issues first and attach a minimal reproduction and logs when possible.
+  - type: dropdown
+    id: os
+    attributes:
+      label: 系统 / Operating system
+      options:
+        - Windows 10/11
+        - Linux
+        - macOS
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 引擎版本 / Engine version
+      placeholder: 例如 / e.g. 2026.8.27.1
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: 查询模式 / Query mode
+      options:
+        - 通配符 / Wildcard
+        - 正则 / Regex
+        - SQL
+        - Lua 过滤 / Lua filter
+        - Lua 执行 / Lua execute
+        - 索引、同步或其他 / Indexing, sync, or other
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 / Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 实际结果与预期 / Actual and expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充信息 / Additional context
+      description: 查询语句、索引规模、日志、测试输出或相关配置 / Query text, index size, logs, test output, or relevant configuration

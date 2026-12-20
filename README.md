@@ -1,8 +1,26 @@
+<div align="center">
+
 # 迅捷搜引擎（xunjieso）
 
 **简体中文** | [English](README_EN.md)
 
-本地文件索引与查询引擎。MIT 许可，纯 C 接口，Windows / Linux /macOS 同一套代码。
+**本地文件索引与查询引擎** —— Windows / Linux / macOS 同一套代码，纯 C 接口，MIT 许可。
+
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-2f81f7)](#构建)
+[![C++](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)](#构建)
+[![C ABI](https://img.shields.io/badge/API-C%20ABI-6c757d)](#接入)
+[![License](https://img.shields.io/badge/license-MIT-3fb950)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/Winlpl/xunjieso?color=3fb950)](https://github.com/Winlpl/xunjieso/releases/latest)
+[![Discussions](https://img.shields.io/badge/Discussions-参与讨论-2f81f7?logo=github)](https://github.com/Winlpl/xunjieso/discussions)
+[![Contributing](https://img.shields.io/badge/Contributing-welcome-3fb950)](CONTRIBUTING.md)
+
+[**配套应用：蜗牛快搜 SnailQuickSearch**](https://github.com/Winlpl/SnailQuickSearch) · [官网](https://www.xunjieso.com/)
+
+![迅捷搜引擎 xunjieso：本地文件索引与查询引擎](assets/social-preview.png)
+
+</div>
+
+---
 
 本目录只放引擎：索引怎么建、库怎么存、查询怎么跑。配套的跨平台搜索程序（宿主、界面、插件系统）见 [Winlpl/SnailQuickSearch](https://github.com/Winlpl/SnailQuickSearch)。
 
@@ -60,7 +78,7 @@
 
 
 
-* **索引**：Windows 走 NTFS MFT 直读 + USN 日志增量；Linux /macOS 走 POSIX 目录遍历。
+* **索引**：Windows 走 NTFS MFT 直读 + USN 日志增量；Linux / macOS 走 POSIX 目录遍历。
 
 * **查询**：通配符（拼音首拼、全拼、简繁、同音、全半角、缩写）、正则（文件名与正文）、SQL（PostgreSQL 18.4 语法，只读 SELECT）、Lua 过滤与执行。
 
@@ -68,7 +86,7 @@
 
 * **事件**：同步变化、结果创建 / 完成 / 失败、搜索进度。
 
-* **图标**：Windows Shell 图标，Linux /macOS Freedesktop 图标主题。
+* **图标**：Windows Shell 图标，Linux / macOS Freedesktop 图标主题。
 
 * **安全边界**：SQL 只放行 SELECT，整个库唯一能写盘的地方是保存接口；Lua 是纯检索沙箱。
 
@@ -84,7 +102,7 @@
 
 * 内存随文件数涨，几百万文件是几百 MB 级，不适合嵌入式和小内存设备。
 
-* Windows 打磨最透；Linux /macOS 代码和测试都在，成熟度还差一截。
+* Windows 打磨最透；Linux / macOS 代码和测试都在，成熟度还差一截。
 
 ## 接入
 
@@ -106,7 +124,7 @@ int n = xjs_result_GetCount(r);
 
 
 
-* CMake 3.24+，C++20。Windows 用 MSVC，Linux /macOS 用 GCC 或 Clang。
+* CMake 3.24+，C++20。Windows 用 MSVC，Linux / macOS 用 GCC 或 Clang。
 
 * 第三方依赖（oneTBB、PCRE2、Lua 5.4.7、libpg\_query）都在 `依赖/` 下，随源码走，不需要额外下载。
 
@@ -119,7 +137,14 @@ cmake -S . -B build
 cmake --build build --config Release
 ```
 
-产物：Windows 为 `xunjieso.dll`，Linux /macOS 为对应的 `.so` / `.dylib`。
+产物：Windows 为 `xunjieso.dll`，Linux / macOS 为对应的 `.so` / `.dylib`。
+
+## 参与社区
+
+- 使用问题、接入讨论与想法：欢迎到 [Discussions](https://github.com/Winlpl/xunjieso/discussions) 交流。
+- 遇到可复现的 Bug 或有功能建议：请到 [Issues](https://github.com/Winlpl/xunjieso/issues) 提交，并附上系统版本、引擎版本与复现步骤。
+- 想参与改进：请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)，参与社区即表示同意遵守 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。
+- 更多帮助入口见 [SUPPORT.md](SUPPORT.md)；安全漏洞请按 [SECURITY.md](SECURITY.md) 私密报告，不要公开提交 Issue。
 
 ## 常见问答
 

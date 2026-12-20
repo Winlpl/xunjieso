@@ -1,8 +1,26 @@
+<div align="center">
+
 # xunjieso (迅捷搜引擎)
 
-**A local file indexing and query engine for Windows, Linux, and macOS.** MIT licensed, written in C++20 with a pure C ABI, and built from one shared codebase across all three platforms.
+**A local file indexing and query engine for Windows, Linux, and macOS** — one shared codebase, a pure C ABI, and MIT licensed.
 
 [简体中文](README.md) | **English**
+
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-2f81f7)](#build)
+[![C++](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)](#build)
+[![C ABI](https://img.shields.io/badge/API-C%20ABI-6c757d)](#integration)
+[![License](https://img.shields.io/badge/license-MIT-3fb950)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/Winlpl/xunjieso?color=3fb950)](https://github.com/Winlpl/xunjieso/releases/latest)
+[![Discussions](https://img.shields.io/badge/Discussions-Join-2f81f7?logo=github)](https://github.com/Winlpl/xunjieso/discussions)
+[![Contributing](https://img.shields.io/badge/Contributing-welcome-3fb950)](CONTRIBUTING.md)
+
+[**Desktop app: SnailQuickSearch**](https://github.com/Winlpl/SnailQuickSearch) · [Website](https://www.xunjieso.com/)
+
+![xunjieso — local file indexing and query engine](assets/social-preview.png)
+
+</div>
+
+---
 
 This repository contains only the engine: index construction, storage, and query execution. The cross-platform desktop search application built on top of it — with the UI, plugins, and previews — lives at [Winlpl/SnailQuickSearch](https://github.com/Winlpl/SnailQuickSearch).
 
@@ -77,6 +95,13 @@ cmake --build build --config Release
 ```
 
 Outputs: `xunjieso.dll` on Windows, and the corresponding `.so` / `.dylib` on Linux/macOS.
+
+## Community
+
+- Questions, integration help, and ideas: join [Discussions](https://github.com/Winlpl/xunjieso/discussions).
+- Reproducible bugs and feature requests: open an [Issue](https://github.com/Winlpl/xunjieso/issues) and include your OS version, engine version, and steps to reproduce.
+- Want to contribute: please read [CONTRIBUTING.md](CONTRIBUTING.md) first; participation means agreeing to follow the [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+- More help channels are listed in [SUPPORT.md](SUPPORT.md). For security issues, report privately as described in [SECURITY.md](SECURITY.md) instead of opening a public issue.
 
 ## Technical FAQ
 

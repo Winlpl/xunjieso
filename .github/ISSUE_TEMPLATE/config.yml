@@ -1,0 +1,14 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 使用问题与集成讨论（Discussions）
+    url: https://github.com/Winlpl/xunjieso/discussions
+    about: 提问、接入讨论、功能想法与技巧分享 / Questions, integration help, ideas, and tips
+  - name: 配套桌面应用：蜗牛快搜 SnailQuickSearch
+    url: https://github.com/Winlpl/SnailQuickSearch
+    about: 跨平台本地文件即时搜索应用 / The cross-platform desktop search app built on xunjieso
+  - name: 报告安全问题 / Security policy
+    url: https://github.com/Winlpl/xunjieso/security/policy
+    about: 安全漏洞请私密报告，不要公开提交 Issue / Report vulnerabilities privately
+  - name: English README
+    url: https://github.com/Winlpl/xunjieso/blob/main/README_EN.md
+    about: Documentation for English-speaking users
