@@ -1,0 +1,129 @@
+# xunjieso (迅捷搜引擎)
+
+**A local file indexing and query engine for Windows, Linux, and macOS.** MIT licensed, written in C++20 with a pure C ABI, and built from one shared codebase across all three platforms.
+
+[简体中文](README.md) | **English**
+
+This repository contains only the engine: index construction, storage, and query execution. The cross-platform desktop search application built on top of it — with the UI, plugins, and previews — lives at [Winlpl/SnailQuickSearch](https://github.com/Winlpl/SnailQuickSearch).
+
+## Highlights
+
+- **One codebase, three platforms** — Windows, Linux, and macOS each compile from the same business logic.
+- **Full-disk indexing** — on Windows, the engine reads the NTFS Master File Table (MFT) directly and keeps the index current through the USN change journal. Removable drives, USB disks, and non-NTFS volumes automatically fall back to directory traversal.
+- **Multiple query modes** — wildcard (with pinyin initials/full pinyin, Simplified/Traditional Chinese, homophones, full/half-width characters, and abbreviations), regex (file names and file contents), SQL (PostgreSQL syntax, read-only `SELECT`), and Lua (filtering and execution).
+- **Read-only by design** — SQL only permits `SELECT`; saving the database is the only operation that writes an index file. Lua filters run inside a retrieval sandbox with dangerous functions removed.
+- **Compact storage** — the four mandatory fields take 17 bytes per row; optional fields add columns only when enabled, up to 42 bytes per row with everything enabled. About 3.85 million files fit in roughly 188 MB.
+- **Pure C ABI** — 235 exported functions. Consumers only need the header, import library, and shared library; no C++ compiler is required.
+
+## Who it is for
+
+- **Desktop tool developers** who want a ready-made index format, NTFS MFT parsing, and incremental synchronization instead of building them from scratch.
+- **Internal, offline, or air-gapped environments** that need to search millions of local documents without sending data off the machine.
+- **IT and operations teams** inventorying disks, finding large files, or querying duplicate files with SQL.
+- **Batch-processing workflows** that select files by rule and hand them to a script for deduplication, archiving, transcoding, or backup.
+- **Python, C#, Go, Rust, and Delphi developers** who can call the C API directly.
+- **Rule authors** who want Lua-based filtering while staying inside the read-only index sandbox.
+
+## What you can build
+
+- A custom file search tool or launcher — pick Qt, WPF, Electron, or anything else for the UI and let the engine handle indexing and queries.
+- A document or knowledge management system with project/client/year organization, search, icons, and custom previews.
+- Disk-space analyzers and cleanup tools with directory usage, largest-file rankings, duplicate detection, and grouped statistics.
+- Batch file pipelines driven by extension, timestamp, size, or path queries.
+- Offline internal search clients where one index file lives entirely on the local machine.
+- A "instant search" module for an existing toolbox, notes app, or industry plugin.
+- File inventories exported through SQL to CSV for Excel or BI reporting.
+
+## What the engine provides
+
+- **Indexing** — NTFS MFT reads plus USN journal incremental updates on Windows; POSIX directory traversal on Linux and macOS.
+- **Queries** — wildcard (pinyin initials/full pinyin, Simplified/Traditional Chinese, homophones, full/half-width characters, abbreviations), regex (file name and contents), SQL (PostgreSQL 18.4 syntax, read-only `SELECT`), and Lua filtering/execution.
+- **Result sets** — 26 sort fields, type filters, aliases, ratings, grouped statistics (by month, parent directory, or content MD5), and JSON readback for SQL results.
+- **Events** — synchronization changes, result creation/completion/failure, and search progress.
+- **Icons** — Windows Shell icons and Freedesktop icon themes on Linux/macOS.
+- **Safety boundary** — SQL only allows `SELECT`; saving the index is the only operation that writes to disk; Lua runs inside a retrieval-only sandbox.
+
+## What it is not
+
+- **Not a general-purpose database** — the index is read-only with a single writer, and SQL is query-only. It is not intended as an application database.
+- **Not a server** — one database is one local file; there is no network-shared index. Multi-user access requires a wrapper of your own.
+- **Windows full-disk indexing needs administrator privileges** — under standard privileges you can recursively scan individual directories (even a whole drive, but slowly) without automatic synchronization.
+- **Memory scales with file count** — millions of files use hundreds of megabytes; it is not aimed at embedded or low-memory devices.
+- **Maturity varies by platform** — the Windows path is the most thoroughly tested; Linux and macOS support is present and continues to improve.
+
+## Integration
+
+```c
+xjs_engine* e = xjs_Create();
+const char* drives = "[\"C:\\\\\", \"D:\\\\\"]";  // Drive-letter JSON array (escape backslashes for JSON)
+xjs_db_ScanPath(e, drives, TRUE);                 // Third argument TRUE = asynchronous traversal; or call xjs_db_Load to open an existing index
+xjs_result* r = xjs_result_Create(e);
+xjs_result_Query(r, "*.pdf", XJS_KEYWORD_WILDCARD);  // The query type must be specified explicitly
+int n = xjs_result_GetCount(r);
+// Before exiting: xjs_sync_AllStop -> xjs_db_Save -> xjs_Destroy
+```
+
+The `xunjieso.h` header documents the 27-column `alltable` schema, which is enough to write your first SQL query. All 235 exports use the C ABI; functions returning strings never return a null pointer and provide a readable error message plus an error code on failure.
+
+## Build
+
+- CMake 3.24+, C++20. MSVC on Windows; GCC or Clang on Linux/macOS.
+- Third-party dependencies (oneTBB, PCRE2, Lua 5.4.7, libpg_query) live under `依赖/` and ship with the source — no extra downloads are required.
+- Tests use `ctest` and are enabled by default with the build.
+
+```bash
+cmake -S . -B build
+cmake --build build --config Release
+```
+
+Outputs: `xunjieso.dll` on Windows, and the corresponding `.so` / `.dylib` on Linux/macOS.
+
+## Technical FAQ
+
+### Why does the source use Chinese identifiers?
+
+The project started from a Chinese-language codebase and was ported to C++ step by step so the author could keep reading and maintaining it directly. Chinese identifiers also convey the same meaning in fewer characters. The public C ABI uses ASCII names, so calling code is unaffected.
+
+### Why C++ instead of Rust?
+
+The port stays close to the original implementation, where classes, raw pointers, and explicit memory management map directly to C++. Qt 6 and the Windows system APIs (MFT, USN, Shell icons) are also native C/C++ territory. The custom allocator overrides global `new`/`delete` so `std::vector` and `std::string` can use the engine's own slot allocator — something stable Rust containers cannot do with a custom allocator in the same way. Rust offers stronger safety guarantees, but the priority here was completing the port, keeping it readable, and shipping on all three platforms.
+
+### Why a custom storage format instead of an existing database or index library?
+
+General-purpose databases optimize for transactions, concurrent writes, and random updates. This workload is different: build an index once, then perform almost entirely full scans from a single writer. Storing columns separately and scanning rows in ID order turns queries into sequential memory reads. The cost is maintaining a custom format and explicitly rejecting old database versions after a format change, which is an accepted trade-off.
+
+### Why is the engine fast?
+
+Threading is only part of it; the layout of the database matters more. Each column is stored as its own array (timestamps, sizes, parent indices, and names), so scanning in ID order is sequential memory access. The rating order only affects presentation order, not scan order. Matching rows are collected at the end with a bitmap, avoiding sorting and random seeks. Reading columns in rating order instead causes a cache miss per row and slows down badly on large indexes.
+
+### How do millions of files fit in memory?
+
+Every byte is accounted for. The four mandatory fields take 17 bytes per row; optional fields such as rating, size, and timestamp add columns only when enabled, reaching 42 bytes per row with everything enabled. File names live in a separate name pool with prefix compression and reference counting; attributes are packed into 16 bits, timestamps use 5-byte deltas, and sizes use 1–6 variable-length bytes. A custom allocator recycles small objects up to 512 bytes in 16-byte slots. About 3.85 million files fit in roughly 188 MB.
+
+### What does "reading the MFT directly" mean on Windows? Does it wear out the disk?
+
+The MFT is NTFS's own master catalog of files. With administrator privileges the engine can read it directly, which is orders of magnitude faster than walking directory trees. The operation is strictly read-only. USB drives, removable disks, and non-NTFS volumes automatically fall back to normal directory traversal. After the initial build, the USN change journal is used for incremental updates: creates, renames, and deletes are replayed instead of rescanning the whole disk.
+
+### Is SQL mode real SQL or just something that looks like it?
+
+It is real SQL. The PostgreSQL 18.4 parser (`libpg_query`) parses statements into a syntax tree, which is then compiled into predicates evaluated over the index. Quoting, parentheses, date literals, `BETWEEN`, and `LIKE` follow PostgreSQL semantics rather than ad-hoc regex matching. Only `SELECT` is permitted, and saving the index is the sole write path. Column names accept both Chinese and English, and `WHERE 文件类型='视频'` is equivalent to `WHERE FileType='视频'`.
+
+### Do pinyin, Simplified/Traditional Chinese, and homophone matching work offline?
+
+Yes — all tables are compiled into the library. Pinyin and Simplified/Traditional mappings are offline data compiled into 50,000+ lines of C++ tables; no network access or cloud service is involved. Before matching, a 64-bit text-feature prefilter compares a fingerprint of the file name against the query, skipping unrelated rows entirely. Candidates then go through initials, full pinyin, Simplified/Traditional, homophone, full/half-width, and abbreviation matching.
+
+### How does one DLL keep its ABI stable across Windows, Linux, and macOS?
+
+Everything goes through the C ABI: header, import library, and shared library are enough to integrate. String-returning functions never return null and provide readable messages plus error codes. Returned strings are owned by the engine and overwritten on the next call, so copy them immediately if needed. While scanning disks or loading a database, the engine holds a write lock; queries return a clear "scanning/loading" status instead of blocking the caller's UI. Platform differences are isolated in one layer: Windows uses MFT, USN, and Shell icons while Linux and macOS use POSIX directory traversal and Freedesktop icon themes. The same business logic compiles on all three platforms; the Linux test suite passes and macOS build/VM testing continues.
+
+### Why does upgrading the engine reject old index files?
+
+The index consists of nine segments concatenated in a fixed order inside one file. Opening it is a memory-mapped read, so warm starts need no parsing or rebuilding. The format version only moves forward: structural changes bump both version numbers together and old indexes are rejected with a prompt to rebuild, avoiding a pile of legacy-format branches that are difficult to test and easy to get wrong.
+
+### What is the engine not suitable for?
+
+It is not a general-purpose database and not a server: the index is read-only with a single writer, and one database is one local file. It is suitable as a search core for desktop tools, offline internal retrieval, disk inventory, and batch filtering.
+
+## License
+
+MIT License — see [LICENSE](LICENSE). Copyright (c) 2026 龙鹏林 (Winlpl).

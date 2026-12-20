@@ -1,5 +1,7 @@
 # 迅捷搜引擎（xunjieso）
 
+**简体中文** | [English](README_EN.md)
+
 本地文件索引与查询引擎。MIT 许可，纯 C 接口，Windows / Linux /macOS 同一套代码。
 
 本目录只放引擎：索引怎么建、库怎么存、查询怎么跑。配套的跨平台搜索程序（宿主、界面、插件系统）见 [Winlpl/SnailQuickSearch](https://github.com/Winlpl/SnailQuickSearch)。
