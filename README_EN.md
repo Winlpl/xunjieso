@@ -124,6 +124,10 @@ The index consists of nine segments concatenated in a fixed order inside one fil
 
 It is not a general-purpose database and not a server: the index is read-only with a single writer, and one database is one local file. It is suitable as a search core for desktop tools, offline internal retrieval, disk inventory, and batch filtering.
 
+## Acknowledgements
+
+Thanks to Doubao for providing free tokens used during development.
+
 ## License
 
 MIT License — see [LICENSE](LICENSE). Copyright (c) 2026 龙鹏林 (Winlpl).
