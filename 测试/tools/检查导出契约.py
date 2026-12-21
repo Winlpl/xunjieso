@@ -10,6 +10,10 @@ import re
 import sys
 from pathlib import Path
 
+# Windows 英文控制台默认代码页（cp1252 等）无法编码中文诊断文本，统一改 UTF-8 输出
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
 根 = Path(__file__).resolve().parents[2]
 头文件 = 根 / "xunjieso.h"
 def文件 = 根 / "xunjieso.def"
