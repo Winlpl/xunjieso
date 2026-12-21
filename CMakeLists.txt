@@ -23,6 +23,15 @@ set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 option(XJS_BUILD_TESTS "构建阶段验收测试（冒烟/契约）" ON)
 option(XJS_ENABLE_SANITIZERS "启用 ASan/UBSan（GCC/Clang）" OFF)
 
+# Sanitizer 必须目录级生效：只挂在 xjs_biz 上的 PRIVATE 选项既不会传给消费者
+# （静态库的 PRIVATE 链接选项不传递），也不覆盖测试/工具目标，结果是测试可执行文件
+# 不带 -fsanitize、链接时缺 __asan_*/__ubsan_* 而整套测试编不出来。
+# 放在 option() 之后、任何 target 之前，本目录及子目录后续创建的 target 全覆盖。
+if (XJS_ENABLE_SANITIZERS AND NOT WIN32)
+    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=address,undefined)
+endif()
+
 set(XJS_ROOT ${CMAKE_CURRENT_SOURCE_DIR})
 
 # ============================================================================
@@ -286,10 +295,8 @@ if (WIN32)
         WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 else()
     target_compile_options(xjs_biz PRIVATE -Wall -Wextra)
-    if (XJS_ENABLE_SANITIZERS)
-        target_compile_options(xjs_biz PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
-        target_link_options(xjs_biz PRIVATE -fsanitize=address,undefined)
-    endif()
+    # sanitizer 选项见文件顶部：目录级 add_compile_options/add_link_options，覆盖本 target
+    # 以及 xunjieso、全部测试与工具目标（只挂本 target 会让测试链不到 sanitizer 运行库）。
 endif()
 
 add_library(xunjieso SHARED ${XJS_IFACE_SOURCES} ${XJS_ENTRY_SOURCES} ${XJS_PLATFORM_SOURCES})
