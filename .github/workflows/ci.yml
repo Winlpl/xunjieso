@@ -31,6 +31,70 @@ jobs:
       - name: Test
         run: ctest --test-dir build/linux-x64 -j2 --output-on-failure --timeout 600
 
+  macos:
+    name: macOS ARM64 (AppleClang, Release)
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install system dependencies
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+        run: brew install tbb pcre2
+
+      # 先显式构建静态库：限制并行度避免 7GB ARM64 机器上 make -j 无上限并发；
+      # 产物存在后 CMake 会直接复用，不再走内置 custom command。
+      - name: Build libpg_query
+        run: make -C 依赖/libpg_query/源码 -j"$(sysctl -n hw.ncpu)" build
+
+      - name: Configure
+        run: cmake --preset macos-arm64 -DCMAKE_PREFIX_PATH="$(brew --prefix tbb);$(brew --prefix pcre2)"
+
+      - name: Build
+        run: |
+          set +e
+          cmake --build build/macos-arm64 -j"$(sysctl -n hw.ncpu)" > "$RUNNER_TEMP/build.log" 2>&1
+          code=$?
+          set -e
+          tail -n 80 "$RUNNER_TEMP/build.log"
+          if [ "$code" -ne 0 ]; then
+            {
+              grep -E "error:|fatal error:|Undefined symbols|ld: symbol|ld: error|ld: warning" "$RUNNER_TEMP/build.log" || true
+            } | head -n 10 | while IFS= read -r line; do
+              echo "::error::${line:0:400}"
+            done
+          fi
+          exit "$code"
+
+      - name: Test
+        run: |
+          log="$RUNNER_TEMP/ctest.log"
+          set +e
+          ctest --test-dir build/macos-arm64 -j2 --output-on-failure --timeout 600 > "$log" 2>&1
+          code=$?
+          set -e
+          cat "$log"
+          if [ "$code" -ne 0 ]; then
+            {
+              grep -E '\*\*\*Failed' "$log" | head -n 4 || true
+              grep -E '\[失败\]|项失败|FAILED|Assertion|断言|error:|错误|Traceback|Exception' "$log" | grep -v '\*\*\*Failed' | head -n 6 || true
+            } | head -n 10 | while IFS= read -r line; do
+              echo "::error::${line:0:400}"
+            done
+          fi
+          exit "$code"
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-ci-logs
+          if-no-files-found: ignore
+          path: |
+            ${{ runner.temp }}/build.log
+            ${{ runner.temp }}/ctest.log
+
   windows:
     name: Windows x64 (MSVC, Release)
     runs-on: windows-2022
