@@ -98,4 +98,17 @@ jobs:
         run: cmake --build build/windows-x64 --config Release --parallel
 
       - name: Test
-        run: ctest --test-dir build/windows-x64 -C Release -j2 --output-on-failure --timeout 600
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'ctest.log'
+          ctest --test-dir build/windows-x64 -C Release -j2 --output-on-failure --timeout 600 2>&1 | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $hits = Select-String -Path $log -Pattern 'FAILED|Failed|失败|error|错误|Assertion|断言|Test #\d+' | Select-Object -First 25
+            foreach ($h in $hits) {
+              $line = $h.Line.Trim()
+              if ($line.Length -gt 400) { $line = $line.Substring(0, 400) }
+              Write-Output "::error::$line"
+            }
+          }
+          exit $code
