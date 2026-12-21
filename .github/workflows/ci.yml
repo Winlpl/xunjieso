@@ -73,6 +73,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "build pcre2 failed" }
           $pcreLib = Get-ChildItem "$deps\pcre2-build" -Recurse -Filter "pcre2-8-static.lib" | Select-Object -First 1
           if (-not $pcreLib) { throw "pcre2-8-static.lib not found" }
+          New-Item -ItemType Directory -Force -Path 依赖/pcre2/lib/x64 | Out-Null
           Copy-Item $pcreLib.FullName 依赖/pcre2/lib/x64/pcre2-8-static.lib -Force
 
           Write-Host '== oneTBB 2022.2.0 =='
@@ -87,6 +88,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "build oneTBB failed" }
           $tbbLib = Get-ChildItem "$deps\tbb-build" -Recurse -File | Where-Object { $_.Name -eq 'tbb12.lib' } | Select-Object -First 1
           if (-not $tbbLib) { throw "tbb12.lib not found" }
+          New-Item -ItemType Directory -Force -Path 依赖/TBB/lib | Out-Null
           Copy-Item $tbbLib.FullName 依赖/TBB/lib/tbb12.lib -Force
 
       - name: Configure
