@@ -104,11 +104,23 @@ jobs:
           ctest --test-dir build/windows-x64 -C Release -j2 --output-on-failure --timeout 600 2>&1 | Tee-Object -FilePath $log
           $code = $LASTEXITCODE
           if ($code -ne 0) {
-            $hits = Select-String -Path $log -Pattern 'FAILED|Failed|失败|error|错误|Assertion|断言|Test #\d+' | Select-Object -First 25
-            foreach ($h in $hits) {
-              $line = $h.Line.Trim()
+            $all = Get-Content -Path $log
+            $failedTests = @($all | Where-Object { $_ -match '\*\*\*Failed' } | Select-Object -First 4)
+            $details = @($all | Where-Object {
+                $_ -notmatch '\*\*\*Failed' -and
+                $_ -match '\[失败\]|项失败|FAILED|Assertion|断言|error|错误|UnicodeEncodeError|Traceback|Exception'
+              } | Select-Object -First 6)
+            foreach ($raw in (@($failedTests) + @($details)) | Select-Object -First 10) {
+              $line = $raw.Trim()
               if ($line.Length -gt 400) { $line = $line.Substring(0, 400) }
               Write-Output "::error::$line"
             }
           }
           exit $code
+
+      - name: Upload test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-ctest-log
+          path: ${{ runner.temp }}/ctest.log
