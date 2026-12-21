@@ -37,6 +37,11 @@ inline std::string 小写后缀(std::string_view 路径) {
 // 以下三个显示名解析由 平台_POSIX_图标.cpp 实现，用户活动与别名来源共用。
 std::string 读桌面入口显示名(const std::string& 文件, std::string* 图标 = nullptr);
 
+// 原子落盘的目录 fsync 失败时，哪些错误码可以当成功：仅「文件系统本身不支持
+// 对目录 fsync」这一类（EINVAL/ENOTSUP/EOPNOTSUPP/ENOSYS）。其余（EIO/ENOSPC/
+// EDQUOT 等）说明重命名可能没落盘，必须让调用方知道。由 平台_POSIX.cpp 实现。
+bool 目录落盘错误可忽略(int 错误码);
+
 #if defined(__APPLE__)
 std::string 读Finder显示名(const std::string& 路径);
 std::string 读应用包显示名(const std::string& 包路径, bool* 显示名命中);

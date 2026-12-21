@@ -353,7 +353,9 @@ class 原子写出流 {
 public:
     virtual ~原子写出流() = default;
     virtual bool 写(const void* 数据, std::size_t 字节数) = 0;
-    // 校验实际写出字节数 -> 强制落盘 -> 原子替换正式文件；失败时删 .tmp，正式文件保持原样。
+    // 校验实际写出字节数 -> 强制落盘 -> 原子替换正式文件；失败时删临时文件，正式文件保持原样。
+    // 唯一例外：原子替换已成功、但「重命名本身是否持久化」确认失败（目录落盘失败）时，
+    // 正式文件已是新内容、不会被回滚，返回假只表示未确认落盘，调用方可安全重试整次保存。
     virtual bool 提交(std::string* 错误) = 0;
     virtual void 放弃() = 0;
 };
@@ -361,6 +363,7 @@ public:
 class 原子落盘器 {
 public:
     virtual ~原子落盘器() = default;
+    // 临时文件由实现自选（POSIX 用唯一名 + O_EXCL，避免被预置符号链接劫持），调用方不得假设其名字。
     virtual std::unique_ptr<原子写出流> 开始(const std::string& 目标路径, std::string* 错误) = 0;
 };
 

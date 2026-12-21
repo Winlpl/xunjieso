@@ -266,6 +266,7 @@ public:
         m_句柄 = -1;
         if (!成功) {
             ::unlink(m_临时路径.c_str());
+            m_已清理 = true;
             if (错误 != nullptr) {
                 *错误 = "临时文件落盘失败";
             }
@@ -273,20 +274,38 @@ public:
         }
         if (::rename(m_临时路径.c_str(), m_正式路径.c_str()) != 0) {
             ::unlink(m_临时路径.c_str());
+            m_已清理 = true;
             if (错误 != nullptr) {
                 *错误 = "原子替换失败";
             }
             return false;
         }
+        // rename 已成功：正式文件此刻就是新内容，临时文件已不存在。从这里起任何失败
+        // 都不得再 unlink（否则可能误删正式文件）；返回假只表示「重命名未确认持久化」，
+        // 调用方可安全重试整次保存。
+        m_已清理 = true;
         // 目录 fsync：保证 rename 本身持久化
         const std::size_t 斜杠 = m_正式路径.find_last_of('/');
         const std::string 目录 = 斜杠 == std::string::npos ? "." : m_正式路径.substr(0, 斜杠);
-        const int 目录句柄 = ::open(目录.c_str(), O_RDONLY);
-        if (目录句柄 >= 0) {
-            ::fsync(目录句柄);
-            ::close(目录句柄);
+        const int 目录句柄 = ::open(目录.c_str(), O_RDONLY | O_DIRECTORY);
+        if (目录句柄 < 0) {
+            if (错误 != nullptr) {
+                *错误 = "目录落盘无法确认（打开目录失败）";
+            }
+            return false;
         }
-        m_已清理 = true;
+        int 目录落盘结果 = 0;
+        do {
+            目录落盘结果 = ::fsync(目录句柄);
+        } while (目录落盘结果 != 0 && errno == EINTR);
+        const int 目录落盘错误 = errno;
+        ::close(目录句柄);
+        if (目录落盘结果 != 0 && !目录落盘错误可忽略(目录落盘错误)) {
+            if (错误 != nullptr) {
+                *错误 = "目录落盘失败（重命名可能未持久化）";
+            }
+            return false;
+        }
         return true;
     }
 
@@ -309,6 +328,12 @@ private:
     bool m_已清理 = false;
 };
 
+bool 目录落盘错误可忽略(int 错误码) {
+    // 只有「文件系统本身不支持对目录 fsync」可以当成功；EIO/ENOSPC/EDQUOT 这类
+    // 说明重命名可能没落盘，必须让调用方知道（否则保存会假报成功）。
+    return 错误码 == EINVAL || 错误码 == ENOTSUP || 错误码 == EOPNOTSUPP || 错误码 == ENOSYS;
+}
+
 class POSIX原子落盘器 final : public 原子落盘器 {
 public:
     std::unique_ptr<原子写出流> 开始(const std::string& 目标路径, std::string* 错误) override {
@@ -318,8 +343,22 @@ public:
             }
             return nullptr;
         }
-        const std::string 临时 = 目标路径 + ".tmp";
-        const int 句柄 = ::open(临时.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        // 唯一临时名 + O_EXCL：固定 "<目标>.tmp" 会被预先放置的符号链接劫持——
+        // O_TRUNC 直接把链接指向的任意文件截断，rename 还会把链接本身搬成正式文件。
+        // O_EXCL 遇到任何已存在路径（含符号链接）一律失败，换序号重试即可；
+        // 失败只报错误，不触碰任何已有文件。
+        static std::atomic<std::uint32_t> 序号{0};
+        int 句柄 = -1;
+        std::string 临时;
+        for (int 尝试 = 0; 尝试 < 64 && 句柄 < 0; ++尝试) {
+            const std::uint32_t 本次 = 序号.fetch_add(1, std::memory_order_relaxed);
+            临时 = 目标路径 + ".tmp." + std::to_string(static_cast<long long>(::getpid())) + "." +
+                   std::to_string(本次);
+            句柄 = ::open(临时.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+            if (句柄 < 0 && errno != EEXIST) {
+                break;
+            }
+        }
         if (句柄 < 0) {
             if (错误 != nullptr) {
                 *错误 = "无法创建临时文件";

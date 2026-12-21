@@ -381,10 +381,30 @@ public:
             }
             return nullptr;
         }
-        std::string 临时 = 目标路径 + ".tmp";
-        std::wstring 宽临时 = UTF8转宽文本(临时);
-        HANDLE 句柄 = ::CreateFileW(宽临时.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+        // 唯一临时名 + CREATE_NEW：固定 "<目标>.tmp" 会被预先放置的硬链接/符号链接劫持——
+        // CREATE_ALWAYS 会跟随链接把任意文件截断覆写（实测：硬链接场景下受害者文件被清空），
+        // MoveFileEx 还会把链接本身搬成正式文件。
+        // CREATE_NEW 遇到任何已存在路径一律失败（实测返回 ERROR_FILE_EXISTS，CREATE_ALWAYS
+        // 才是 ERROR_ALREADY_EXISTS，两个都要认），换序号重试即可；
+        // 再加 FILE_FLAG_OPEN_REPARSE_POINT：符号链接本身不被跟随，与 POSIX O_EXCL 同义。
+        // 失败只报错误，不触碰任何已有文件。
+        static std::atomic<std::uint32_t> 序号{0};
+        HANDLE 句柄 = INVALID_HANDLE_VALUE;
+        std::string 临时;
+        for (int 尝试 = 0; 尝试 < 64 && 句柄 == INVALID_HANDLE_VALUE; ++尝试) {
+            const std::uint32_t 本次 = 序号.fetch_add(1, std::memory_order_relaxed);
+            临时 = 目标路径 + ".tmp." +
+                   std::to_string(static_cast<long long>(::GetCurrentProcessId())) + "." +
+                   std::to_string(本次);
+            句柄 = ::CreateFileW(UTF8转宽文本(临时).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (句柄 == INVALID_HANDLE_VALUE) {
+                const DWORD 失败码 = ::GetLastError();
+                if (失败码 != ERROR_FILE_EXISTS && 失败码 != ERROR_ALREADY_EXISTS) {
+                    break;
+                }
+            }
+        }
         if (句柄 == INVALID_HANDLE_VALUE) {
             if (错误 != nullptr) {
                 *错误 = "无法创建临时文件";
