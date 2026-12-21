@@ -15,10 +15,6 @@ namespace 迅捷搜::存储 {
 
 namespace {
 
-bool 是ASCII空白(char c) {
-    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v';
-}
-
 char 折叠ASCII(char c) {
     if (c >= 'A' && c <= 'Z') return static_cast<char>(c - 'A' + 'a');
     return c;

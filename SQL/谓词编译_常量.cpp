@@ -540,7 +540,7 @@ std::int64_t 当前时间秒(bool 仅日期) {
     // 解析时间秒 内含 +Bias*60 → 结果=本地零点的 UTC 1970 秒。
     std::tm 世界{};
     (void)迅捷搜::平台::本地时间(&现在, 世界);
-    char 文本[32];
+    char 文本[64];
     std::snprintf(文本, sizeof(文本), "%04d-%02d-%02d 00:00:00",
                   世界.tm_year + 1900, 世界.tm_mon + 1, 世界.tm_mday);
     std::int64_t 秒 = 0;

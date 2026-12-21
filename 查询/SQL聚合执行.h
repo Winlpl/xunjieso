@@ -109,7 +109,7 @@ struct 聚合执行上下文 {
     SQL::数据库行取值& 行;
     // 全局无分组且仅 COUNT(*)（省略聚合累加器）时，阶段1 并行按块累加统计；
     // 非空且长度等于块数时，聚合_全局无分组 直接合并写回，跳过串行第二遍。
-    std::vector<全局块统计>* 全局块统计 = nullptr;
+    std::vector<全局块统计>* 全局块统计表 = nullptr;
     bool 全局统计需明细 = false;
 
     std::int32_t 取候选ID(std::size_t 序) const {

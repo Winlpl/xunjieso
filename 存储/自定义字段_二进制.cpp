@@ -185,7 +185,7 @@ bool 校验稠密值范围(std::int32_t 类型, const 自定义字段集::字段
         case 字段类型_日期时间: return 日期时间毫秒合法(字段.值64[槽]);
         case 字段类型_单精度: return std::isfinite(字段.浮32[槽]);
         case 字段类型_双精度: return std::isfinite(字段.浮64[槽]);
-        case 字段类型_字符串: return 字段.值32[槽] != 0 && 字段.值32[槽] < 字段.字典.size();
+        case 字段类型_字符串: return 字段.值32[槽] != 0 && static_cast<std::size_t>(字段.值32[槽]) < 字段.字典.size();
         default: return false;
     }
 }
@@ -428,7 +428,7 @@ bool 自定义字段集::反序列化(const std::uint8_t* 数据, std::size_t �
         } else if (新字段->类型 == 字段类型_字符串) {
             for (std::size_t i = 0; i < 新字段->值32.size(); ++i) {
                 if (新字段->值32[i] == 0) continue;
-                if (新字段->值32[i] >= 新字段->字典.size()) return false;
+                if (static_cast<std::size_t>(新字段->值32[i]) >= 新字段->字典.size()) return false;
                 ++实际条数;
             }
         } else {

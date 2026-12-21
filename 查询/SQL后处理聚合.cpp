@@ -19,6 +19,8 @@
 #include <algorithm>
 #include <atomic>
 #include <charconv>
+#include <cstdlib>
+#include <type_traits>
 #include <limits>
 #include <queue>
 #include <unordered_map>
@@ -42,8 +44,18 @@ struct 组排序键缓存 {
 template <typename T>
 bool 解析数值文本(std::string_view 文本, T &值) {
     if (文本.empty()) return false;
-    const auto 结果 = std::from_chars(文本.data(), 文本.data() + 文本.size(), 值);
-    return 结果.ec == std::errc() && 结果.ptr == 文本.data() + 文本.size();
+    if constexpr (std::is_floating_point_v<T>) {
+        // Apple libc++ 的 from_chars 尚不支持浮点；strtod 校验整串消费完毕。
+        const std::string 副本(文本);
+        char* 末尾 = nullptr;
+        const double 解析值 = std::strtod(副本.c_str(), &末尾);
+        if (末尾 != 副本.c_str() + 副本.size()) return false;
+        值 = static_cast<T>(解析值);
+        return true;
+    } else {
+        const auto 结果 = std::from_chars(文本.data(), 文本.data() + 文本.size(), 值);
+        return 结果.ec == std::errc() && 结果.ptr == 文本.data() + 文本.size();
+    }
 }
 
 bool 聚合项为文本(const SQL::聚合项 &项) {

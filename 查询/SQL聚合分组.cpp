@@ -197,17 +197,8 @@ bool SQL执行聚合分组(并行搜索参数 &参数, const SQL执行环境 &�
             HAVING可紧凑计数 = false;
         }
     }
-    auto 满足计数HAVING = [&](std::int64_t 值) {
-        switch (计数HAVING运算) {
-            case SQL::比较运算::等于: return 值 == 计数HAVING值;
-            case SQL::比较运算::不等于: return 值 != 计数HAVING值;
-            case SQL::比较运算::小于: return 值 < 计数HAVING值;
-            case SQL::比较运算::小于等于: return 值 <= 计数HAVING值;
-            case SQL::比较运算::大于: return 值 > 计数HAVING值;
-            case SQL::比较运算::大于等于: return 值 >= 计数HAVING值;
-            default: return false;
-        }
-    };
+    // 计数 HAVING 的求值实现在 SQL聚合执行_紧凑计数.cpp（紧凑计数执行器），
+    // 本文件只用 HAVING可紧凑计数 作门控；此处不再保留未使用的副本。
     // 纯 COUNT(*) 的单列整数分组 + ORDER BY/LIMIT：只建紧凑计数表，最终 K 组再
     // 物化为完整分组对象。覆盖全盘 GROUP BY FName 这类“几乎每个键唯一”的查询。
     bool 按分组键文本排序 = !参数.m_SQL计划.排序.empty() && 计划.分组.size() == 1 &&
@@ -302,8 +293,8 @@ bool SQL执行聚合分组(并行搜索参数 &参数, const SQL执行环境 &�
     const bool 全局并行统计 =
         全局无分组 && 省略聚合累加器 && 环境.池 != nullptr && 环境.组 != nullptr && 块数 > 1;
     const bool 全局统计需明细 = !输出.延迟组统计 && !参数.m_SQL聚合.紧凑聚合输出;
-    std::vector<全局块统计> 全局块统计;
-    if (全局并行统计) 全局块统计.resize(块数);
+    std::vector<全局块统计> 全局块统计数组;
+    if (全局并行统计) 全局块统计数组.resize(块数);
     if (紧凑单键模式) 紧凑块.resize(块数);
 
     // 专用执行进度的分母/读正文标记：GROUP BY MD5(FileContent) 的读盘在阶段1，
@@ -381,7 +372,7 @@ bool SQL执行聚合分组(并行搜索参数 &参数, const SQL执行环境 &�
                 行.置ID(ID);
                 if (!SQL::求值(*条件, 行)) continue;
                 有效[i - 起] = 1;
-                if (全局并行统计) 全局统计_并入行(全局块统计[块号], 行, ID, 全局统计需明细);
+                if (全局并行统计) 全局统计_并入行(全局块统计数组[块号], 行, ID, 全局统计需明细);
             }
             return;
         }
@@ -614,7 +605,7 @@ bool SQL执行聚合分组(并行搜索参数 &参数, const SQL执行环境 &�
         .允许组数 = 允许组数,
         .按分组键文本排序 = 按分组键文本排序,
         .行 = 行,
-        .全局块统计 = 全局并行统计 ? &全局块统计 : nullptr,
+        .全局块统计表 = 全局并行统计 ? &全局块统计数组 : nullptr,
         .全局统计需明细 = 全局统计需明细,
     };
     if (全局无分组) {
