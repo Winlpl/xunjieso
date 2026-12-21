@@ -31,6 +31,32 @@ jobs:
       - name: Test
         run: ctest --test-dir build/linux-x64 -j2 --output-on-failure --timeout 600
 
+  linux-sanitizer:
+    name: Linux x64 (GCC, ASan+UBSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libtbb-dev libpcre2-dev
+
+      - name: Configure
+        run: cmake --preset linux-x64 -DXJS_ENABLE_SANITIZERS=ON
+
+      - name: Build
+        run: cmake --build build/linux-x64 -j"$(nproc)"
+
+      # halt_on_error：UBSan 默认只打印不改退出码，不加这一项 UB 不会让测试变红。
+      # ASan/UBSan 下测试明显变慢，单测超时放宽到 1 小时。
+      - name: Test
+        env:
+          ASAN_OPTIONS: detect_leaks=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --test-dir build/linux-x64 -j2 --output-on-failure --timeout 3600
+
   macos:
     name: macOS ARM64 (AppleClang, Release)
     runs-on: macos-15
