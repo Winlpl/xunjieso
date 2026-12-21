@@ -25,6 +25,9 @@ void 通知结果单文件变化后(xjs_engine*, std::int32_t, int);
 #include "../平台/Unix/盘符枚举_POSIX.h"
 #include "../平台/平台.h"
 #include "../工具/时间戳.h"
+#else
+#include <windows.h>
+#include <shlwapi.h>
 #endif
 
 #include <cstdio>
@@ -1773,6 +1776,26 @@ int main() {
             return 文本.size() >= 尾.size() &&
                    文本.compare(文本.size() - 尾.size(), 尾.size(), 尾) == 0;
         };
+#ifdef _WIN32
+        const auto 读取间接字符串 = [](const wchar_t* 源) {
+            std::string 输出;
+            wchar_t 缓冲[1024] = {};
+            if (SUCCEEDED(::SHLoadIndirectString(源, 缓冲, static_cast<UINT>(std::size(缓冲)), nullptr))) {
+                const int 字节数 = ::WideCharToMultiByte(CP_UTF8, 0, 缓冲, -1, nullptr, 0, nullptr, nullptr);
+                if (字节数 > 1) {
+                    输出.resize(static_cast<std::size_t>(字节数 - 1));
+                    ::WideCharToMultiByte(CP_UTF8, 0, 缓冲, -1, 输出.data(), 字节数, nullptr, nullptr);
+                }
+            }
+            return 输出;
+        };
+        // 资源字符串随系统 UI 语言本地化（如 shell32.dll,-21770 在中文 Windows 为“文档”、
+        // 英文 Windows 为“Documents”）；期望值用同一系统 API 现取，测试不绑定某一种系统语言。
+        const std::string 期望PowerShell别名 =
+            读取间接字符串(L"@%SystemRoot%\\system32\\WindowsPowerShell\\v1.0\\powershell.exe,-101");
+        const std::string 期望目录资源别名 =
+            读取间接字符串(L"@%SystemRoot%\\system32\\shell32.dll,-21770");
+#endif
         for (int ID = 0; ID < 扫描数; ++ID) {
             const std::string 文本 = xjs_db_GetPath(扫描引擎, ID);
             const char* 别名 = xjs_db_GetAlias(扫描引擎, ID);
@@ -1799,7 +1822,8 @@ int main() {
             }
             if (路径尾(文本, "res.txt")) {
 #ifdef _WIN32
-                资源别名正确 = std::strcmp(别名, "Windows PowerShell ISE") == 0;
+                资源别名正确 = !期望PowerShell别名.empty() && 别名 != nullptr &&
+                               std::strcmp(别名, 期望PowerShell别名.c_str()) == 0;
 #else
                 // POSIX 无 SHLoadIndirectString：资源引用不可解析时按原版“失败返回空”，
                 // 绝不把 @... 原串当别名（跨平台同口径）。
@@ -1808,7 +1832,8 @@ int main() {
             }
             if (路径尾(文本, "folderres") && xjs_db_GetFileType(扫描引擎, ID) == 255) {
 #ifdef _WIN32
-                有资源目录别名 = std::strcmp(别名, "文档") == 0;
+                有资源目录别名 = !期望目录资源别名.empty() && 别名 != nullptr &&
+                                 std::strcmp(别名, 期望目录资源别名.c_str()) == 0;
 #else
                 有资源目录别名 = 别名 != nullptr && 别名[0] == '\0';
 #endif
