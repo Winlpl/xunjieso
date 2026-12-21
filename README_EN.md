@@ -2,14 +2,14 @@
 
 # xunjieso (迅捷搜引擎)
 
-**A local file indexing and query engine for Windows, Linux, and macOS** — one shared codebase, a pure C ABI, and MIT licensed.
+**A local file indexing and query engine for Windows, Linux, and macOS** — one shared codebase, a pure C ABI, and licensed under MIT + NO CLAUDE (MITNC-1.0).
 
 [简体中文](README.md) | **English**
 
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-2f81f7)](#build)
 [![C++](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)](#build)
 [![C ABI](https://img.shields.io/badge/API-C%20ABI-6c757d)](#integration)
-[![License](https://img.shields.io/badge/license-MIT-3fb950)](LICENSE)
+[![License](https://img.shields.io/badge/license-MITNC--1.0-red)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/Winlpl/xunjieso?color=3fb950)](https://github.com/Winlpl/xunjieso/releases/latest)
 [![Discussions](https://img.shields.io/badge/Discussions-Join-2f81f7?logo=github)](https://github.com/Winlpl/xunjieso/discussions)
 [![Contributing](https://img.shields.io/badge/Contributing-welcome-3fb950)](CONTRIBUTING.md)
@@ -155,4 +155,4 @@ Thanks to Doubao for providing free tokens used during development.
 
 ## License
 
-MIT License — see [LICENSE](LICENSE). Copyright (c) 2026 龙鹏林 (Winlpl).
+Licensed under the MIT + NO CLAUDE License (MITNC-1.0) — an MIT-style source-available license, not an OSI-approved open-source license. See [LICENSE](LICENSE). Copyright (c) 2026 龙鹏林 (Winlpl).

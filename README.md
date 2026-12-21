@@ -4,12 +4,12 @@
 
 **简体中文** | [English](README_EN.md)
 
-**本地文件索引与查询引擎** —— Windows / Linux / macOS 同一套代码，纯 C 接口，MIT 许可。
+**本地文件索引与查询引擎** —— Windows / Linux / macOS 同一套代码，纯 C 接口，MIT + NO CLAUDE (MITNC-1.0) 许可。
 
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-2f81f7)](#构建)
 [![C++](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)](#构建)
 [![C ABI](https://img.shields.io/badge/API-C%20ABI-6c757d)](#接入)
-[![License](https://img.shields.io/badge/license-MIT-3fb950)](LICENSE)
+[![License](https://img.shields.io/badge/license-MITNC--1.0-red)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/Winlpl/xunjieso?color=3fb950)](https://github.com/Winlpl/xunjieso/releases/latest)
 [![Discussions](https://img.shields.io/badge/Discussions-参与讨论-2f81f7?logo=github)](https://github.com/Winlpl/xunjieso/discussions)
 [![Contributing](https://img.shields.io/badge/Contributing-welcome-3fb950)](CONTRIBUTING.md)
@@ -198,4 +198,4 @@ MFT 是 NTFS 自己的文件总目录，管理员权限下可以直接读，比�
 
 ## 许可
 
-MIT License，见 [LICENSE](LICENSE)。Copyright (c) 2026 龙鹏林 (Winlpl)。
+本项目采用 MIT + NO CLAUDE License (MITNC-1.0)（基于 MIT 的源代码可用许可，非 OSI 开源许可证），见 [LICENSE](LICENSE)。Copyright (c) 2026 龙鹏林 (Winlpl)。
