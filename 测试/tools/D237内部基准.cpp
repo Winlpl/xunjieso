@@ -76,8 +76,8 @@ int main(int argc, char **argv) {
         池.批末清理回收槽();
         const std::int64_t 新微秒 = 耗微秒(起新);
         std::printf("[D237内部] pool N=%zu ops=%d old=%lldus(%.2fus/op) new=%lldus(%.2fus/op) speedup=%.1fx\n",
-                    static_cast<std::size_t>(规模), 次数, 旧微秒,
-                    static_cast<double>(旧微秒) / 次数, 新微秒,
+                    static_cast<std::size_t>(规模), 次数, static_cast<long long>(旧微秒),
+                    static_cast<double>(旧微秒) / 次数, static_cast<long long>(新微秒),
                     static_cast<double>(新微秒) / 次数,
                     新微秒 > 0 ? static_cast<double>(旧微秒) / static_cast<double>(新微秒) : 0.0);
         return 0;
@@ -127,8 +127,8 @@ int main(int argc, char **argv) {
         索引.强制压实();
         const std::int64_t 新微秒 = 耗微秒(起新);
         std::printf("[D237内部] dir N=%zu ops=%d old=%lldus(%.2fus/op) new=%lldus(%.2fus/op) speedup=%.1fx\n",
-                    static_cast<std::size_t>(规模), 次数, 旧微秒,
-                    static_cast<double>(旧微秒) / 次数, 新微秒,
+                    static_cast<std::size_t>(规模), 次数, static_cast<long long>(旧微秒),
+                    static_cast<double>(旧微秒) / 次数, static_cast<long long>(新微秒),
                     static_cast<double>(新微秒) / 次数,
                     新微秒 > 0 ? static_cast<double>(旧微秒) / static_cast<double>(新微秒) : 0.0);
         return 0;
@@ -150,7 +150,7 @@ int main(int argc, char **argv) {
         std::printf("[D237内部] copyall N=%zu digitsum=%lld old=%lldus new=%lldus saved=%.1fMB\n",
                     static_cast<std::size_t>(规模),
                     static_cast<long long>(std::accumulate(缓冲.begin(), 缓冲.end(), 0LL)),
-                    旧微秒, 新微秒,
+                    static_cast<long long>(旧微秒), static_cast<long long>(新微秒),
                     static_cast<double>(规模 * sizeof(std::int32_t)) / 1048576.0);
         return 0;
     }

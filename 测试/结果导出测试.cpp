@@ -56,7 +56,6 @@ void 断言(bool 条件, const char* 说明) {
 int g_加载回调次数 = 0;
 int g_加载回调文件数 = -1;
 
-#ifdef _WIN32
 struct 同步错误记录 {
     int 次数 = 0;
     std::string 路径;
@@ -73,7 +72,6 @@ void XJS_CALL 同步错误回调(void* userData, xjs_engine*, const char* path, 
     记录->错误码 = errorCode;
     记录->文本 = errorText != nullptr ? errorText : "";
 }
-#endif
 
 void XJS_CALL 加载完成计数回调(void*, xjs_engine*, int fileCount) {
     ++g_加载回调次数;
@@ -2477,7 +2475,7 @@ int main() {
         const auto q前Lua修改 = q结果->对象.准备文件变化(q丙, 3);
         断言(q前Lua修改.改前在结果 && !q前Lua修改.已移除 && q前Lua修改.需要后置,
              "Q-022 Lua 修改命中在结果中不预移除");
-        const std::size_t qLua修改前行数 = xjs_result_GetCount(q结果);
+        const int qLua修改前行数 = xjs_result_GetCount(q结果);
         断言(q结果->对象.完成文件变化(q丙, 3),
              "Q-022 Lua 修改命中发变化(假)");
         断言(xjs_result_GetCount(q结果) == qLua修改前行数 &&
@@ -2515,7 +2513,7 @@ int main() {
         q结果->对象.是否乱序 = false;
         断言(q结果->对象.新增搜索结果(q甲), "Q-022 Lua执行测试后补回 q甲");
         q结果->对象.禁用创建更新.store(true);
-        const std::size_t q禁用前数 = xjs_result_GetCount(q结果);
+        const int q禁用前数 = xjs_result_GetCount(q结果);
         const auto q禁用前 = q结果->对象.准备文件变化(q图, 1);
         断言(!q禁用前.需要后置, "Q-022 禁用创建更新 → 新建不预评估");
         断言(!q结果->对象.完成文件变化(q图, 1) &&
@@ -2857,6 +2855,241 @@ int main() {
             }
             xjs_Destroy(q真引擎);
         }
+    }
+
+    // ---- 引擎值参数 xjs_SetValue / xjs_GetValue：默认值 / 回读 / 边界 / 与旧 API 同源 / 持锁与遍历期可调 ----
+    {
+        unsigned long long 值参数 = 0;
+        断言(xjs_GetValue(测试引擎, XJS_VALUE_SYNC_API_QUEUE_LIMIT, &值参数) == TRUE && 值参数 == 20000 &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_SYNC_API_QUEUE_WAIT_MS, &值参数) == TRUE && 值参数 == 3000 &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_SYNC_USN_QUEUE_LIMIT, &值参数) == TRUE && 值参数 == 3000 &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_SYNC_CONSUME_BATCH_LIMIT, &值参数) == TRUE && 值参数 == 4096 &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_SYNC_CONSUME_WINDOW_MS, &值参数) == TRUE && 值参数 == 100,
+             "GetValue 1~5 号默认值：队列硬上限 20000 / 等待 3000 / USN 软 3000 / 每批 4096 / 去抖 100");
+        断言(xjs_GetValue(测试引擎, XJS_VALUE_SYNC_WATCH_BUFFER_BYTES, &值参数) == TRUE && 值参数 == 0 &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_SCAN_MFT_STREAM_BUFFER_BYTES, &值参数) == TRUE && 值参数 == 0 &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_SCAN_MFT_INFLIGHT_READS, &值参数) == TRUE && 值参数 == 0 &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_AUTO_RESUME_DELAY_MS, &值参数) == TRUE && 值参数 == 0,
+             "GetValue 6~9 号默认 0（0 = 按平台默认）");
+        断言(xjs_GetValue(测试引擎, XJS_VALUE_PERF_SWITCH_LOADSAVE, &值参数) == TRUE && 值参数 == 1 &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_PERF_SWITCH_SCAN, &值参数) == TRUE && 值参数 == 1 &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_PERF_SWITCH_SYNC, &值参数) == TRUE && 值参数 == 1 &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_DEFAULT_QUERY_SAVE, &值参数) == TRUE && 值参数 == 1 &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_FILE_READ_LIMIT_MB, &值参数) == TRUE &&
+                 值参数 == static_cast<unsigned long long>(测试引擎->读取限制配置.取文件读取大小限制()),
+             "GetValue 10~13 号默认 1 / 14 号与读取限制配置同源");
+
+        // 写入 → 回读 + 落到对应承载
+        断言(xjs_SetValue(测试引擎, XJS_VALUE_SYNC_API_QUEUE_LIMIT, 40000) == TRUE &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_SYNC_API_QUEUE_LIMIT, &值参数) == TRUE && 值参数 == 40000 &&
+                 测试引擎->同步事件队列.取API队列软上限() == 10000,
+             "SetValue 1 号：硬上限 40000 回读一致且软上限自动 = 10000");
+        断言(xjs_SetValue(测试引擎, XJS_VALUE_SYNC_API_QUEUE_WAIT_MS, 0) == TRUE &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_SYNC_API_QUEUE_WAIT_MS, &值参数) == TRUE && 值参数 == 0,
+             "SetValue 2 号：等待毫秒可设 0（不等待）");
+        断言(xjs_SetValue(测试引擎, XJS_VALUE_SYNC_USN_QUEUE_LIMIT, 9000) == TRUE &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_SYNC_USN_QUEUE_LIMIT, &值参数) == TRUE && 值参数 == 9000,
+             "SetValue 3 号：USN 软上限写入回读");
+        断言(xjs_SetValue(测试引擎, XJS_VALUE_SYNC_CONSUME_BATCH_LIMIT, 0) == TRUE &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_SYNC_CONSUME_BATCH_LIMIT, &值参数) == TRUE && 值参数 == 4096 &&
+                 测试引擎->同步消费每批上限.load() == 4096,
+             "SetValue 4 号：0 恢复默认每批 4096");
+        断言(xjs_SetValue(测试引擎, XJS_VALUE_SYNC_CONSUME_WINDOW_MS, 500) == TRUE &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_SYNC_CONSUME_WINDOW_MS, &值参数) == TRUE && 值参数 == 500 &&
+                 测试引擎->同步消费窗口毫秒.load() == 500 &&
+                 xjs_SetValue(测试引擎, XJS_VALUE_SYNC_CONSUME_WINDOW_MS, 0) == TRUE &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_SYNC_CONSUME_WINDOW_MS, &值参数) == TRUE && 值参数 == 100,
+             "SetValue 5 号：去抖窗口写入回读 / 0 恢复默认 100");
+        断言(xjs_SetValue(测试引擎, XJS_VALUE_SYNC_WATCH_BUFFER_BYTES, 4u * 1024u * 1024u) == TRUE &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_SYNC_WATCH_BUFFER_BYTES, &值参数) == TRUE &&
+                 值参数 == 4u * 1024u * 1024u &&
+                 测试引擎->同步事件队列.取监听缓冲字节() == 4u * 1024u * 1024u,
+             "SetValue 6 号：监听缓冲写入回读");
+        断言(xjs_SetValue(测试引擎, XJS_VALUE_SCAN_MFT_STREAM_BUFFER_BYTES, 64u * 1024u * 1024u) == TRUE &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_SCAN_MFT_STREAM_BUFFER_BYTES, &值参数) == TRUE &&
+                 值参数 == 64u * 1024u * 1024u &&
+                 测试引擎->扫描MFT流缓冲字节.load() == 64u * 1024u * 1024u,
+             "SetValue 7 号：MFT 流缓冲写入回读");
+        断言(xjs_SetValue(测试引擎, XJS_VALUE_SCAN_MFT_INFLIGHT_READS, 8) == TRUE &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_SCAN_MFT_INFLIGHT_READS, &值参数) == TRUE && 值参数 == 8 &&
+                 测试引擎->扫描MFT在飞读取数.load() == 8,
+             "SetValue 8 号：MFT 在飞读取写入回读");
+        断言(xjs_SetValue(测试引擎, XJS_VALUE_AUTO_RESUME_DELAY_MS, 1500) == TRUE &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_AUTO_RESUME_DELAY_MS, &值参数) == TRUE && 值参数 == 1500 &&
+                 测试引擎->自动恢复延迟毫秒.load() == 1500,
+             "SetValue 9 号：自动恢复延迟写入回读");
+
+        // 10~14 与各自旧 API 写同一份值
+        断言(xjs_SetValue(测试引擎, XJS_VALUE_PERF_SWITCH_LOADSAVE, 0) == TRUE &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_PERF_SWITCH_LOADSAVE, &值参数) == TRUE && 值参数 == 0 &&
+                 xjs_db_IsPerformanceSwitch(测试引擎) == FALSE &&
+                 xjs_db_SetPerformanceSwitch(测试引擎, TRUE) == TRUE &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_PERF_SWITCH_LOADSAVE, &值参数) == TRUE && 值参数 == 1,
+             "10 号加载保存统计开关：SetValue 与 xjs_db_SetPerformanceSwitch/Is 同源");
+        断言(xjs_SetValue(测试引擎, XJS_VALUE_PERF_SWITCH_SCAN, 0) == TRUE &&
+                 xjs_db_IsScanPerformanceSwitch(测试引擎) == FALSE &&
+                 xjs_SetValue(测试引擎, XJS_VALUE_PERF_SWITCH_SCAN, 1) == TRUE &&
+                 xjs_db_IsScanPerformanceSwitch(测试引擎) == TRUE,
+             "11 号遍历统计开关与 xjs_db_IsScanPerformanceSwitch 同源");
+        断言(xjs_SetValue(测试引擎, XJS_VALUE_PERF_SWITCH_SYNC, 0) == TRUE &&
+                 xjs_sync_IsPerformanceSwitch(测试引擎) == FALSE &&
+                 xjs_sync_SetPerformanceSwitch(测试引擎, TRUE) == TRUE &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_PERF_SWITCH_SYNC, &值参数) == TRUE && 值参数 == 1,
+             "12 号同步统计开关与 xjs_sync_SetPerformanceSwitch/Is 同源");
+        断言(xjs_SetValue(测试引擎, XJS_VALUE_DEFAULT_QUERY_SAVE, 0) == TRUE &&
+                 xjs_db_IsDefaultQuerySave(测试引擎) == FALSE &&
+                 xjs_SetValue(测试引擎, XJS_VALUE_DEFAULT_QUERY_SAVE, 1) == TRUE &&
+                 xjs_db_IsDefaultQuerySave(测试引擎) == TRUE,
+             "13 号默认查询落盘开关与 xjs_db_IsDefaultQuerySave 同源");
+        断言(xjs_SetValue(测试引擎, XJS_VALUE_FILE_READ_LIMIT_MB, 16) == TRUE &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_FILE_READ_LIMIT_MB, &值参数) == TRUE && 值参数 == 16 &&
+                 测试引擎->读取限制配置.取文件读取大小限制() == 16 &&
+                 xjs_SetValue(测试引擎, XJS_VALUE_FILE_READ_LIMIT_MB, 0) == TRUE &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_FILE_READ_LIMIT_MB, &值参数) == TRUE && 值参数 == 0 &&
+                 测试引擎->读取限制配置.取文件读取大小限制() == 0,
+             "14 号读取大小限制与读取限制配置同源，0 = 不限制");
+
+        // 空指针 / 未知类型 / 边界越界 → 拒绝并置 30，不改动原值
+        xjs_ClearLastError(测试引擎);
+        断言(xjs_SetValue(测试引擎, 0, 1) == FALSE && xjs_GetLastError(测试引擎) == XJS_ERROR_INVALID_ARG &&
+                 xjs_SetValue(测试引擎, 15, 1) == FALSE &&
+                 xjs_SetValue(nullptr, XJS_VALUE_SYNC_CONSUME_BATCH_LIMIT, 1) == FALSE,
+             "SetValue 未知类型（0/15）/ 空引擎 → 拒绝并置 30");
+        xjs_ClearLastError(测试引擎);
+        断言(xjs_GetValue(测试引擎, 99, &值参数) == FALSE && xjs_GetLastError(测试引擎) == XJS_ERROR_INVALID_ARG &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_SYNC_API_QUEUE_LIMIT, nullptr) == FALSE &&
+                 xjs_GetValue(nullptr, XJS_VALUE_SYNC_API_QUEUE_LIMIT, &值参数) == FALSE,
+             "GetValue 未知类型 / 空出参 / 空引擎 → 拒绝并置 30");
+        xjs_ClearLastError(测试引擎);
+        断言(xjs_SetValue(测试引擎, XJS_VALUE_SYNC_API_QUEUE_LIMIT, 0) == FALSE &&
+                 xjs_GetLastError(测试引擎) == XJS_ERROR_INVALID_ARG &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_SYNC_API_QUEUE_LIMIT, &值参数) == TRUE && 值参数 == 40000 &&
+                 xjs_SetValue(测试引擎, XJS_VALUE_SYNC_API_QUEUE_LIMIT, 100000001ull) == FALSE &&
+                 xjs_SetValue(测试引擎, XJS_VALUE_SYNC_API_QUEUE_LIMIT, 100000000ull) == TRUE &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_SYNC_API_QUEUE_LIMIT, &值参数) == TRUE &&
+                 值参数 == 100000000ull,
+             "1 号硬上限：0 拒绝且原值不变 / 1e8 可设 / 超 1e8 拒绝");
+        xjs_ClearLastError(测试引擎);
+        断言(xjs_SetValue(测试引擎, XJS_VALUE_SYNC_WATCH_BUFFER_BYTES, 100) == FALSE &&
+                 xjs_GetLastError(测试引擎) == XJS_ERROR_INVALID_ARG &&
+                 xjs_SetValue(测试引擎, XJS_VALUE_SYNC_WATCH_BUFFER_BYTES, 67108865ull) == FALSE &&
+                 xjs_SetValue(测试引擎, XJS_VALUE_SCAN_MFT_STREAM_BUFFER_BYTES, 1024) == FALSE &&
+                 xjs_SetValue(测试引擎, XJS_VALUE_SCAN_MFT_INFLIGHT_READS, 65) == FALSE &&
+                 xjs_SetValue(测试引擎, XJS_VALUE_AUTO_RESUME_DELAY_MS, 600001) == FALSE &&
+                 xjs_SetValue(测试引擎, XJS_VALUE_SYNC_CONSUME_WINDOW_MS, 60001) == FALSE &&
+                 xjs_SetValue(测试引擎, XJS_VALUE_PERF_SWITCH_SYNC, 2) == FALSE &&
+                 xjs_SetValue(测试引擎, XJS_VALUE_FILE_READ_LIMIT_MB, 100000001ull) == FALSE,
+             "各类型越界拒绝：监听缓冲<4096 或>64MB / MFT 流缓冲<32MB / 在飞>64 / 延迟>600000 / 去抖>60000 / 布尔>1 / 读取限制>1e8");
+
+        // 不写库不加锁：宿主持读锁 / 写锁期间仍放行，且不置错误码
+        xjs_ClearLastError(测试引擎);
+        断言(xjs_Lock(测试引擎, TRUE) == TRUE, "值参数用例：手工加读锁");
+        断言(xjs_SetValue(测试引擎, XJS_VALUE_SYNC_CONSUME_WINDOW_MS, 250) == TRUE &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_SYNC_CONSUME_WINDOW_MS, &值参数) == TRUE && 值参数 == 250 &&
+                 xjs_GetLastError(测试引擎) == 0,
+             "持引擎读锁期间 SetValue/GetValue 放行且不置错");
+        xjs_Unlock(测试引擎, TRUE);
+        xjs_ClearLastError(测试引擎);
+        断言(xjs_Lock(测试引擎, FALSE) == TRUE, "值参数用例：手工加写锁");
+        断言(xjs_SetValue(测试引擎, XJS_VALUE_SYNC_CONSUME_WINDOW_MS, 100) == TRUE &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_SYNC_CONSUME_WINDOW_MS, &值参数) == TRUE && 值参数 == 100 &&
+                 xjs_GetLastError(测试引擎) == 0,
+             "持引擎写锁期间 SetValue/GetValue 放行且不置错");
+        xjs_Unlock(测试引擎, FALSE);
+
+        // 遍历中门禁（错误码 60）：写库公开 API 拒绝并置 60；原子开关与 SetValue/GetValue 放行
+        const int 原数据库状态 = 测试引擎->数据库状态;
+        测试引擎->正在遍历 = true;
+        测试引擎->数据库状态 = XJS_DB_STATE_SCANNING;
+        xjs_ClearLastError(测试引擎);
+        const BOOL 遍历中元数据 = xjs_db_SetMetaText(测试引擎, "xjs_value_gate", "v");
+        const int 遍历中元数据码 = xjs_GetLastError(测试引擎);
+        xjs_ClearLastError(测试引擎);
+        const BOOL 遍历中开关 = xjs_db_SetPerformanceSwitch(测试引擎, FALSE);
+        const int 遍历中开关码 = xjs_GetLastError(测试引擎);
+        断言(遍历中元数据 == FALSE && 遍历中元数据码 == XJS_ERROR_SCANNING &&
+                 遍历中开关 == FALSE && 遍历中开关码 == XJS_ERROR_SCANNING,
+             "遍历中写库公开 API 拒绝并置错误码 60（XJS_ERROR_SCANNING）");
+        断言(xjs_db_HasMeta(测试引擎, "xjs_value_gate") == FALSE &&
+                 xjs_db_IsPerformanceSwitch(测试引擎) == TRUE,
+             "遍历中被拒写操作无副作用 / 只读原子开关照常可读");
+        xjs_ClearLastError(测试引擎);
+        断言(xjs_SetValue(测试引擎, XJS_VALUE_SYNC_CONSUME_BATCH_LIMIT, 2048) == TRUE &&
+                 xjs_GetValue(测试引擎, XJS_VALUE_SYNC_CONSUME_BATCH_LIMIT, &值参数) == TRUE &&
+                 值参数 == 2048 && xjs_GetLastError(测试引擎) == 0,
+             "遍历中 SetValue/GetValue 仍放行（不碰库不加锁）");
+        测试引擎->正在遍历 = false;
+        测试引擎->数据库状态 = 原数据库状态;
+        断言(xjs_db_SetMetaText(测试引擎, "xjs_value_gate", "v") == TRUE &&
+                 xjs_db_DelMeta(测试引擎, "xjs_value_gate") == TRUE &&
+                 xjs_SetValue(测试引擎, XJS_VALUE_SYNC_CONSUME_BATCH_LIMIT, 0) == TRUE &&
+                 xjs_db_SetPerformanceSwitch(测试引擎, TRUE) == TRUE,
+             "遍历门禁解除后写库恢复 / 每批上限与统计开关复位");
+
+        // 1~9 恢复默认，避免影响后续用例与引擎退出
+        断言(xjs_SetValue(测试引擎, XJS_VALUE_SYNC_API_QUEUE_LIMIT, 20000) == TRUE &&
+                 xjs_SetValue(测试引擎, XJS_VALUE_SYNC_API_QUEUE_WAIT_MS, 3000) == TRUE &&
+                 xjs_SetValue(测试引擎, XJS_VALUE_SYNC_USN_QUEUE_LIMIT, 3000) == TRUE &&
+                 xjs_SetValue(测试引擎, XJS_VALUE_SYNC_CONSUME_BATCH_LIMIT, 0) == TRUE &&
+                 xjs_SetValue(测试引擎, XJS_VALUE_SYNC_CONSUME_WINDOW_MS, 0) == TRUE &&
+                 xjs_SetValue(测试引擎, XJS_VALUE_SYNC_WATCH_BUFFER_BYTES, 0) == TRUE &&
+                 xjs_SetValue(测试引擎, XJS_VALUE_SCAN_MFT_STREAM_BUFFER_BYTES, 0) == TRUE &&
+                 xjs_SetValue(测试引擎, XJS_VALUE_SCAN_MFT_INFLIGHT_READS, 0) == TRUE &&
+                 xjs_SetValue(测试引擎, XJS_VALUE_AUTO_RESUME_DELAY_MS, 0) == TRUE,
+             "SetValue 1~9 号恢复默认");
+    }
+
+    // ---- 监听事件被迫丢弃 → 队列丢弃通知 → 引擎通用错误回调 XJS_EVENT_SYNC_ERROR（错误码 63） ----
+    {
+        同步错误记录 丢弃记录;
+        断言(xjs_SetCallback(测试引擎, XJS_EVENT_SYNC_ERROR, reinterpret_cast<const void*>(&同步错误回调),
+                             &丢弃记录) != FALSE,
+             "丢弃通知：注册 XJS_EVENT_SYNC_ERROR 回调");
+        auto& 丢弃队列 = 测试引擎->同步事件队列;
+        // 本文件前面的用例调过 xjs_sync_AllStop，引擎队列处于「退出后拒收新事件」态；
+        // 本段直接驱动队列（模拟监听线程），先复位退出标志，结束后原样恢复。
+        丢弃队列.清空();
+        const bool 原退出标志 = 丢弃队列.正在退出();
+        丢弃队列.置退出标志(false);
+        const auto 原硬上限 = 丢弃队列.取API队列硬上限();
+        const auto 原等待 = 丢弃队列.取API等待毫秒();
+        const std::uint64_t 原超额丢弃 = 丢弃队列.取API超额丢弃();
+        丢弃队列.设置API队列硬上限(1);
+        丢弃队列.设置API等待毫秒(0);
+        bool 因背压丢弃 = false;
+        断言(丢弃队列.压入普通监听事件(迅捷搜::同步::文件变化类型::新建, false,
+                                       "C:\\xjs_drop_fill.txt", "", true, &因背压丢弃) &&
+                 !因背压丢弃 && 丢弃记录.次数 == 0,
+             "丢弃通知夹具：硬上限 1 条，第 1 条占满不丢弃不回调");
+        断言(!丢弃队列.压入普通监听事件(迅捷搜::同步::文件变化类型::新建, false,
+                                        "C:\\xjs_drop_overflow.txt", "", true, &因背压丢弃) &&
+                 因背压丢弃,
+             "硬上限已满：不等待背压返回假并置 因背压丢弃");
+        断言(丢弃记录.次数 == 1 && 丢弃记录.错误码 == XJS_ERROR_SYNC_EVENT_DROPPED &&
+                 丢弃记录.路径 == "C:\\xjs_drop_overflow.txt" &&
+                 丢弃记录.文本.find("累计丢弃 1 条") != std::string::npos,
+             "丢弃经 XJS_EVENT_SYNC_ERROR 上报错误码 63 + 目标路径 + 累计丢弃 1 条文本");
+        bool 丢弃二 = false;
+        (void)丢弃队列.压入普通监听事件(迅捷搜::同步::文件变化类型::新建, false,
+                                        "C:\\xjs_drop_overflow2.txt", "", true, &丢弃二);
+        断言(丢弃二 && 丢弃记录.次数 == 1, "丢弃通知 1 秒节流窗内再丢只累计不重复回调");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        bool 丢弃三 = false;
+        (void)丢弃队列.压入普通监听事件(迅捷搜::同步::文件变化类型::新建, false,
+                                        "C:\\xjs_drop_overflow3.txt", "", true, &丢弃三);
+        断言(丢弃三 && 丢弃记录.次数 == 2 && 丢弃记录.错误码 == XJS_ERROR_SYNC_EVENT_DROPPED &&
+                 丢弃记录.路径 == "C:\\xjs_drop_overflow3.txt" &&
+                 丢弃记录.文本.find("累计丢弃 2 条") != std::string::npos,
+             "过 1 秒节流窗后再次回调（错误码 63），文本累计 2 条");
+        丢弃队列.通知丢弃("D:", "目录监听内核缓冲溢出（模拟）");
+        断言(丢弃记录.次数 == 2, "节流窗内平台主动上报只累计不回调");
+        xjs_SetCallback(测试引擎, XJS_EVENT_SYNC_ERROR, nullptr, nullptr);
+        丢弃队列.设置API队列硬上限(原硬上限);
+        丢弃队列.设置API等待毫秒(原等待);
+        丢弃队列.置退出标志(原退出标志);
+        丢弃队列.清空();
+        断言(丢弃队列.取API超额丢弃() == 原超额丢弃 + 3,
+             "丢弃通知用例共产生 3 次溢出丢弃计数（节流窗内主动上报不计入 API 超额丢弃）");
     }
 
     xjs_Destroy(测试引擎);

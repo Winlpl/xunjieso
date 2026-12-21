@@ -1642,7 +1642,7 @@ int main() {
             };
             std::int64_t 周年 = 0, 周月 = 0, 周日 = 0;
             民用从日序(周一日序, 周年, 周月, 周日);
-            char 期望周文[32];
+            char 期望周文[96];
             std::snprintf(期望周文, sizeof(期望周文), "%04lld-%02lld-%02lld",
                           static_cast<long long>(周年), static_cast<long long>(周月),
                           static_cast<long long>(周日));

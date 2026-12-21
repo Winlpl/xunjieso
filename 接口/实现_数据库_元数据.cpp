@@ -142,6 +142,11 @@ XJS_API BOOL XJS_CALL xjs_db_AddExcludedDir(xjs_engine* engine, const char* path
     if (engine == nullptr) {
         return FALSE;
     }
+    // D-474/D-475：线程/持锁门禁优先于参数校验——引擎内部线程或宿主回调持引擎锁期间，
+    // 调用方拿到的一律是 73（禁止调用），不因参数在 POSIX 上先被判非法而变成 30。
+    if (迅捷搜::接口::线程门禁::拒内部线程() || 迅捷搜::接口::线程门禁::拒持引擎锁(engine)) {
+        return FALSE;
+    }
     if (path == nullptr) {
         置错误码(XJS_ERROR_INVALID_ARG);
         return FALSE;
@@ -175,6 +180,10 @@ XJS_API BOOL XJS_CALL xjs_db_AddExcludedDir(xjs_engine* engine, const char* path
 
 XJS_API BOOL XJS_CALL xjs_db_RemoveExcludedDir(xjs_engine* engine, const char* path) {
     if (engine == nullptr) {
+        return FALSE;
+    }
+    // 同 AddExcludedDir：门禁优先于参数校验，持锁回调/内部线程统一 73。
+    if (迅捷搜::接口::线程门禁::拒内部线程() || 迅捷搜::接口::线程门禁::拒持引擎锁(engine)) {
         return FALSE;
     }
     if (path == nullptr || *path == '\0') {

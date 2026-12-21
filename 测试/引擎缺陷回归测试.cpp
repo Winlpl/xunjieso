@@ -29,13 +29,6 @@ void 断言(bool 条件, const char* 说明) {
     }
 }
 
-std::string 拼(const std::string& 左, const std::string& 右) {
-    std::string 出 = 左;
-    出.push_back('\x01');
-    出 += 右;
-    return 出;
-}
-
 struct 结果 {
     bool 成功 = false;
     std::size_t 组数 = 0;

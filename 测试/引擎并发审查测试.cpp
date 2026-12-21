@@ -31,6 +31,12 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace {
 
 int g_断言 = 0;
@@ -42,6 +48,30 @@ void 断言(bool 条件, const char* 说明) {
         ++g_失败;
         std::printf("  [失败] %s\n", 说明);
     }
+}
+
+// 当前进程号：临时夹具目录带 PID，避免并发跑 ctest 或多实例同时运行时互相删除夹具。
+long 当前进程号() {
+#ifdef _WIN32
+    return static_cast<long>(_getpid());
+#else
+    return static_cast<long>(getpid());
+#endif
+}
+
+// 按真实时间等待条件成立（超时返回 false）。不再用固定次数的 yield 计数：
+// 单核/高负载 CI 上 40000 次 yield 可能不到 1ms 就耗完，搜索线程尚未跑到就被误判超时。
+template <typename 谓词>
+bool 等待条件(谓词 条件, int 超时毫秒 = 20000) {
+    const auto 截止 = std::chrono::steady_clock::now() + std::chrono::milliseconds(超时毫秒);
+    while (!条件()) {
+        if (std::chrono::steady_clock::now() >= 截止) {
+            return false;
+        }
+        std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
 }
 
 // ── 测试钩子：搜索线程收尾前回调 ─────────────────────────────────────────
@@ -97,7 +127,8 @@ void 测试搜索代次令牌() {
 
     namespace fs = std::filesystem;
     std::error_code 错误;
-    const fs::path 根 = fs::temp_directory_path() / "xjs_r6_fixture";
+    const fs::path 根 =
+        fs::temp_directory_path() / ("xjs_r6_fixture_" + std::to_string(当前进程号()));
     fs::remove_all(根, 错误);
     fs::create_directories(根, 错误);
     for (int i = 0; i < 64; ++i) {
@@ -139,10 +170,8 @@ void 测试搜索代次令牌() {
     const auto 第一轮任务 = 引擎->当前搜索任务;
     const auto 第一轮任务组 = 引擎->搜索任务组;
 
-    // 等旧线程确定性地到达「收尾前」并已完成重入（不用 sleep 猜时序）。
-    for (int 等 = 0; 等 < 40000 && !闸门.重入已发起.load(std::memory_order_acquire); ++等) {
-        std::this_thread::yield();
-    }
+    // 等旧线程确定性地到达「收尾前」并已完成重入（按真实时间等待，不用固定 yield 次数）。
+    等待条件([&] { return 闸门.重入已发起.load(std::memory_order_acquire); });
     const bool 已重入 = 闸门.重入已发起.load(std::memory_order_acquire);
     const int 指纹乙 = 闸门.第二轮指纹.load(std::memory_order_acquire);
     std::printf("[R6] 旧线程到达收尾前并重入=%d 第二轮指纹=%d（期望 1 / >0）\n",
@@ -174,9 +203,7 @@ void 测试搜索代次令牌() {
 
     // 等第二轮也到达它自己的「收尾前」——此刻旧线程的收尾必然已经跑完
     // （旧线程被放行后立即执行收尾并退出），而新一代还没收尾，是断言的确定时刻。
-    for (int 等 = 0; 等 < 40000 && 闸门.已到达.load(std::memory_order_acquire) < 2; ++等) {
-        std::this_thread::yield();
-    }
+    等待条件([&] { return 闸门.已到达.load(std::memory_order_acquire) >= 2; });
     const int 到达次数 = 闸门.已到达.load(std::memory_order_acquire);
     std::printf("[R6] 旧线程已收尾、第二轮停在收尾前：钩子到达=%d（期望 >=2）\n", 到达次数);
     断言(到达次数 >= 2, "R6 第二轮应已到达收尾前（旧线程收尾已跑完）");
@@ -191,9 +218,7 @@ void 测试搜索代次令牌() {
 
     // 放行第二轮，让它正常收尾。
     闸门.放行乙.store(true, std::memory_order_release);
-    for (int 等 = 0; 等 < 40000 && xjs_result_IsCompleted(结果乙, 指纹乙) != TRUE; ++等) {
-        std::this_thread::yield();
-    }
+    等待条件([&] { return xjs_result_IsCompleted(结果乙, 指纹乙) == TRUE; });
     断言(xjs_result_IsCompleted(结果乙, 指纹乙) == TRUE, "R6 第二轮应正常完成");
     断言(xjs_result_GetCount(结果乙) > 0, "R6 第二轮应有命中结果");
 
@@ -554,7 +579,8 @@ void 测试搜索线程门禁() {
 
     namespace fs = std::filesystem;
     std::error_code 错误;
-    const fs::path 根 = fs::temp_directory_path() / "xjs_r9_fixture";
+    const fs::path 根 =
+        fs::temp_directory_path() / ("xjs_r9_fixture_" + std::to_string(当前进程号()));
     fs::remove_all(根, 错误);
     fs::create_directories(根, 错误);
     for (int i = 0; i < 8; ++i) {
@@ -589,12 +615,8 @@ void 测试搜索线程门禁() {
          "R9a 注册 COMPLETE 回调");
     const int 指纹 = xjs_result_Query(结果, "*.txt", 0, nullptr, FALSE);
     断言(指纹 > 0, "R9a 发起搜索");
-    for (int 等 = 0; 等 < 100000 && 观测.完成.load(std::memory_order_acquire) == 0; ++等) {
-        std::this_thread::yield();
-    }
-    for (int 等 = 0; 等 < 100000 && xjs_result_IsCompleted(结果, 指纹) != TRUE; ++等) {
-        std::this_thread::yield();
-    }
+    等待条件([&] { return 观测.完成.load(std::memory_order_acquire) != 0; });
+    等待条件([&] { return xjs_result_IsCompleted(结果, 指纹) == TRUE; });
     断言(观测.完成.load(std::memory_order_acquire) == 1, "R9a COMPLETE 回调应执行完成");
     断言(xjs_result_IsCompleted(结果, 指纹) == TRUE, "R9a 搜索应完成");
     std::printf("[R9a] 回调到达=%d 线程类型=%d 失败项=%d ResetFileId放行=%d\n",
@@ -616,7 +638,8 @@ void 测试并行工作线程与内部线程门禁() {
 
     namespace fs = std::filesystem;
     std::error_code 错误;
-    const fs::path 根 = fs::temp_directory_path() / "xjs_r9b_fixture";
+    const fs::path 根 =
+        fs::temp_directory_path() / ("xjs_r9b_fixture_" + std::to_string(当前进程号()));
     fs::remove_all(根, 错误);
     fs::create_directories(根, 错误);
     std::ofstream(根 / "r9b.txt") << "x";
@@ -902,7 +925,8 @@ void 测试回调持锁门禁() {
 
     namespace fs = std::filesystem;
     std::error_code 错误;
-    const fs::path 根 = fs::temp_directory_path() / "xjs_r9c_fixture";
+    const fs::path 根 =
+        fs::temp_directory_path() / ("xjs_r9c_fixture_" + std::to_string(当前进程号()));
     fs::remove_all(根, 错误);
     fs::create_directories(根 / "sub", 错误);
     std::ofstream(根 / "a.txt") << "x";
@@ -994,7 +1018,8 @@ void 测试回调持锁门禁() {
     fs::remove_all(根, 错误);
 
     std::printf("\n=== R9d 宿主回调持引擎写锁公开 API 门禁 ===\n");
-    const fs::path 根2 = fs::temp_directory_path() / "xjs_r9d_fixture";
+    const fs::path 根2 =
+        fs::temp_directory_path() / ("xjs_r9d_fixture_" + std::to_string(当前进程号()));
     fs::remove_all(根2, 错误);
     fs::create_directories(根2, 错误);
     std::ofstream(根2 / "r9d_delete.txt") << "x";

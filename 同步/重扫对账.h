@@ -62,22 +62,22 @@ public:
 
         // 排除目录快照：对账开始前取一次（引擎实现内部加读锁拷贝），
         // 遍历期间用同一份列表，避免每条路径加锁，也避免对账途中口径漂移。
-        std::function<std::vector<std::string>()> 排除目录快照;
+        std::function<std::vector<std::string>()> 排除目录快照{};
         // 根是否仍登记在监听集合（RemovePathEx 后不再对账；引擎实现内部读同步监控盘）。
         // 空 = 不校验（单测）。
-        std::function<bool(std::string_view)> 根仍登记;
+        std::function<bool(std::string_view)> 根仍登记{};
         // 根是否是卷挂载点（扫描时平台判定；空 = 一律按普通目录处理）。
         // 卷被拔出的“根不存在”不能当磁盘删除清子树，交给盘变化 17 显式清索引。
-        std::function<bool(std::string_view)> 根是卷根;
+        std::function<bool(std::string_view)> 根是卷根{};
         // 后缀 → 文件类型（筛选配置）；空 = 未知类型 1。
-        std::function<std::int32_t(std::string_view)> 取后缀类型;
+        std::function<std::int32_t(std::string_view)> 取后缀类型{};
 
         // 结果联动（引擎注入；单测可空）。
         // 批量删除通知：一次重扫的删除段结束后调用一次（位图按 槽数 建，沿用现有批量删除口径）。
         std::function<void(const std::vector<std::int32_t>&, const std::uint64_t*, std::size_t)>
-            批量删除通知;
-        std::function<void()> 结果变化回调;  // 增/改/删任一发生即调一次（批量口径）
-        std::function<void(std::int32_t)> 行别名刷新;  // 新增行补别名（desktop.ini/.desktop/.app）
+            批量删除通知{};
+        std::function<void()> 结果变化回调{};  // 增/改/删任一发生即调一次（批量口径）
+        std::function<void(std::int32_t)> 行别名刷新{};  // 新增行补别名（desktop.ini/.desktop/.app）
     };
 
     explicit 重扫对账器(配置 参数);

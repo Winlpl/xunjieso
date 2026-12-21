@@ -11,7 +11,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <initializer_list>
 #include <iterator>
 #include <string>
 #include <string_view>
@@ -460,11 +459,14 @@ bool 同步队列::压入普通监听事件(文件变化类型 类型, bool 是�
 
     bool 允许加入 = true;
     // API 事件量极低，按原版线性扫描两条链（实时链 + 补录链）。
-    // 禁止合并时给空范围：整段规则都以“库内 = 事件发生前”为前提，暂停期一律原样入队。
-    const std::initializer_list<std::list<同步事件>*> 合并范围 =
-        禁止合并 ? std::initializer_list<std::list<同步事件>*>{}
-                 : std::initializer_list<std::list<同步事件>*>{&m_实时队列, &m_补录队列};
-    for (std::list<同步事件>* 容器 : 合并范围) {
+    // 禁止合并时扫描 0 条：整段规则都以“库内 = 事件发生前”为前提，暂停期一律原样入队。
+    // 不能写成 `条件 ? initializer_list<...>{} : initializer_list<...>{&a,&b}` 再存进变量：
+    // 三元式产出的 initializer_list 临时对象底层数组在整条语句结束即销毁，循环解到悬垂指针
+    // （Windows 栈上碰巧未被覆盖；Linux -O2 直接段错误）。显式数组长度覆盖整个作用域。
+    std::list<同步事件>* 合并容器[2] = {&m_实时队列, &m_补录队列};
+    const std::size_t 合并容器数 = 禁止合并 ? 0u : 2u;
+    for (std::size_t 容器序 = 0; 容器序 < 合并容器数; ++容器序) {
+        std::list<同步事件>* 容器 = 合并容器[容器序];
         for (auto 迭代 = 容器->begin(); 迭代 != 容器->end();) {
             if (迭代->监听类型 != 分区监听类型::API) {
                 ++迭代;

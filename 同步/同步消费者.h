@@ -60,35 +60,35 @@ public:
             // 单测注入的属性查询桩（生产为空）：返回 true=取到属性。
             // 仅用于验证「纯重命名不查属性 / 合并修改仍查」等分支，不参与运行期决策。
             std::function<bool(char, std::uint64_t, 迅捷搜::平台::基础文件信息&)>
-                属性查询桩;
+                属性查询桩{};
         };
 
         struct 回调集 {
             // 旧源 文件同步更新:1577-1596：删除行后**写锁内**整批移除结果行。
             std::function<void(const std::vector<std::int32_t> &, const std::uint64_t *,
-                               std::size_t)> 结果批量删除通知;
+                               std::size_t)> 结果批量删除通知{};
             // 旧源 :1584 文件变化事件：锁外（读锁内）触发的宿主变化回调，批末合并触发一次。
-            std::function<void()> 结果变化回调;
+            std::function<void()> 结果变化回调{};
             // Q-022：改库前的单文件结果预移除（重命名/修改可能换键或换命中）。
             // 返回真=至少一个结果对象需要改库后再评估/通知；结果对象自己保存“改前是否在结果”。
-            std::function<bool(std::int32_t, int)> 结果单文件变化前;
+            std::function<bool(std::int32_t, int)> 结果单文件变化前{};
             // Q-022：改库后的单文件复评估/增删；锁内执行，不触发宿主回调。
-            std::function<void(std::int32_t, int)> 结果单文件变化后;
+            std::function<void(std::int32_t, int)> 结果单文件变化后{};
             // 新建行后按 desktop.ini 补别名；desktop.ini 修改也调用（清缓存后重读）。
-            std::function<void(std::int32_t)> 行别名刷新;
+            std::function<void(std::int32_t)> 行别名刷新{};
             // 旧源 数据库_排除目录_是否命中：排除目录内的创建跳过、移入排除目录的重命名按删除处理。
-            std::function<bool(std::string_view)> 排除目录命中;
+            std::function<bool(std::string_view)> 排除目录命中{};
             // P1-4：同步文件事件拦截（10 创建 / 11 修改 / 12 移动 / 13 删除），非0=否决。
-            std::function<bool(int, const std::string&, const std::string&)> 同步拦截询问;
+            std::function<bool(int, const std::string&, const std::string&)> 同步拦截询问{};
             // P1-4：同步后事件（16）—— 每个成功落库事件后回传变化 JSON。
-            std::function<void(const std::string&)> 同步后通知;
+            std::function<void(const std::string&)> 同步后通知{};
             // 宿主是否真的注册了 XJS_EVENT_SYNC_AFTER：未注册时完全跳过 JSON 组装、
             // 路径拼接与重进读锁（旧实现无条件组装，白付一条路径+一次读锁）。
             bool 有同步后回调 = true;
             // D-411：平台层显式的“该根子树需要重新对账”（队列已按根去重）。
             // 消费者只把根路径交给引擎的独立重扫调度；**禁止在消费线程里递归扫描磁盘**。
             // 空=无重扫能力（单测/Windows 默认）。
-            std::function<void(std::string_view)> 待重扫请求;
+            std::function<void(std::string_view)> 待重扫请求{};
         };
 
         struct 统计配置 {
@@ -124,9 +124,9 @@ public:
             int 空闲检查 = -1;
         };
 
-        运行依赖 依赖;
-        回调集 回调;
-        统计配置 统计项;
+        运行依赖 依赖{};
+        回调集 回调{};
+        统计配置 统计项{};
     };
 
     // 第三个参数只接受具名配置；默认配置保留“队列+更新器”的最小用法。

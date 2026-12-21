@@ -62,7 +62,8 @@ function(xjs_test_common tgt)
     if (MSVC)
         set_property(TARGET ${tgt} PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
         target_compile_options(${tgt} PRIVATE /utf-8 /W4 /permissive- /Zc:__cplusplus /Zc:preprocessor)
-        target_compile_definitions(${tgt} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+        target_compile_definitions(${tgt} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE
+            _CRT_SECURE_NO_WARNINGS _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING)
     else ()
         target_compile_options(${tgt} PRIVATE -Wall -Wextra)
     endif ()
@@ -312,6 +313,16 @@ target_compile_definitions(xjs_match_bench PRIVATE XJS_DATA_DIR="${CMAKE_SOURCE_
 # 存储基准（区块直寻热路径 vs 原始连续行区；4 必建 vs 全字段常驻字节）
 add_executable(xjs_store_bench tools/存储基准.cpp)
 xjs_test_common(xjs_store_bench)
+
+# ---------------------------------------------------------------------------
+# 性能门槛测试（CTest 常规门槛）：通配匹配内核 / 同步队列 10 万规模 / 大目录子链摘除。
+# 阈值刻意放宽（只拦 O(N²) 等退化级回归），基准数字仍看 tools/*基准。
+# ---------------------------------------------------------------------------
+add_executable(xjs_perf_guard_tests 性能门槛测试.cpp)
+xjs_test_common(xjs_perf_guard_tests)
+target_compile_definitions(xjs_perf_guard_tests PRIVATE XJS_DATA_DIR="${CMAKE_SOURCE_DIR}/匹配/数据")
+add_test(NAME 性能门槛测试 COMMAND xjs_perf_guard_tests)
+set_tests_properties(性能门槛测试 PROPERTIES TIMEOUT 120)
 
 # ---------------------------------------------------------------------------
 # 阶段5: 查询参数层（JSON 读取 + 多重搜索解析；搜索执行见 xjs_search_tests）

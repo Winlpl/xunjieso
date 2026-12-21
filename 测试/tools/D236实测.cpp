@@ -53,7 +53,7 @@ void 特征分布报告(const char *标签, std::size_t N, 产生函数 &&产生
     }
     std::printf("  [%s] N=%zu 互异特征=%zu (占比 %.2f%%) 耗时 %lldms\n", 标签, N,
                 互异.size(), 100.0 * static_cast<double>(互异.size()) / static_cast<double>(N),
-                耗毫秒(起));
+                static_cast<long long>(耗毫秒(起)));
     if (互异.size() > 65534) {
         std::printf("    → 超过字典容量 65534：该分布下字典编码会溢出，取特征 走现算兜底\n");
     }
@@ -141,7 +141,7 @@ int main(int argc, char **argv) {
                 std::span<const std::uint8_t>(字节), 迅捷搜::平台::取机器标识(), 镜像, 库, &原因);
             std::printf("  [真实库] 加载=%d 行=%zu 名字=%zu 耗时 %lldms\n",
                         static_cast<int>(状态), 库 != nullptr ? 库->槽数() : 0,
-                        镜像.名字.有效数(), 耗毫秒(起载));
+                        镜像.名字.有效数(), static_cast<long long>(耗毫秒(起载)));
             if (状态 == 存储::加载状态::成功) {
                 const std::size_t 槽数 = 镜像.名字.成员数();
                 std::unordered_set<std::uint64_t> 互异;
@@ -156,7 +156,7 @@ int main(int argc, char **argv) {
                             互异.size(),
                             100.0 * static_cast<double>(互异.size()) /
                                 static_cast<double>(镜像.名字.有效数() + 1),
-                            耗毫秒(起));
+                            static_cast<long long>(耗毫秒(起)));
                 if (互异.size() > 65534) {
                     std::printf("    → 真实分布即溢出：字典编码(①)在本类数据上不成立，需回退或改设计\n");
                 }
@@ -231,15 +231,15 @@ int main(int argc, char **argv) {
         volatile long long 哨兵 = 0;
         const auto 起旧 = std::chrono::steady_clock::now();
         for (const std::string &名 : 名单) {
-            哨兵 += 旧是卸载程序(名) ? 1 : 0;
+            哨兵 = 哨兵 + (旧是卸载程序(名) ? 1 : 0);
         }
         const auto 旧毫秒 = 耗毫秒(起旧);
         const auto 起新 = std::chrono::steady_clock::now();
         for (const std::string &名 : 名单) {
-            哨兵 += 评分::判卸载程序(名) ? 1 : 0;
+            哨兵 = 哨兵 + (评分::判卸载程序(名) ? 1 : 0);
         }
-        std::printf("  [卸载判定] 旧(整名拷贝)=%lldms 新(就地折叠)=%lldms\n", 旧毫秒,
-                    耗毫秒(起新));
+        std::printf("  [卸载判定] 旧(整名拷贝)=%lldms 新(就地折叠)=%lldms\n", static_cast<long long>(旧毫秒),
+                    static_cast<long long>(耗毫秒(起新)));
         (void)哨兵;
     }
 
@@ -270,7 +270,7 @@ int main(int argc, char **argv) {
         }
         const auto 裸毫秒 = 耗毫秒(起裸压);
         std::printf("  [背压开销] %d 次压入：经背压判定 %lldms vs 裸压入 %lldms（差 %lldns/条）\n",
-                    轮次, 背压毫秒, 裸毫秒,
+                    轮次, static_cast<long long>(背压毫秒), static_cast<long long>(裸毫秒),
                     裸毫秒 > 0 && 背压毫秒 > 裸毫秒
                         ? static_cast<long long>((背压毫秒 - 裸毫秒) * 1000000LL / 轮次)
                         : 0LL);
@@ -289,16 +289,16 @@ int main(int argc, char **argv) {
         volatile std::uint64_t 哨兵 = 0;
         const auto 起命中 = std::chrono::steady_clock::now();
         for (std::size_t 槽 = 0; 槽 < 200000; ++槽) {
-            哨兵 += 池.取特征(槽);
+            哨兵 = 哨兵 + 池.取特征(槽);
         }
         const auto 命中毫秒 = 耗毫秒(起命中);
         const auto 起现算 = std::chrono::steady_clock::now();
         for (std::size_t 槽 = 0; 槽 < 200000; ++槽) {
-            哨兵 += 算法::从文本创建(池.取文本(槽));
+            哨兵 = 哨兵 + 算法::从文本创建(池.取文本(槽));
         }
         const auto 现算毫秒 = 耗毫秒(起现算);
         std::printf("  [取特征] 20万次：数组直读 %lldms vs 现算兜底 %lldms（比值 %.1f×）\n",
-                    命中毫秒, 现算毫秒,
+                    static_cast<long long>(命中毫秒), static_cast<long long>(现算毫秒),
                     命中毫秒 > 0 ? static_cast<double>(现算毫秒) / static_cast<double>(命中毫秒)
                                  : 0.0);
         (void)哨兵;
