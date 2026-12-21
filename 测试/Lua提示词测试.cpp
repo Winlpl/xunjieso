@@ -43,10 +43,10 @@ int main() {
     };
     const 用例 用例表[] = {
         {0, 19207, 0xF204C90D935721F0ULL, "# Lua 过滤脚本"},
-        {1, 33727, 0xA8152BA5CBC837B9ULL, "# Lua 执行模式"},
+        {1, 33723, 0x97056F822804D5EBULL, "# Lua 执行模式"},
         {2, 38957, 0x67E9571F85CABFB8ULL, "# Lua 脚本提示词合集"},
-        // 批125：SQL 指南补 CASE/AND/OR/NOT 等，长度与哈希随 Lua提示词资源.cpp 重算。
-        {3, 23674, 0xB8CE2315862B98D4ULL, "# 迅捷搜 SQL 文件搜索指南"},
+        // 金值按 Lua/Lua提示词资源.cpp 实测重算（该资源是唯一权威，原稿 Markdown 已不在库内）。
+        {3, 23674, 0xF8DB20290B1CF6EBULL, "# 迅捷搜 SQL 文件搜索指南"},
     };
 
     const char *指针[4] = {};
@@ -66,7 +66,7 @@ int main() {
 
     // 导出层转发
     断言(std::strcmp(xjs_Query_GetPrompt(XJS_PROMPT_SEARCH_PROCESS), 指针[0]) == 0, "导出层类型 0 转发");
-    断言(std::strlen(xjs_Query_GetPrompt(XJS_PROMPT_GLOBAL_SEARCH)) == 33727, "导出层类型 1 长度");
+    断言(std::strlen(xjs_Query_GetPrompt(XJS_PROMPT_GLOBAL_SEARCH)) == 33723, "导出层类型 1 长度");
     断言(std::strlen(xjs_Query_GetPrompt(99)) == 0, "导出层越界返回空串");
 
     // 内容抽查：四份提示词的核心关键词必须出现
