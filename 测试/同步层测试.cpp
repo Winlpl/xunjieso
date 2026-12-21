@@ -20,11 +20,20 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <mutex>
 #include <utility>
 #include <vector>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>  // 仅测试用：CreateHardLinkW / GetCurrentProcessId
 #endif
 #include "../同步/USN记录.h"
 #include "../同步/USN分派器.h"
@@ -45,6 +54,7 @@
 
 #ifndef _WIN32
 #include "../平台/平台.h"
+#include "../平台/Unix/POSIX内部.h"
 #endif
 
 namespace {
@@ -452,16 +462,19 @@ int main() {
 
     // ---- 补录必须回放删除/重命名旧名（停机期间删除不能把旧行留成孤儿）----
     {
-        std::uint8_t 记录[94]{};
+        // 夹具自洽：V3 头 76 字节 + 名字 "gone.rtf"（8 个 UTF-16 字符 = 16 字节）
+        // → 记录长 92、名字长 16、缓冲 = 8（下一 USN）+ 92 = 100。
+        // （旧值 记录长 86 / 名字长 10 / 缓冲 94 与 8 字符名字不自洽，写名会越界 6 字节。）
+        std::uint8_t 记录[100]{};
         写64(记录, 0, 7);                        // 下一 USN
-        写32(记录, 8, 86);                       // 记录长
+        写32(记录, 8, 92);                       // 记录长
         写16(记录, 12, 3);                       // V3
         写64(记录, 16, 0x0000000500000123ULL);
         写64(记录, 32, 0x0000000500000005ULL);
         写64(记录, 56, 133612796490000000ULL);   // 时间戳
         写32(记录, 64, USN::文件删除);
         写32(记录, 76, 0x20);
-        写16(记录, 80, 10);
+        写16(记录, 80, 16);
         写16(记录, 82, 76);
         写名(记录, 84, "gone.rtf");
 
@@ -475,6 +488,7 @@ int main() {
         const auto 事件 = 补录队.弹出(0);
         断言(事件.has_value(), "补录删除产生队列事件");
         断言(事件 && 事件->变化类型 == 文件变化类型::删除, "补录删除事件类型为删除");
+        断言(事件 && 事件->文件名 == "gone.rtf", "补录删除事件带完整文件名（夹具自洽）");
     }
 
     断言(迅捷搜::同步::原因转变化类型(USN::重命名新名) == 文件变化类型::重命名, "RENAME_NEW_NAME → 重命名");
@@ -2909,43 +2923,337 @@ int main() {
              "API 新增目录批末投递该目录的子树重扫请求");
     }
 
-    // ---- 队列规模压力：20 万条积压下的压入/弹出必须是线性，不能退化成 O(N²) ----
+    // ---- 队列规模压力：积压下的压入/弹出必须是线性，不能退化成 O(N²) ----
     // 背景：旧实现单 deque + 每次压入全队列线性比对同文件 + 弹出线性找实时事件 +
     // 中间 erase 整段移动；13 万积压时消费速率趋近 0（用户现场 pending 只涨不降）。
+    // 判定用「每条耗时」的比值（与机器快慢、并发负载无关）：规模放大 4 倍，线性实现
+    // 每条耗时基本不变，O(N²) 会涨到约 4 倍；每档取 3 轮最小值抹掉负载尖峰。
+    // 绝对阈值只留宽松兜底（修复前该规模是分钟级）。
     {
-        constexpr int 总数 = 200000;
-        const auto 起点 = std::chrono::steady_clock::now();
-        同步队列 压力队;
-        迅捷搜::同步::USN记录 记录;
-        记录.原因 = 迅捷搜::同步::USN原因::文件创建;
-        记录.时间戳 = 0;  // 1601 年：必然通过弹出时间窗口
-        for (int i = 0; i < 总数; ++i) {
-            记录.文件编号 = static_cast<std::int64_t>(i) + 1;
-            记录.父目录编号 = 10;
-            记录.文件名 = "f" + std::to_string(i) + ".dat";
-            压力队.压入USN创建("C:", 记录, false);
+        const auto 跑一轮 = [](int 总数) {
+            const auto 起点 = std::chrono::steady_clock::now();
+            同步队列 压力队;
+            迅捷搜::同步::USN记录 记录;
+            记录.原因 = 迅捷搜::同步::USN原因::文件创建;
+            记录.时间戳 = 0;  // 1601 年：必然通过弹出时间窗口
+            for (int i = 0; i < 总数; ++i) {
+                记录.文件编号 = static_cast<std::int64_t>(i) + 1;
+                记录.父目录编号 = 10;
+                记录.文件名 = "f" + std::to_string(i) + ".dat";
+                压力队.压入USN创建("C:", 记录, false);
+            }
+            // 再对前 1/10 重复压入：走同文件索引命中的合并/丢弃路径
+            for (int i = 0; i < 总数 / 10; ++i) {
+                记录.文件编号 = static_cast<std::int64_t>(i) + 1;
+                记录.父目录编号 = 10;
+                记录.文件名 = "f" + std::to_string(i) + ".dat";
+                压力队.压入USN删除("C:", 记录, false);
+            }
+            std::size_t 弹出数 = 0;
+            while (压力队.弹出(0).has_value()) {
+                ++弹出数;
+            }
+            const auto 毫秒 = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - 起点)
+                                  .count();
+            断言(弹出数 == static_cast<std::size_t>(总数), "压力队列全部弹出");
+            断言(压力队.数量() == 0, "压力队列弹空");
+            return static_cast<long long>(毫秒);
+        };
+        constexpr int 小规模 = 50000;
+        constexpr int 大规模 = 200000;
+        long long 小毫秒 = 跑一轮(小规模);
+        long long 大毫秒 = 跑一轮(大规模);
+        for (int 轮 = 1; 轮 < 3; ++轮) {
+            小毫秒 = std::min(小毫秒, 跑一轮(小规模));
+            大毫秒 = std::min(大毫秒, 跑一轮(大规模));
         }
-        // 再对前 20000 条重复压入：走同文件索引命中的合并/丢弃路径
-        for (int i = 0; i < 总数 / 10; ++i) {
-            记录.文件编号 = static_cast<std::int64_t>(i) + 1;
-            记录.父目录编号 = 10;
-            记录.文件名 = "f" + std::to_string(i) + ".dat";
-            压力队.压入USN删除("C:", 记录, false);
-        }
-        std::size_t 弹出数 = 0;
-        while (压力队.弹出(0).has_value()) {
-            ++弹出数;
-        }
-        const auto 毫秒 = std::chrono::duration_cast<std::chrono::milliseconds>(
-                              std::chrono::steady_clock::now() - 起点)
-                              .count();
-        断言(弹出数 == static_cast<std::size_t>(总数), "20 万条压力队列全部弹出");
-        断言(压力队.数量() == 0, "压力队列弹空");
-        // 宽松阈值：修复前该规模是分钟级，正常实现应在 1 秒量级。
-        断言(毫秒 < 5000, "20 万条压入+弹出 < 5 秒（线性，不退化为 O(N²)）");
-        std::printf("  [压力] %d 条压入 + %zu 条弹出 = %lld ms\n", 总数, 弹出数,
-                    static_cast<long long>(毫秒));
+        const double 小每条 = static_cast<double>(小毫秒) / 小规模;
+        const double 大每条 = static_cast<double>(大毫秒) / 大规模;
+        断言(大每条 <= 小每条 * 3.0,
+             "规模放大 4 倍，每条耗时不显著上升（线性，不退化为 O(N²)）");
+        断言(大毫秒 < 30000, "20 万条压入+弹出远低于分钟级（绝对兜底）");
+        std::printf("  [压力] %d 条 = %lld ms（%.5f ms/条），%d 条 = %lld ms（%.5f ms/条）\n",
+                    小规模, 小毫秒, 小每条, 大规模, 大毫秒, 大每条);
     }
+
+#ifndef _WIN32
+    // ---- 原子落盘器（POSIX）：临时文件不得跟随预置符号链接，放弃必须清临时文件 ----
+    {
+        const auto 目录 = std::filesystem::temp_directory_path() /
+                          ("xjs_atomic_" + std::to_string(::getpid()));
+        std::filesystem::remove_all(目录);
+        std::filesystem::create_directories(目录);
+        const std::string 目标 = (目录 / "db.dat").string();
+        const std::string 受害者 = (目录 / "victim.txt").string();
+        {
+            std::ofstream 输出(受害者, std::ios::binary | std::ios::trunc);
+            输出 << "PROTECT-ME";
+        }
+        const auto 读文件 = [](const std::string& 路径) {
+            std::ifstream 输入(路径, std::ios::binary);
+            std::string 内容;
+            if (输入) {
+                输入.seekg(0, std::ios::end);
+                内容.resize(static_cast<std::size_t>(输入.tellg()));
+                输入.seekg(0, std::ios::beg);
+                if (!内容.empty()) {
+                    输入.read(内容.data(), static_cast<std::streamsize>(内容.size()));
+                }
+            }
+            return 内容;
+        };
+        const auto 数残留 = [&](const std::string& 排除A, const std::string& 排除B) {
+            std::size_t 残留 = 0;
+            for (const auto& 项 : std::filesystem::directory_iterator(目录)) {
+                const std::string 名 = 项.path().filename().string();
+                if (名 != 排除A && 名 != 排除B) ++残留;
+            }
+            return 残留;
+        };
+
+        auto 落盘器 = 迅捷搜::平台::创建原子落盘器();
+        断言(落盘器 != nullptr, "原子落盘器可创建");
+
+        // 0) 目录 fsync 失败的分级：只有「文件系统不支持对目录 fsync」可当成功，
+        //    EIO/ENOSPC/EDQUOT 这类必须让调用方知道（否则保存会假报成功）。
+        断言(迅捷搜::平台::目录落盘错误可忽略(EINVAL), "EINVAL（不支持目录 fsync）可忽略");
+        断言(迅捷搜::平台::目录落盘错误可忽略(ENOTSUP), "ENOTSUP 可忽略");
+        断言(迅捷搜::平台::目录落盘错误可忽略(ENOSYS), "ENOSYS 可忽略");
+        断言(!迅捷搜::平台::目录落盘错误可忽略(EIO), "EIO 必须报失败");
+        断言(!迅捷搜::平台::目录落盘错误可忽略(ENOSPC), "ENOSPC 必须报失败");
+        断言(!迅捷搜::平台::目录落盘错误可忽略(EDQUOT), "EDQUOT 必须报失败");
+
+        // 1) 正常往返：写 → 提交 → 正式文件内容正确，目录里不留临时文件。
+        {
+            std::string 错误;
+            auto 流 = 落盘器->开始(目标, &错误);
+            断言(流 != nullptr, "正常路径可开始");
+            const std::string 内容 = "hello-atomic";
+            断言(流->写(内容.data(), 内容.size()), "写入临时文件");
+            断言(流->提交(&错误), "提交成功");
+            断言(读文件(目标) == 内容, "提交后正式文件内容正确");
+            断言(数残留("db.dat", "victim.txt") == 0, "提交后目录内无临时文件残留");
+        }
+
+        // 2) 预置符号链接：旧实现 open(目标.tmp, O_CREAT|O_TRUNC) 会跟随链接，
+        //    把受害者文件截断并覆写；rename 还会把链接本身搬成正式文件。
+        {
+            const std::string 旧临时 = 目标 + ".tmp";
+            ::unlink(旧临时.c_str());
+            断言(::symlink(受害者.c_str(), 旧临时.c_str()) == 0, "预置符号链接成功");
+            std::string 错误;
+            auto 流 = 落盘器->开始(目标, &错误);
+            bool 提交成功 = false;
+            if (流 != nullptr) {
+                const std::string 内容 = "second-write";
+                流->写(内容.data(), 内容.size());
+                提交成功 = 流->提交(&错误);
+            }
+            断言(读文件(受害者) == "PROTECT-ME",
+                 "预置符号链接不得被跟随：受害者文件原样保留");
+            断言(!提交成功 || 读文件(目标) == "second-write",
+                 "符号链接场景下若提交成功，正式文件必须是新内容");
+            ::unlink(旧临时.c_str());
+        }
+
+        // 2b) 候选临时名全被占用：重试上限用尽必须报失败，且不触碰任何已有文件。
+        //     临时名 = 目标 + ".tmp." + pid + "." + 进程内递增序号（序号静态从 0 起），
+        //     这里铺 512 个，覆盖重试窗口内可能取到的全部序号。
+        {
+            const std::string 原目标 = 读文件(目标);
+            std::vector<std::string> 占位;
+            for (int i = 0; i < 512; ++i) {
+                const std::string 名 = 目标 + ".tmp." +
+                                       std::to_string(static_cast<long long>(::getpid())) + "." +
+                                       std::to_string(i);
+                if (::symlink(受害者.c_str(), 名.c_str()) == 0) {
+                    占位.push_back(名);
+                }
+            }
+            std::string 错误;
+            auto 流 = 落盘器->开始(目标, &错误);
+            断言(流 == nullptr, "候选临时名全被占用 → 开始失败");
+            断言(!错误.empty(), "开始失败必须带错误原因");
+            断言(读文件(受害者) == "PROTECT-ME", "全占用场景下受害者文件原样保留");
+            断言(读文件(目标) == 原目标, "全占用场景下正式文件不被改动");
+            for (const auto& 名 : 占位) {
+                ::unlink(名.c_str());
+            }
+        }
+
+        // 2c) 占用解除后必须恢复正常保存。
+        {
+            std::string 错误;
+            auto 流 = 落盘器->开始(目标, &错误);
+            断言(流 != nullptr, "占用解除后可开始");
+            if (流 != nullptr) {
+                const std::string 内容 = "after-occupied";
+                断言(流->写(内容.data(), 内容.size()), "写入临时文件");
+                断言(流->提交(&错误), "占用解除后提交成功");
+                断言(读文件(目标) == 内容, "占用解除后正式文件内容正确");
+            }
+            断言(数残留("db.dat", "victim.txt") == 0, "提交后目录内无临时文件残留");
+        }
+
+        // 3) 放弃：临时文件必须清掉，正式文件不动。
+        {
+            std::string 错误;
+            auto 流 = 落盘器->开始(目标, &错误);
+            断言(流 != nullptr, "放弃场景可开始");
+            const std::string 内容 = "abandoned";
+            流->写(内容.data(), 内容.size());
+            流->放弃();
+            断言(数残留("db.dat", "victim.txt") == 0, "放弃后临时文件已清理");
+            断言(读文件(目标) != 内容, "放弃不改动正式文件");
+        }
+
+        std::filesystem::remove_all(目录);
+    }
+#else
+    // ---- 原子落盘器（Windows）：临时文件不得覆盖/截断已存在路径（硬链接、符号链接） ----
+    // 旧实现固定 "<目标>.tmp" + CREATE_ALWAYS：预置硬链接时会把受害者文件截断覆写
+    // （实测：CREATE_ALWAYS 打开硬链接后受害者文件被清空），符号链接同理。
+    {
+        const std::filesystem::path 目录 =
+            std::filesystem::temp_directory_path() /
+            ("xjs_atomic_win_" +
+             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::remove_all(目录);
+        std::filesystem::create_directories(目录);
+        const std::filesystem::path 目标路径 = 目录 / "db.dat";
+        const std::filesystem::path 受害者路径 = 目录 / "victim.txt";
+        // 引擎接口收 UTF-8；文件读写一律走 path，避免非 ASCII 临时目录按 ACP 走偏。
+        const auto 转UTF8 = [](const std::filesystem::path& 路径) {
+            const auto 宽 = 路径.u8string();  // C++20 返回 std::u8string，需显式转 char
+            std::string 结果;
+            结果.reserve(宽.size());
+            for (const char8_t 字符 : 宽) {
+                结果.push_back(static_cast<char>(字符));
+            }
+            return 结果;
+        };
+        const std::string 目标 = 转UTF8(目标路径);
+        {
+            std::ofstream 输出(受害者路径, std::ios::binary | std::ios::trunc);
+            输出 << "PROTECT-ME";
+        }
+        const auto 读文件 = [](const std::filesystem::path& 路径) {
+            std::ifstream 输入(路径, std::ios::binary);
+            std::string 内容;
+            if (输入) {
+                输入.seekg(0, std::ios::end);
+                内容.resize(static_cast<std::size_t>(输入.tellg()));
+                输入.seekg(0, std::ios::beg);
+                if (!内容.empty()) {
+                    输入.read(内容.data(), static_cast<std::streamsize>(内容.size()));
+                }
+            }
+            return 内容;
+        };
+        const auto 数残留 = [&](const std::string& 排除A, const std::string& 排除B) {
+            std::size_t 残留 = 0;
+            for (const auto& 项 : std::filesystem::directory_iterator(目录)) {
+                const std::string 名 = 项.path().filename().string();
+                if (名 != 排除A && 名 != 排除B) ++残留;
+            }
+            return 残留;
+        };
+
+        auto 落盘器 = 迅捷搜::平台::创建原子落盘器();
+        断言(落盘器 != nullptr, "原子落盘器可创建");
+
+        // 1) 正常往返：写 → 提交 → 正式文件内容正确，目录里不留临时文件。
+        {
+            std::string 错误;
+            auto 流 = 落盘器->开始(目标, &错误);
+            断言(流 != nullptr, "正常路径可开始");
+            const std::string 内容 = "hello-atomic";
+            断言(流->写(内容.data(), 内容.size()), "写入临时文件");
+            断言(流->提交(&错误), "提交成功");
+            断言(读文件(目标路径) == 内容, "提交后正式文件内容正确");
+            断言(数残留("db.dat", "victim.txt") == 0, "提交后目录内无临时文件残留");
+        }
+
+        // 2) 旧实现固定临时名被预置硬链接：CREATE_ALWAYS 会把受害者截断覆写。
+        {
+            std::filesystem::path 旧临时 = 目标路径;
+            旧临时 += ".tmp";
+            断言(::CreateHardLinkW(旧临时.wstring().c_str(), 受害者路径.wstring().c_str(),
+                                   nullptr) != FALSE,
+                 "预置硬链接成功");
+            std::string 错误;
+            auto 流 = 落盘器->开始(目标, &错误);
+            bool 提交成功 = false;
+            if (流 != nullptr) {
+                const std::string 内容 = "second-write";
+                流->写(内容.data(), 内容.size());
+                提交成功 = 流->提交(&错误);
+            }
+            断言(读文件(受害者路径) == "PROTECT-ME",
+                 "预置硬链接不得被覆盖：受害者文件原样保留");
+            断言(!提交成功 || 读文件(目标路径) == "second-write",
+                 "硬链接场景下若提交成功，正式文件必须是新内容");
+            std::error_code 码;
+            std::filesystem::remove(旧临时, 码);
+        }
+
+        // 2b) 候选临时名全被占用：重试上限用尽必须报失败，且不触碰任何已有文件。
+        //     临时名 = 目标 + ".tmp." + pid + "." + 进程内递增序号（序号静态从 0 起），
+        //     这里铺 512 个，覆盖重试窗口内可能取到的全部序号。
+        {
+            const std::string 原目标 = 读文件(目标路径);
+            const std::string pid = std::to_string(static_cast<long long>(::GetCurrentProcessId()));
+            std::vector<std::filesystem::path> 占位;
+            for (int i = 0; i < 512; ++i) {
+                std::filesystem::path 名 = 目标路径;
+                名 += ".tmp." + pid + "." + std::to_string(i);
+                if (::CreateHardLinkW(名.wstring().c_str(), 受害者路径.wstring().c_str(),
+                                      nullptr) != FALSE) {
+                    占位.push_back(名);
+                }
+            }
+            std::string 错误;
+            auto 流 = 落盘器->开始(目标, &错误);
+            断言(流 == nullptr, "候选临时名全被占用 → 开始失败");
+            断言(!错误.empty(), "开始失败必须带错误原因");
+            断言(读文件(受害者路径) == "PROTECT-ME", "全占用场景下受害者文件原样保留");
+            断言(读文件(目标路径) == 原目标, "全占用场景下正式文件不被改动");
+            std::error_code 码;
+            for (const auto& 名 : 占位) {
+                std::filesystem::remove(名, 码);
+            }
+        }
+
+        // 2c) 占用解除后必须恢复正常保存。
+        {
+            std::string 错误;
+            auto 流 = 落盘器->开始(目标, &错误);
+            断言(流 != nullptr, "占用解除后可开始");
+            if (流 != nullptr) {
+                const std::string 内容 = "after-occupied";
+                断言(流->写(内容.data(), 内容.size()), "写入临时文件");
+                断言(流->提交(&错误), "占用解除后提交成功");
+                断言(读文件(目标路径) == 内容, "占用解除后正式文件内容正确");
+            }
+            断言(数残留("db.dat", "victim.txt") == 0, "提交后目录内无临时文件残留");
+        }
+
+        // 3) 放弃：临时文件必须清掉，正式文件不动。
+        {
+            std::string 错误;
+            auto 流 = 落盘器->开始(目标, &错误);
+            断言(流 != nullptr, "放弃场景可开始");
+            const std::string 内容 = "abandoned";
+            流->写(内容.data(), 内容.size());
+            流->放弃();
+            断言(数残留("db.dat", "victim.txt") == 0, "放弃后临时文件已清理");
+            断言(读文件(目标路径) != 内容, "放弃不改动正式文件");
+        }
+
+        std::filesystem::remove_all(目录);
+    }
+#endif
 
     std::printf("=== 同步层测试：%d 项断言，%d 项失败 ===\n", g_断言, g_失败);
     return g_失败 == 0 ? 0 : 1;
