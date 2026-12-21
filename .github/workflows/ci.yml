@@ -38,9 +38,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      # 仓库 .gitignore 明确不入库第三方预编译 .lib；CI 在全新检出上补齐：
-      #   libpg_query 用仓库内 build_x64.bat 从源码编；
-      #   oneTBB / PCRE2 用 runner 自带 vcpkg 的 x64-windows-static（与项目 /MT 对齐）。
+      # 仓库 .gitignore 明确不入库第三方预编译 .lib；CI 在全新检出上从官方源码构建补齐：
+      #   libpg_query 用仓库内 build_x64.bat；
+      #   PCRE2 10.47 与 oneTBB 2022.2.0 用 CMake 静态 /MT 构建，与项目运行时库一致。
       - name: Build libpg_query
         shell: pwsh
         run: |
@@ -52,27 +52,42 @@ jobs:
           Copy-Item build_x64/pg_query.lib ../x64/pg_query.lib -Force
           Pop-Location
 
-      - name: Install TBB and PCRE2
+      - name: Build TBB and PCRE2
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $vcpkg = $null
-          foreach ($root in @($env:VCPKG_ROOT, $env:VCPKG_INSTALLATION_ROOT, 'C:\vcpkg')) {
-            if ($root -and (Test-Path (Join-Path $root 'vcpkg.exe'))) {
-              $vcpkg = Join-Path $root 'vcpkg.exe'
-              break
-            }
-          }
-          if (-not $vcpkg) { throw 'vcpkg.exe not found' }
-          Write-Host "vcpkg: $vcpkg"
-          & $vcpkg install tbb:x64-windows-static pcre2:x64-windows-static
-          if ($LASTEXITCODE -ne 0) { throw "vcpkg install failed" }
-          $instLib = Join-Path (Split-Path $vcpkg) 'installed/x64-windows-static/lib'
-          Copy-Item (Join-Path $instLib 'tbb12.lib') 依赖/TBB/lib/tbb12.lib -Force
-          Copy-Item (Join-Path $instLib 'pcre2-8.lib') 依赖/pcre2/lib/x64/pcre2-8-static.lib -Force
-          if (Test-Path (Join-Path $instLib 'pcre2-16.lib')) {
-            Copy-Item (Join-Path $instLib 'pcre2-16.lib') 依赖/pcre2/lib/x64/pcre2-16-static.lib -Force
-          }
+          $deps = Join-Path ($env:RUNNER_TEMP ? $env:RUNNER_TEMP : $env:TEMP) 'xjs-deps'
+          New-Item -ItemType Directory -Force -Path $deps | Out-Null
+
+          Write-Host '== PCRE2 10.47 =='
+          curl.exe -sSL --retry 3 -o "$deps\pcre2.tar.gz" "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.47/pcre2-10.47.tar.gz"
+          if ($LASTEXITCODE -ne 0) { throw "download pcre2 failed" }
+          tar.exe -xzf "$deps\pcre2.tar.gz" -C $deps
+          if ($LASTEXITCODE -ne 0) { throw "extract pcre2 failed" }
+          cmake -S "$deps\pcre2-10.47" -B "$deps\pcre2-build" -G "Visual Studio 17 2022" -A x64 `
+            -DBUILD_SHARED_LIBS=OFF -DPCRE2_BUILD_PCRE2_8=ON -DPCRE2_BUILD_PCRE2_16=OFF `
+            -DPCRE2_BUILD_TESTS=OFF -DPCRE2_BUILD_PCRE2GREP=OFF `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          if ($LASTEXITCODE -ne 0) { throw "configure pcre2 failed" }
+          cmake --build "$deps\pcre2-build" --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw "build pcre2 failed" }
+          $pcreLib = Get-ChildItem "$deps\pcre2-build" -Recurse -Filter "pcre2-8-static.lib" | Select-Object -First 1
+          if (-not $pcreLib) { throw "pcre2-8-static.lib not found" }
+          Copy-Item $pcreLib.FullName 依赖/pcre2/lib/x64/pcre2-8-static.lib -Force
+
+          Write-Host '== oneTBB 2022.2.0 =='
+          curl.exe -sSL --retry 3 -o "$deps\tbb.tar.gz" "https://github.com/uxlfoundation/oneTBB/archive/refs/tags/v2022.2.0.tar.gz"
+          if ($LASTEXITCODE -ne 0) { throw "download oneTBB failed" }
+          tar.exe -xzf "$deps\tbb.tar.gz" -C $deps
+          if ($LASTEXITCODE -ne 0) { throw "extract oneTBB failed" }
+          cmake -S "$deps\oneTBB-2022.2.0" -B "$deps\tbb-build" -G "Visual Studio 17 2022" -A x64 `
+            -DTBB_TEST=OFF -DBUILD_SHARED_LIBS=OFF -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          if ($LASTEXITCODE -ne 0) { throw "configure oneTBB failed" }
+          cmake --build "$deps\tbb-build" --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw "build oneTBB failed" }
+          $tbbLib = Get-ChildItem "$deps\tbb-build" -Recurse -File | Where-Object { $_.Name -eq 'tbb12.lib' } | Select-Object -First 1
+          if (-not $tbbLib) { throw "tbb12.lib not found" }
+          Copy-Item $tbbLib.FullName 依赖/TBB/lib/tbb12.lib -Force
 
       - name: Configure
         run: cmake --preset windows-x64
