@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <string>
@@ -26,10 +27,11 @@ namespace 迅捷搜::存储 {
 using 工具::字节序::读小端;
 using 工具::字节序::读小端8;
 
-加载状态 加载镜像到数据库从文件(const std::filesystem::path& 文件路径,
-                                std::string_view 本机硬件码, 数据库镜像& 镜像,
-                                std::unique_ptr<数据库内存>& 数据库, std::string* 原因,
-                                const 加载计时点& 计时) {
+namespace {
+
+加载状态 流式加载实现(const std::filesystem::path& 文件路径, std::string_view 本机硬件码,
+                    数据库镜像& 镜像, std::unique_ptr<数据库内存>& 数据库, std::string* 原因,
+                    const 加载计时点& 计时) {
     auto 失败 = [&](加载状态 状态, const char* 文本) {
         数据库.reset();
         if (原因 != nullptr) *原因 = 文本;
@@ -157,6 +159,40 @@ using 工具::字节序::读小端8;
         行区起点 += 2 + 2 * static_cast<std::size_t>(字典数);
     }
 
+    // v2.4 掩码列：先读 [8B 负载长][RLE 掩码流] 并预检——确认掩码流恰好描述 总槽数 个槽、
+    // 且非空行数不超过剩余字节之后，才按槽数预建行区。坏库/伪造库不得先把行区分配出去。
+    std::vector<std::uint8_t> 掩码流;
+    std::size_t 掩码段长 = 0;
+    {
+        std::ifstream 掩码输入(文件路径, std::ios::binary);
+        if (!掩码输入) return 失败(加载状态::文件不存在, "打开行掩码段失败");
+        掩码输入.seekg(static_cast<std::streamoff>(行区起点), std::ios::beg);
+        std::uint8_t 掩码头[8] = {};
+        掩码输入.read(reinterpret_cast<char*>(掩码头), 8);
+        if (掩码输入.gcount() != 8) return 失败(加载状态::行数据损坏, "行掩码段读取失败");
+        const std::uint64_t 掩码流长 = 读小端8(掩码头);
+        if (掩码流长 > 总文件字节 - 行区起点 - 8) {
+            return 失败(加载状态::行数据损坏, "行掩码段越界");
+        }
+        掩码流.resize(static_cast<std::size_t>(掩码流长));
+        if (!掩码流.empty()) {
+            掩码输入.read(reinterpret_cast<char*>(掩码流.data()),
+                       static_cast<std::streamsize>(掩码流.size()));
+            if (掩码输入.gcount() != static_cast<std::streamsize>(掩码流.size())) {
+                return 失败(加载状态::行数据损坏, "行掩码流读取不完整");
+            }
+        }
+        掩码段长 = 8 + static_cast<std::size_t>(掩码流长);
+        std::size_t 非空行数 = 0;
+        if (!数据库镜像内部::预检掩码流(掩码流.data(), 掩码流.size(), 总槽数, &非空行数, 原因)) {
+            return 失败(加载状态::行数据损坏, "行掩码流损坏");
+        }
+        const std::size_t 行载荷起点 = 行区起点 + 掩码段长;
+        if (行载荷起点 > 总文件字节 || 非空行数 > 总文件字节 - 行载荷起点) {
+            return 失败(加载状态::行数据损坏, "行区字节不足: 非空行数超过剩余字节");
+        }
+    }
+
     数据库 = std::make_unique<数据库内存>(镜像.字段);
     if (!数据库->预建区块(总槽数, false)) {
         return 失败(加载状态::行数据损坏, "行区块预建失败");
@@ -180,31 +216,11 @@ using 工具::字节序::读小端8;
     std::ifstream 行输入(文件路径, std::ios::binary);
     if (!行输入) return 失败(加载状态::文件不存在, "打开行区失败");
 
-    // v2.4 掩码列：先读 [8B 负载长][RLE 掩码流]，再顺序读逐行载荷。
+    // 预检已过，这里按 总槽数 展开掩码列（解析掩码流会按槽数预留两个向量）。
     std::vector<std::uint8_t> 掩码列;
     std::vector<std::uint8_t> 空列;
-    std::size_t 掩码段长 = 0;
-    {
-        行输入.seekg(static_cast<std::streamoff>(行区起点), std::ios::beg);
-        std::uint8_t 掩码头[8] = {};
-        行输入.read(reinterpret_cast<char*>(掩码头), 8);
-        if (行输入.gcount() != 8) return 失败(加载状态::行数据损坏, "行掩码段读取失败");
-        const std::uint64_t 掩码流长 = 读小端8(掩码头);
-        if (掩码流长 > 总文件字节 - 行区起点 - 8) {
-            return 失败(加载状态::行数据损坏, "行掩码段越界");
-        }
-        std::vector<std::uint8_t> 掩码流(static_cast<std::size_t>(掩码流长));
-        if (!掩码流.empty()) {
-            行输入.read(reinterpret_cast<char*>(掩码流.data()),
-                       static_cast<std::streamsize>(掩码流.size()));
-            if (行输入.gcount() != static_cast<std::streamsize>(掩码流.size())) {
-                return 失败(加载状态::行数据损坏, "行掩码流读取不完整");
-            }
-        }
-        if (!数据库镜像内部::解析掩码流(掩码流.data(), 掩码流.size(), 总槽数, 掩码列, 空列, 原因)) {
-            return 失败(加载状态::行数据损坏, "行掩码流损坏");
-        }
-        掩码段长 = 8 + static_cast<std::size_t>(掩码流长);
+    if (!数据库镜像内部::解析掩码流(掩码流.data(), 掩码流.size(), 总槽数, 掩码列, 空列, 原因)) {
+        return 失败(加载状态::行数据损坏, "行掩码流损坏");
     }
     行输入.seekg(static_cast<std::streamoff>(行区起点 + 掩码段长), std::ios::beg);
     std::size_t 缓冲有效 = 0;
@@ -342,6 +358,23 @@ using 工具::字节序::读小端8;
         return 尾状态;
     }
     return 加载状态::成功;
+}
+
+}  // namespace
+
+加载状态 加载镜像到数据库从文件(const std::filesystem::path& 文件路径,
+                                std::string_view 本机硬件码, 数据库镜像& 镜像,
+                                std::unique_ptr<数据库内存>& 数据库, std::string* 原因,
+                                const 加载计时点& 计时) {
+    try {
+        return 流式加载实现(文件路径, 本机硬件码, 镜像, 数据库, 原因, 计时);
+    } catch (const std::bad_alloc&) {
+        // 掩码流预检已挡掉坏库；这里只兜「伪造库声称海量槽位」把分配器打爆的情况，
+        // 转成加载失败，不让异常穿过 C 接口把宿主进程带走。
+        数据库.reset();
+        if (原因 != nullptr) *原因 = "内存不足: 行区或名字池分配失败";
+        return 加载状态::行数据损坏;
+    }
 }
 
 }  // namespace 迅捷搜::存储
