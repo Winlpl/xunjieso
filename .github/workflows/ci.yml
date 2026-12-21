@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install system dependencies
         run: |
@@ -36,7 +36,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # 仓库 .gitignore 明确不入库第三方预编译 .lib；CI 在全新检出上补齐：
       #   libpg_query 用仓库内 build_x64.bat 从源码编；
@@ -46,11 +46,11 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
 
-          Push-Location 依赖/libpg_query
-          cmd /c "echo 1| build_x64.bat"
+          Push-Location 依赖/libpg_query/源码
+          cmd /c "echo 1| ..\build_x64.bat"
           if ($LASTEXITCODE -ne 0) { throw "libpg_query build_x64.bat failed" }
-          New-Item -ItemType Directory -Force -Path x64 | Out-Null
-          Copy-Item build_x64/pg_query.lib x64/pg_query.lib -Force
+          New-Item -ItemType Directory -Force -Path ../x64 | Out-Null
+          Copy-Item build_x64/pg_query.lib ../x64/pg_query.lib -Force
           Pop-Location
 
           $vcpkg = if ($env:VCPKG_ROOT) { Join-Path $env:VCPKG_ROOT 'vcpkg.exe' } else { 'C:\vcpkg\vcpkg.exe' }

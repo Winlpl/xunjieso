@@ -1,0 +1,3 @@
+# Windows 批处理文件必须保持 CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
