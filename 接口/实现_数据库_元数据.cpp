@@ -24,39 +24,39 @@ XJS_API BOOL XJS_CALL xjs_db_SetPerformanceSwitch(xjs_engine* engine, BOOL enabl
     if (!公开写闸(engine)) {
         return FALSE;
     }
-    engine->加载保存统计开关 = enable != FALSE;
+    engine->加载保存统计开关.store(enable != FALSE, std::memory_order_relaxed);
     engine->锁.解写锁();
     return TRUE;
 }
 
 XJS_API BOOL XJS_CALL xjs_db_IsPerformanceSwitch(xjs_engine* engine) {
-    return (engine != nullptr && engine->加载保存统计开关) ? TRUE : FALSE;
+    return (engine != nullptr && engine->加载保存统计开关.load(std::memory_order_relaxed)) ? TRUE : FALSE;
 }
 
 XJS_API BOOL XJS_CALL xjs_db_SetScanPerformanceSwitch(xjs_engine* engine, BOOL enable) {
     if (!公开写闸(engine)) {
         return FALSE;
     }
-    engine->遍历统计开关 = enable != FALSE;
+    engine->遍历统计开关.store(enable != FALSE, std::memory_order_relaxed);
     engine->锁.解写锁();
     return TRUE;
 }
 
 XJS_API BOOL XJS_CALL xjs_db_IsScanPerformanceSwitch(xjs_engine* engine) {
-    return (engine != nullptr && engine->遍历统计开关) ? TRUE : FALSE;
+    return (engine != nullptr && engine->遍历统计开关.load(std::memory_order_relaxed)) ? TRUE : FALSE;
 }
 
 XJS_API BOOL XJS_CALL xjs_db_SetDefaultQuerySave(xjs_engine* engine, BOOL enable) {
     if (!公开写闸(engine)) {
         return FALSE;
     }
-    engine->默认查询是否落盘 = enable != FALSE;
+    engine->默认查询是否落盘.store(enable != FALSE, std::memory_order_relaxed);
     engine->锁.解写锁();
     return TRUE;
 }
 
 XJS_API BOOL XJS_CALL xjs_db_IsDefaultQuerySave(xjs_engine* engine) {
-    return (engine != nullptr && engine->默认查询是否落盘) ? TRUE : FALSE;
+    return (engine != nullptr && engine->默认查询是否落盘.load(std::memory_order_relaxed)) ? TRUE : FALSE;
 }
 
 // 旧源 API:1769-1900：附加主键 置/取/查/删。写入不持引擎锁，只持附加数据锁；

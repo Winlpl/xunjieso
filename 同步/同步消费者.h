@@ -93,7 +93,7 @@ public:
 
         struct 统计配置 {
             迅捷搜::工具::性能统计* 表 = nullptr;
-            const bool* 开关 = nullptr;
+            const std::atomic<bool>* 开关 = nullptr;
             int 属性查询 = -1;
             int 同步处理 = -1;
             int 事件总耗时 = -1;
@@ -166,6 +166,9 @@ public:
         int 归还暂存 = -1;
         int 收缩 = -1;
         int 检查 = -1;
+        // 统计开关（空=单测/无开关恒开）：空闲分支与批末共用同一个引擎原子，
+        // 关掉后空闲三段也必须停止采样（此前硬编码 true，开关形同虚设）。
+        const std::atomic<bool>* 开关 = nullptr;
     };
     空闲计时配置 取空闲计时配置() const;
 
@@ -209,7 +212,8 @@ private:
 
     bool 处理API(const 同步事件& 事件,
                  const 迅捷搜::平台::基础文件信息* 预读属性,
-                 bool 预读有效, 统计& 结果, 同步后载荷& 同步后);
+                 bool 预读有效, const std::vector<std::string>& 硬链接路径,
+                 统计& 结果, 同步后载荷& 同步后);
 
     // 归并成功后清掉「新行待可见」计数（三处成功路径共用；未成功不清，下批重试）。
     void 新增行待可见清零() {
@@ -311,7 +315,13 @@ private:
     int m_统计_空闲归还暂存 = -1;
     int m_统计_空闲收缩 = -1;
     int m_统计_空闲检查 = -1;
-    const bool* m_统计开关 = nullptr;
+    const std::atomic<bool>* m_统计开关 = nullptr;
+    // 统计开关统一读口（单一入口）：空指针=单测/无开关（恒开）；否则读引擎原子，
+    // 宿主运行期改值立即生效。关闭时**所有**埋点都不采样——逐事件、批末、结果变化通知、
+    // 空闲分支分段一处不漏（此前结果变化通知与空闲三段硬编码 true，开关关不干净）。
+    bool 统计启用() const noexcept {
+        return m_统计开关 == nullptr || m_统计开关->load(std::memory_order_relaxed);
+    }
     // D-326：默认查询序上次提交的时刻（毫秒，steady_clock）。队列持续非空（journal 回放/
     // 事件风暴）时也要按时间兜底提交，否则新行长时间进不了可搜索视图（同步了却搜不到）。
     std::int64_t m_上次默认序提交毫秒 = 0;

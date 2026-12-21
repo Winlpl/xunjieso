@@ -143,6 +143,8 @@ inline constexpr const char* 导出名单[] = {
     "xjs_sync_IsPerformanceSwitch",
     "xjs_sync_SetDriveWatch",
     "xjs_sync_IsDriveWatch",
+    "xjs_SetValue",
+    "xjs_GetValue",
     "xjs_db_SetParentSizeSync",
     "xjs_db_IsParentSizeSync",
     "xjs_db_SetDefaultQuerySave",
@@ -275,5 +277,5 @@ inline constexpr const char* 导出名单[] = {
     "xjs_result_GetSQLErrorLength",
     "xjs_result_GetSQLJson",
 };
-inline constexpr int 导出名单数量 = 270;
+inline constexpr int 导出名单数量 = 272;
 }  // namespace 迅捷搜测试

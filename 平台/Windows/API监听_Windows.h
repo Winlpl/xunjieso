@@ -52,8 +52,20 @@ public:
 private:
     void 循环();
     void 处理缓冲(const std::uint8_t* 缓冲);
+    // 把暂存的待定删除真正压入队列（事件顺序：删除先于后续通知）。返回是否入队。
+    bool 冲刷待定删除();
+    // 队列背压丢事件/内核缓冲溢出时投递根重扫（只入队，不在此线程扫盘）。
+    void 请求溢出重扫();
+    // 内核缓冲溢出（ERROR_NOTIFY_ENUM_DIR）：该段变化已被系统丢弃，无法逐条补。
+    // 上报给引擎转成通用错误回调（与队列硬上限丢弃同一口径）；卷根回退监听同样上报。
+    void 通知内核溢出();
 
     std::wstring m_目录路径;
+    // 跨 completion 包的重命名/伪删除配对状态（见 API监听_Windows.cpp 处理缓冲 注释）：
+    // 仅大小写改名时系统先单独投一条 REMOVED(旧名) 再投 RENAMED_OLD(旧名)+RENAMED_NEW(新名)，
+    // 待定删除等到下一条通知（或短超时）才能判定是伪删除还是真删除。
+    std::wstring m_待定删除路径;
+    std::wstring m_旧全路径;
     std::wstring m_目录前缀;  // 监听目录 + 末尾 '\'（ReadDirectoryChangesW 返回相对此目录的路径）
     std::wstring m_盘符前缀;  // "E:\"
     std::size_t m_盘符索引 = 0;

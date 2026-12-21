@@ -62,11 +62,18 @@ struct 基础文件信息 {
     std::int64_t 访问时间 = 0;
     std::uint32_t 属性 = 0;
     bool 是目录 = false;
+    // 硬链接数（0 = 未知/该查询路径取不到）。USN 修改事件只有硬链接数 > 1 才需要
+    // 枚举同源路径同步兄弟行；GetFileAttributesExW 路径不提供，保持 0。
+    std::uint32_t 硬链接数 = 0;
 };
 
 // 读取基础文件信息；目标不存在/无权限返回 false。POSIX 用 stat（跟随符号链接），Windows 用
 // GetFileAttributesExW。仅扫描/同步路径使用，不替代 Shell 属性库。
 bool 读取基础文件信息(std::string_view 路径UTF8, 基础文件信息& 信息);
+
+// 枚举与给定路径同源的硬链接完整路径（含自身）；仅当硬链接数 > 1 时填 列表，
+// 单链接/非 NTFS/失败返回 false 且 列表 为空。Windows 走 FindFirstFileNameW；POSIX 无此概念恒 false。
+bool 枚举文件硬链接路径(std::string_view 路径UTF8, std::vector<std::string>& 完整路径列表);
 
 // 路径当前是否是卷挂载点（POSIX 比较自身与父目录 st_dev；Windows 认盘符根 "X:" / "X:\"）。
 // 只用于“这个已登记根是卷根还是普通目录”的口径判断，不参与扫描遍历。
@@ -94,6 +101,12 @@ public:
 
     // 成功填充 信息 并返回 true；失败返回 false（调用方按事件类型处置，不会改走按路径查询）。
     bool 查询(char 盘符字母, std::uint64_t 文件编号, 基础文件信息& 信息) const;
+
+    // 按卷+文件编号枚举同源硬链接完整路径（含调用方已知的路径在内全部条目）。
+    // USN 轨硬链接行共享文件编号，修改事件需据此同步其余兄弟行；仅多链接时调用。
+    // 失败/卷未登记/文件已删返回 false 且不改 完整路径列表。
+    bool 枚举硬链接路径(char 盘符字母, std::uint64_t 文件编号,
+                        std::vector<std::string>& 完整路径列表) const;
 
     // 读 MFT 记录没成功的次数（不含"记录已删"这种正常结局），按盘计数，供 /stats 观察。
     std::uint64_t 读记录失败数(char 盘符字母) const;

@@ -117,6 +117,30 @@ XJS_API const char* XJS_CALL xjs_db_GetMemorySizeString(xjs_engine* engine) {
     const long long 空行扫描毫秒 = std::chrono::duration_cast<std::chrono::milliseconds>(
                                        std::chrono::steady_clock::now() - 空行扫描起).count();
     const 迅捷搜::平台::进程内存 进程 = 迅捷搜::平台::取进程内存占用();
+    // 下面格式化用的引擎数据一律在读锁内快照：锁外再碰 数据库/默认查询序 指针或 默认查询序 的分段容器，
+    // 会与写锁内的 确认归并/段插入/重建搜索资源（整体替换指针）撞车。
+    const long long 记录数量 = engine->数据库 != nullptr ? engine->数据库->记录数量() : 0;
+    const std::size_t 数据表区块容量 =
+        engine->数据库 != nullptr ? engine->数据库->区块容量字节() : 0;
+    const std::size_t 已归还字节 = engine->数据库 != nullptr ? engine->数据库->已归还字节() : 0;
+    const std::size_t 已归还页数 = engine->数据库 != nullptr ? engine->数据库->已归还页数() : 0;
+    std::size_t 默认序主数组空闲容量 = 0;
+    std::size_t 默认序暂存容量 = 0;
+    std::size_t 默认序视图字节 = 0;
+    std::size_t 默认序分段字节 = 0;
+    std::size_t 默认序索引字节 = 0;
+    std::size_t 默认序段数 = 0;
+    std::size_t 默认序分段空余 = 0;
+    if (engine->默认查询序 != nullptr) {
+        const auto *序 = engine->默认查询序.get();
+        默认序主数组空闲容量 = 序->主数组空闲容量();
+        默认序暂存容量 = 序->暂存容量();
+        默认序视图字节 = 序->视图容量字节();
+        默认序分段字节 = 序->分段容量字节();
+        默认序索引字节 = 序->索引容量字节();
+        默认序段数 = 序->段数();
+        默认序分段空余 = 序->分段空余条数();
+    }
     // 逐结果对象明细：登记锁内拷贝各件容量，锁外格式化（避免持锁拼接字符串）。
     struct 结果行 {
         std::size_t ID数组 = 0, 查询顺序 = 0, SQL输出 = 0, 统计列 = 0;
@@ -149,17 +173,13 @@ XJS_API const char* XJS_CALL xjs_db_GetMemorySizeString(xjs_engine* engine) {
     // 数据表"剩余"= 区块容量（含整块尾块）+ 空ID队列 − 账面(槽数×行宽 + 空ID×4)。
     // 不能用 实块 − 账面：实块口径已扣掉整页归还，会把尾块剩余吞掉显示成 0。
     const std::size_t 数据表剩余 =
-        engine->数据库 != nullptr &&
-                engine->数据库->区块容量字节() + 分项.空ID字节 > 分项.数据表账面
-            ? engine->数据库->区块容量字节() + 分项.空ID字节 - 分项.数据表账面
+        数据表区块容量 + 分项.空ID字节 > 分项.数据表账面
+            ? 数据表区块容量 + 分项.空ID字节 - 分项.数据表账面
             : 0;
     // 默认查询序的“剩余”只算主数组自己的空闲容量。分项.默认查询序 还包含 m_暂存
     // （归并乒乓缓冲，已计入总占用）；用“分项 − 成员×4”会把这份暂存同时报成剩余，
     // 总剩余也随之虚高一份约 19MB，故必须从主数组 capacity−size 单独取。
-    const std::size_t 默认序剩余 =
-        engine->默认查询序 != nullptr
-            ? engine->默认查询序->主数组空闲容量() * sizeof(std::int32_t)
-            : 0;
+    const std::size_t 默认序剩余 = 默认序主数组空闲容量 * sizeof(std::int32_t);
     const std::size_t 名字池其余 = 分项.文件名池 > 分项.名字池槽表 + 分项.名字池特征 + 分项.名字池排序表
                                        ? 分项.文件名池 - 分项.名字池槽表 - 分项.名字池特征 - 分项.名字池排序表
                                        : 0;
@@ -168,7 +188,7 @@ XJS_API const char* XJS_CALL xjs_db_GetMemorySizeString(xjs_engine* engine) {
 
     std::string 报告;
     报告 += "[迅捷搜.文件数据库内存占用信息]\n";
-    报告 += "[文件/目录] 数量: " + std::to_string(engine->数据库->记录数量()) + "\n";
+    报告 += "[文件/目录] 数量: " + std::to_string(记录数量) + "\n";
     报告 += "[平台位数]: " + std::to_string(sizeof(void *) * 8) + "位\n";
     // D-325/D-326：统一内存层的原子计数。块数按“真实块”（段 + 直块 + 大块）报，
     // 小对象只在段内切槽，不再一对象一块。
@@ -193,20 +213,16 @@ XJS_API const char* XJS_CALL xjs_db_GetMemorySizeString(xjs_engine* engine) {
     报告 += "     别名占用: " + 大小(分项.别名) + "\n";
     报告 += "     自定义字段占用: " + 大小(分项.自定义字段) + "  (字段数 " +
             std::to_string(自定义字段数) + ", 条目数 " + std::to_string(自定义字段条目数) + ")\n";
-    const std::size_t 默认序暂存字节 =
-        engine->默认查询序 != nullptr
-            ? engine->默认查询序->暂存容量() * sizeof(std::int32_t)
-            : 0;
+    const std::size_t 默认序暂存字节 = 默认序暂存容量 * sizeof(std::int32_t);
     报告 += "     默认查询顺序: " + 大小(分项.默认查询序) + " / 剩余: " + 大小(默认序剩余) +
             " / 暂存: " + 大小(默认序暂存字节) +
             "  (成员 " + std::to_string(分项.默认序成员数) + ", 待归并 " +
             std::to_string(分项.默认序待归并) + ")\n";
-    if (engine->默认查询序 != nullptr) {
-        const auto *序 = engine->默认查询序.get();
-        报告 += "       分项: 视图 " + 大小(序->视图容量字节()) + " / 分段 " +
-                大小(序->分段容量字节()) + " (" + std::to_string(序->段数()) + " 段, 空余 " +
-                std::to_string(序->分段空余条数()) + " 条) / 段号索引 " +
-                大小(序->索引容量字节()) + "\n";
+    if (默认序段数 != 0 || 默认序视图字节 != 0) {
+        报告 += "       分项: 视图 " + 大小(默认序视图字节) + " / 分段 " +
+                大小(默认序分段字节) + " (" + std::to_string(默认序段数) + " 段, 空余 " +
+                std::to_string(默认序分段空余) + " 条) / 段号索引 " +
+                大小(默认序索引字节) + "\n";
     }
     报告 += "     父目录子链+编号+根表索引: " + 大小(分项.文件编号索引) + "\n";
     报告 += "       目录编号索引: " + 大小(目录索引字节) + " / 父目录子链: " + 大小(子链索引字节) +
@@ -215,7 +231,6 @@ XJS_API const char* XJS_CALL xjs_db_GetMemorySizeString(xjs_engine* engine) {
     {
         // B 诊断：空行成页率 —— 只有"全空页"能整页归还系统；全空页=0 说明空行全散在活页里。
         // 可回收 = 全空页 × 4KB；待回收 = 可回收 − 已归还（保护性让页会一直留在这里）。
-        const std::size_t 已归还字节 = engine->数据库 != nullptr ? engine->数据库->已归还字节() : 0;
         const std::size_t 可回收字节 = 空行页.全空页 * 4096;
         const std::size_t 待回收字节 = 可回收字节 > 已归还字节 ? 可回收字节 - 已归还字节 : 0;
         char 空行占比[32];
@@ -226,7 +241,7 @@ XJS_API const char* XJS_CALL xjs_db_GetMemorySizeString(xjs_engine* engine) {
         报告 += "     空行成页: 空行 " + std::to_string(空行页.空行数) + " (" + 大小(空行页.空行字节) +
                 ", 占表 " + 空行占比 + ") / 全空页 " + std::to_string(空行页.全空页) + " (可回收 " +
                 大小(可回收字节) + ") / 已归还 " +
-                std::to_string(engine->数据库 != nullptr ? engine->数据库->已归还页数() : 0) + " (" +
+                std::to_string(已归还页数) + " (" +
                 大小(已归还字节) + ") / 待回收 " + 大小(待回收字节) +
                 " / 总页 " + std::to_string(空行页.总页数) + " / 扫描 " +
                 std::to_string(空行扫描毫秒) + " ms\n";

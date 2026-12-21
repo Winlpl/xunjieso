@@ -30,6 +30,7 @@ const char* 查文本(int 码) {
         case XJS_ERROR_SCANNING: return "正在遍历磁盘";
         case XJS_ERROR_SYNC_ADD_FAILED: return "同步_添加监控失败";
         case XJS_ERROR_SYNC_CONFLICT: return "同步_监听方式冲突";
+        case XJS_ERROR_SYNC_EVENT_DROPPED: return "同步_监听事件丢弃";
         case XJS_ERROR_RESULT_INVALID: return "结果对象无效";
         case XJS_ERROR_MAIN_THREAD_WAIT: return "主线程禁止搜索等待";
         case XJS_ERROR_STOP_SEARCH_FAILED: return "停止搜索失败";

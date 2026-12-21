@@ -268,3 +268,5 @@ xjs_field_GetTypeAt
 xjs_result_GetSQLIsNull
 xjs_result_GetSQLBoolValue
 xjs_result_GetSQLDoubleValue
+xjs_SetValue
+xjs_GetValue

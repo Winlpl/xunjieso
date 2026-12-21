@@ -79,7 +79,9 @@ bool 尝试平台扫描根(xjs_engine* 引擎, const std::filesystem::path& 根)
                 };
             if (迅捷搜::平台::Windows::枚举分区_NTFS(*引擎->数据库, 引擎->文件名池, *引擎->索引,
                                                        std::string(1, 盘符), 是否停止, 当前时间, 结果, 错误,
-                                                       进度函数)) {
+                                                       进度函数,
+                                                       引擎->扫描MFT流缓冲字节.load(std::memory_order_relaxed),
+                                                       引擎->扫描MFT在飞读取数.load(std::memory_order_relaxed))) {
                 引擎->本次遍历用MFT = true;   // 只有真正走成 $MFT 才算 MFT 来源
                 return true;
             }

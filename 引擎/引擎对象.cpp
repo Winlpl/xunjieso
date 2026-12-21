@@ -156,6 +156,19 @@ xjs_engine::xjs_engine() {
                        *数据库, 文件名池, 索引->根表(), 索引->子链(), 路径) >= 0;
         },
         [this]() { 锁.解读锁(); });
+    // 合并闸门：消费暂停 / 正在遍历 / 加载中时，库内状态与事件流不同步（遍历线程仍在写库，
+    // 可能已按事件发生后的状态建行），API 事件一律原样入队，禁止依赖库内状态的合并。
+    同步事件队列.设置合并闸门([this]() -> bool {
+        return 同步暂停.load(std::memory_order_acquire) ||
+               正在遍历.load(std::memory_order_acquire) ||
+               加载中.load(std::memory_order_acquire);
+    });
+    // 丢弃通知：队列达硬上限 / 内核缓冲溢出 / USN 硬天花板等"无法避免的丢弃"发生时，
+    // 由队列（内部按 1 秒节流）回调这里，转成通用错误回调 XJS_EVENT_SYNC_ERROR(19)。
+    // 触发线程 = 目录监听线程 / USN 读数线程；回调内禁止写库/等待引擎锁（头文件已注明）。
+    同步事件队列.设置丢弃通知([this](const std::string& 目标键, const std::string& 文本) {
+        迅捷搜::引擎::同步事件_错误(this, 目标键, XJS_ERROR_SYNC_EVENT_DROPPED, 文本);
+    });
     // 旧源 枚举_评分 文件评分类：建库/同步共用一份（同进程只枚举一次已关联后缀）。
     // 2026-12-01 平台评分方案：构造即用本平台默认目录与规则（Windows=SystemRoot/ProgramFiles…，
     // Linux=HOME/XDG_*，macOS=HOME/~/Library）；已关联后缀也按平台取（Windows 读注册表，

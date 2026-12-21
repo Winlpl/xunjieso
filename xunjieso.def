@@ -139,6 +139,8 @@ EXPORTS
     xjs_sync_IsPerformanceSwitch
     xjs_sync_SetDriveWatch
     xjs_sync_IsDriveWatch
+    xjs_SetValue
+    xjs_GetValue
     xjs_db_SetParentSizeSync
     xjs_db_IsParentSizeSync
     xjs_db_SetDefaultQuerySave

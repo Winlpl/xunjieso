@@ -139,23 +139,68 @@ void 作废结果候选查询序(xjs_engine* 引擎) {
 }
 
 bool 确保默认查询序已构建(xjs_engine* 引擎, int 超时毫秒) {
-    if (引擎 == nullptr || 引擎->默认查询序 == nullptr || 引擎->默认查询序->已构建()) {
+    if (引擎 == nullptr) {
+        return true;
+    }
+    // 重建搜索资源 / 清库 / 同步恢复失败处置 会在写锁内整体替换 默认查询序 指针：
+    // 凡读该指针或判 已构建 都必须在锁内（本线程已持读/写锁时 加读锁 重入直接放行）。
+    const bool 原先持锁 = 引擎->锁.当前线程持读锁() || 引擎->锁.当前线程持写锁();
+    if (!引擎->锁.加读锁(0)) {
+        return false;
+    }
+    const bool 已好 = 引擎->默认查询序 == nullptr || 引擎->默认查询序->已构建();
+    引擎->锁.解读锁();
+    if (已好) {
         return true;
     }
     // 本线程已持读锁（搜索函数/完成回调里重入 Query 或 SetSortField）：升级为写锁会在
     // 解写锁时把调用方那层读锁一并收掉，只能跳过，交给之后正常查询构建。
-    if (引擎->锁.当前线程持读锁() || 引擎->锁.当前线程持写锁()) {
+    if (原先持锁) {
         return false;
     }
     const auto 超时 = static_cast<std::uint32_t>(超时毫秒 > 0 ? 超时毫秒 : 0);
     if (!引擎->锁.加写锁(超时)) {
         return false;
     }
-    if (!引擎->默认查询序->已构建()) {
-        引擎->默认查询序->刷新();
+    bool 成功 = true;
+    if (引擎->默认查询序 != nullptr) {
+        if (!引擎->默认查询序->已构建()) {
+            引擎->默认查询序->刷新();
+        }
+        成功 = 引擎->默认查询序->已构建();
     }
     引擎->锁.解写锁();
-    return 引擎->默认查询序->已构建();
+    return 成功;
+}
+
+bool 确保索引已重建(xjs_engine* 引擎, int 超时毫秒) {
+    if (引擎 == nullptr) {
+        return true;
+    }
+    // 原子标志快路径：不碰 索引 指针（重建搜索资源在写锁内替换它）。
+    if (引擎->索引已重建.load(std::memory_order_acquire)) {
+        return true;
+    }
+    // 本线程只持读锁（只读回调里重入 Query / 搜索线程本体）：加写锁要等读者表清空（自己就在
+    // 表里），会自等。与 确保默认查询序已构建 同口径直接跳过，交给之后正常查询；
+    // 持写锁时 加写锁 是重入，照常放行。
+    if (!引擎->锁.当前线程持写锁() && 引擎->锁.当前线程持读锁()) {
+        return false;
+    }
+    const auto 超时 = static_cast<std::uint32_t>(超时毫秒 > 0 ? 超时毫秒 : 0);
+    if (!引擎->锁.加写锁(超时)) {
+        return false;
+    }
+    // 双检：等锁期间 保存 / 自动恢复同步 可能已建好，或 Load 已把 索引 换新。
+    bool 成功 = true;
+    if (引擎->索引 != nullptr && !引擎->索引已重建.load(std::memory_order_acquire)) {
+        成功 = 引擎->索引->重建();
+        if (成功) {
+            引擎->索引已重建.store(true, std::memory_order_release);
+        }
+    }
+    引擎->锁.解写锁();
+    return 成功;
 }
 
 xjs_result* 取正在搜索结果(xjs_engine* 引擎) {

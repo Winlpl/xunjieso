@@ -571,7 +571,7 @@ XJS_API BOOL XJS_CALL xjs_sync_SetPerformanceSwitch(xjs_engine* engine, BOOL ena
         迅捷搜::工具::置错误码(XJS_ERROR_DB_BUSY);
         return FALSE;
     }
-    engine->同步统计开关 = enable != FALSE;
+    engine->同步统计开关.store(enable != FALSE, std::memory_order_relaxed);
     engine->锁.解写锁();
     return TRUE;
 }
@@ -579,5 +579,191 @@ XJS_API BOOL XJS_CALL xjs_sync_SetPerformanceSwitch(xjs_engine* engine, BOOL ena
 // 旧源 API：读取同步性能统计开关。
 XJS_API BOOL XJS_CALL xjs_sync_IsPerformanceSwitch(xjs_engine* engine) {
     if (engine == nullptr) return FALSE;
-    return engine->同步统计开关 ? TRUE : FALSE;
+    return engine->同步统计开关.load(std::memory_order_relaxed) ? TRUE : FALSE;
+}
+
+// 引擎内部参数设置：只写队列侧的原子阈值，不写库、不加引擎锁，任意线程（含回调内）可调。
+// 取值上限 1e8：USN 硬天花板 = 软上限×16 仍在 size_t 内，且内存占用可控。
+XJS_API BOOL XJS_CALL xjs_SetValue(xjs_engine* engine, int valueType, unsigned long long value) {
+    if (engine == nullptr) {
+        迅捷搜::工具::置错误码(XJS_ERROR_INVALID_ARG);
+        return FALSE;
+    }
+    constexpr unsigned long long 取值上限 = 100000000ull;
+    switch (valueType) {
+        case XJS_VALUE_SYNC_API_QUEUE_LIMIT:
+            if (value < 1 || value > 取值上限) {
+                迅捷搜::工具::置错误码(XJS_ERROR_INVALID_ARG);
+                return FALSE;
+            }
+            engine->同步事件队列.设置API队列硬上限(static_cast<std::size_t>(value));
+            return TRUE;
+        case XJS_VALUE_SYNC_API_QUEUE_WAIT_MS:
+            if (value > 取值上限) {
+                迅捷搜::工具::置错误码(XJS_ERROR_INVALID_ARG);
+                return FALSE;
+            }
+            engine->同步事件队列.设置API等待毫秒(static_cast<std::size_t>(value));
+            return TRUE;
+        case XJS_VALUE_SYNC_USN_QUEUE_LIMIT:
+            if (value < 1 || value > 取值上限) {
+                迅捷搜::工具::置错误码(XJS_ERROR_INVALID_ARG);
+                return FALSE;
+            }
+            engine->同步事件队列.设置USN队列软上限(static_cast<std::size_t>(value));
+            return TRUE;
+        // ── 4~9 号：0 = 恢复内置/平台默认（见 xunjieso.h 各值注释）──────────────
+        case XJS_VALUE_SYNC_CONSUME_BATCH_LIMIT:
+            if (value > 取值上限) {
+                迅捷搜::工具::置错误码(XJS_ERROR_INVALID_ARG);
+                return FALSE;
+            }
+            // 消费线程每拍现读引擎原子（构造时已注入参数源），改值下一批即生效。
+            engine->同步消费每批上限.store(
+                value == 0 ? static_cast<std::size_t>(4096) : static_cast<std::size_t>(value),
+                std::memory_order_relaxed);
+            return TRUE;
+        case XJS_VALUE_SYNC_CONSUME_WINDOW_MS:
+            if (value > 60000ull) {
+                迅捷搜::工具::置错误码(XJS_ERROR_INVALID_ARG);
+                return FALSE;
+            }
+            engine->同步消费窗口毫秒.store(
+                value == 0 ? static_cast<std::int64_t>(100) : static_cast<std::int64_t>(value),
+                std::memory_order_relaxed);
+            return TRUE;
+        case XJS_VALUE_SYNC_WATCH_BUFFER_BYTES:
+            if (value != 0 && (value < 4096ull || value > 67108864ull)) {
+                迅捷搜::工具::置错误码(XJS_ERROR_INVALID_ARG);
+                return FALSE;
+            }
+            // 缓冲在监听线程启动时分配一次：已在跑的监听线程不受影响，下次启动才生效。
+            engine->同步事件队列.设置监听缓冲字节(static_cast<std::size_t>(value));
+            return TRUE;
+        case XJS_VALUE_SCAN_MFT_STREAM_BUFFER_BYTES:
+            if (value != 0 && (value < 33554432ull || value > 536870912ull)) {
+                迅捷搜::工具::置错误码(XJS_ERROR_INVALID_ARG);
+                return FALSE;
+            }
+            // 下次扫描生效（扫描入口现读引擎原子透传给 MFT 遍历）。
+            engine->扫描MFT流缓冲字节.store(static_cast<std::uint32_t>(value),
+                                            std::memory_order_relaxed);
+            return TRUE;
+        case XJS_VALUE_SCAN_MFT_INFLIGHT_READS:
+            if (value > 64ull) {
+                迅捷搜::工具::置错误码(XJS_ERROR_INVALID_ARG);
+                return FALSE;
+            }
+            engine->扫描MFT在飞读取数.store(static_cast<int>(value), std::memory_order_relaxed);
+            return TRUE;
+        case XJS_VALUE_AUTO_RESUME_DELAY_MS:
+            if (value > 600000ull) {
+                迅捷搜::工具::置错误码(XJS_ERROR_INVALID_ARG);
+                return FALSE;
+            }
+            // 延迟线程已排上时改值不追溯，下次加载后安排才生效。
+            engine->自动恢复延迟毫秒.store(static_cast<int>(value), std::memory_order_relaxed);
+            return TRUE;
+        // ── 10~14 号：与各自旧 API 写同一份原子（旧 API 的门禁/写锁语义不变）────────
+        case XJS_VALUE_PERF_SWITCH_LOADSAVE:
+            if (value > 1ull) {
+                迅捷搜::工具::置错误码(XJS_ERROR_INVALID_ARG);
+                return FALSE;
+            }
+            engine->加载保存统计开关.store(value != 0, std::memory_order_relaxed);
+            return TRUE;
+        case XJS_VALUE_PERF_SWITCH_SCAN:
+            if (value > 1ull) {
+                迅捷搜::工具::置错误码(XJS_ERROR_INVALID_ARG);
+                return FALSE;
+            }
+            engine->遍历统计开关.store(value != 0, std::memory_order_relaxed);
+            return TRUE;
+        case XJS_VALUE_PERF_SWITCH_SYNC:
+            if (value > 1ull) {
+                迅捷搜::工具::置错误码(XJS_ERROR_INVALID_ARG);
+                return FALSE;
+            }
+            engine->同步统计开关.store(value != 0, std::memory_order_relaxed);
+            return TRUE;
+        case XJS_VALUE_DEFAULT_QUERY_SAVE:
+            if (value > 1ull) {
+                迅捷搜::工具::置错误码(XJS_ERROR_INVALID_ARG);
+                return FALSE;
+            }
+            // 保存路径每趟把该标志同步进默认查询序 → 下次保存生效。
+            engine->默认查询是否落盘.store(value != 0, std::memory_order_relaxed);
+            return TRUE;
+        case XJS_VALUE_FILE_READ_LIMIT_MB:
+            if (value > 取值上限) {
+                迅捷搜::工具::置错误码(XJS_ERROR_INVALID_ARG);
+                return FALSE;
+            }
+            // 与 xjs_db_SetFileReadLimitJSON 的"读取大小限制"同一份原子；0 = 不限制。
+            engine->读取限制配置.置文件读取大小限制(static_cast<std::int64_t>(value));
+            return TRUE;
+        default:
+            迅捷搜::工具::置错误码(XJS_ERROR_INVALID_ARG);
+            return FALSE;
+    }
+}
+
+XJS_API BOOL XJS_CALL xjs_GetValue(xjs_engine* engine, int valueType, unsigned long long* value) {
+    if (engine == nullptr || value == nullptr) {
+        迅捷搜::工具::置错误码(XJS_ERROR_INVALID_ARG);
+        return FALSE;
+    }
+    // 与 xjs_SetValue 同一套 valueType：1~5 号返回当前生效值，6~9 号未覆盖时返回 0（0 = 按平台默认）。
+    switch (valueType) {
+        case XJS_VALUE_SYNC_API_QUEUE_LIMIT:
+            *value = static_cast<unsigned long long>(engine->同步事件队列.取API队列硬上限());
+            return TRUE;
+        case XJS_VALUE_SYNC_API_QUEUE_WAIT_MS:
+            *value = static_cast<unsigned long long>(engine->同步事件队列.取API等待毫秒());
+            return TRUE;
+        case XJS_VALUE_SYNC_USN_QUEUE_LIMIT:
+            *value = static_cast<unsigned long long>(engine->同步事件队列.取USN队列软上限());
+            return TRUE;
+        case XJS_VALUE_SYNC_CONSUME_BATCH_LIMIT:
+            *value = static_cast<unsigned long long>(
+                engine->同步消费每批上限.load(std::memory_order_relaxed));
+            return TRUE;
+        case XJS_VALUE_SYNC_CONSUME_WINDOW_MS:
+            *value = static_cast<unsigned long long>(
+                engine->同步消费窗口毫秒.load(std::memory_order_relaxed));
+            return TRUE;
+        case XJS_VALUE_SYNC_WATCH_BUFFER_BYTES:
+            *value = static_cast<unsigned long long>(engine->同步事件队列.取监听缓冲字节());
+            return TRUE;
+        case XJS_VALUE_SCAN_MFT_STREAM_BUFFER_BYTES:
+            *value = static_cast<unsigned long long>(
+                engine->扫描MFT流缓冲字节.load(std::memory_order_relaxed));
+            return TRUE;
+        case XJS_VALUE_SCAN_MFT_INFLIGHT_READS:
+            *value = static_cast<unsigned long long>(
+                engine->扫描MFT在飞读取数.load(std::memory_order_relaxed));
+            return TRUE;
+        case XJS_VALUE_AUTO_RESUME_DELAY_MS:
+            *value = static_cast<unsigned long long>(
+                engine->自动恢复延迟毫秒.load(std::memory_order_relaxed));
+            return TRUE;
+        case XJS_VALUE_PERF_SWITCH_LOADSAVE:
+            *value = engine->加载保存统计开关.load(std::memory_order_relaxed) ? 1ull : 0ull;
+            return TRUE;
+        case XJS_VALUE_PERF_SWITCH_SCAN:
+            *value = engine->遍历统计开关.load(std::memory_order_relaxed) ? 1ull : 0ull;
+            return TRUE;
+        case XJS_VALUE_PERF_SWITCH_SYNC:
+            *value = engine->同步统计开关.load(std::memory_order_relaxed) ? 1ull : 0ull;
+            return TRUE;
+        case XJS_VALUE_DEFAULT_QUERY_SAVE:
+            *value = engine->默认查询是否落盘.load(std::memory_order_relaxed) ? 1ull : 0ull;
+            return TRUE;
+        case XJS_VALUE_FILE_READ_LIMIT_MB:
+            *value = static_cast<unsigned long long>(engine->读取限制配置.取文件读取大小限制());
+            return TRUE;
+        default:
+            迅捷搜::工具::置错误码(XJS_ERROR_INVALID_ARG);
+            return FALSE;
+    }
 }

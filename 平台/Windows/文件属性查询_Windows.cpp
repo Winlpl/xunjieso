@@ -57,6 +57,7 @@ constexpr std::size_t 记录最大字节 = 4096;
 // MFT 文件记录头（FILE_RECORD_SEGMENT_HEADER）偏移
 constexpr std::size_t 记录头_首属性偏移 = 0x14;
 constexpr std::size_t 记录头_标志 = 0x16;
+constexpr std::size_t 记录头_硬链接数 = 0x12;  // USHORT ReferenceCount（硬链接数）
 constexpr std::uint16_t 记录标志_使用中 = 0x0001;
 constexpr std::uint16_t 记录标志_是目录 = 0x0002;
 // 属性类型
@@ -103,6 +104,7 @@ enum class 记录结果 {
 
     基础文件信息 结果{};
     结果.是目录 = 是目录;
+    结果.硬链接数 = 读16(记录 + 记录头_硬链接数);
     bool 有标准 = false;
     bool 有数据 = false;
     bool 有重解析点 = false;
@@ -231,7 +233,59 @@ bool 按句柄取信息(HANDLE 卷句柄, std::uint64_t 编号, 基础文件信�
     信息.修改时间 = 转64(数据.ftLastWriteTime);
     信息.访问时间 = 转64(数据.ftLastAccessTime);
     信息.属性 = 数据.dwFileAttributes;
+    信息.硬链接数 = 数据.nNumberOfLinks;
     return true;
+}
+
+std::string 宽转UTF8文本(const wchar_t* 文本, int 字符数) {
+    if (文本 == nullptr || 字符数 <= 0) return {};
+    const int 字节数 =
+        ::WideCharToMultiByte(CP_UTF8, 0, 文本, 字符数, nullptr, 0, nullptr, nullptr);
+    if (字节数 <= 0) return {};
+    std::string 输出(static_cast<std::size_t>(字节数), '\0');
+    ::WideCharToMultiByte(CP_UTF8, 0, 文本, 字符数, 输出.data(), 字节数, nullptr, nullptr);
+    return 输出;
+}
+
+std::wstring UTF8转宽文本(std::string_view 文本) {
+    if (文本.empty()) return {};
+    const int 字符数 = ::MultiByteToWideChar(CP_UTF8, 0, 文本.data(),
+                                             static_cast<int>(文本.size()), nullptr, 0);
+    if (字符数 <= 0) return {};
+    std::wstring 输出(static_cast<std::size_t>(字符数), L'\0');
+    ::MultiByteToWideChar(CP_UTF8, 0, 文本.data(), static_cast<int>(文本.size()),
+                          输出.data(), 字符数);
+    return 输出;
+}
+
+// FindFirstFileNameW/FindNextFileNameW 枚举一个路径同源的全部硬链接名（卷相对路径，
+// 形如 "\dir\file"）；前缀盘符拼成完整路径。任何一步失败都返回空列表。
+// 注意：FindFirstFileNameW 第一参是路径字符串（LPCWSTR），不是文件句柄。
+std::vector<std::string> 枚举硬链接(WORD 盘符字母, const std::wstring& 任一链接路径) {
+    std::vector<std::string> 结果;
+    if (盘符字母 == 0 || 任一链接路径.empty()) return 结果;
+    std::vector<wchar_t> 缓冲(32768, L'\0');
+    DWORD 长度 = static_cast<DWORD>(缓冲.size());
+    const HANDLE 查找句柄 =
+        ::FindFirstFileNameW(任一链接路径.c_str(), 0, &长度, 缓冲.data());
+    if (查找句柄 == INVALID_HANDLE_VALUE) return 结果;
+    for (;;) {
+        std::wstring 相对(缓冲.data(), 长度);
+        while (!相对.empty() && 相对.back() == L'\0') 相对.pop_back();
+        if (!相对.empty()) {
+            std::wstring 完整;
+            完整.push_back(static_cast<wchar_t>(盘符字母));
+            完整.push_back(L':');
+            if (相对[0] != L'\\' && 相对[0] != L'/') 完整.push_back(L'\\');
+            完整 += 相对;
+            std::string UTF8 = 宽转UTF8文本(完整.c_str(), static_cast<int>(完整.size()));
+            if (!UTF8.empty()) 结果.push_back(std::move(UTF8));
+        }
+        长度 = static_cast<DWORD>(缓冲.size());
+        if (!::FindNextFileNameW(查找句柄, &长度, 缓冲.data())) break;
+    }
+    ::FindClose(查找句柄);
+    return 结果;
 }
 
 struct 卷项 {
@@ -344,6 +398,68 @@ bool 文件属性查询::查询(char 盘符字母, std::uint64_t 文件编号, �
         // 漏索引（上层对取不到属性的新建/修改事件是直接拒入库的）。
     }
     return 按句柄取信息(卷句柄, 文件编号, 信息);
+}
+
+bool 文件属性查询::枚举硬链接路径(char 盘符字母, std::uint64_t 文件编号,
+                                  std::vector<std::string>& 完整路径列表) const {
+    完整路径列表.clear();
+    盘符字母 = static_cast<char>(std::toupper(static_cast<unsigned char>(盘符字母)));
+    if (盘符字母 < 'A' || 盘符字母 > 'Z' || 文件编号 == 0) return false;
+    std::shared_lock<std::shared_mutex> 守卫(m_实现->锁);
+    auto 项 = m_实现->卷表.find(盘符字母);
+    if (项 == m_实现->卷表.end() || 项->second.句柄 == INVALID_HANDLE_VALUE) return false;
+    文件ID描述符 描述{};
+    描述.dwSize = sizeof(文件ID描述符);
+    描述.Type = 文件ID类型;
+    描述.FileId.QuadPart = static_cast<LONGLONG>(文件编号);
+    HANDLE 文件句柄 = ::OpenFileById(项->second.句柄, reinterpret_cast<LPFILE_ID_DESCRIPTOR>(&描述),
+                                     FILE_READ_ATTRIBUTES,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                     nullptr,
+                                     FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    if (文件句柄 == INVALID_HANDLE_VALUE) return false;
+    const DWORD 需长 = ::GetFinalPathNameByHandleW(文件句柄, nullptr, 0, FILE_NAME_NORMALIZED);
+    if (需长 == 0) {
+        ::CloseHandle(文件句柄);
+        return false;
+    }
+    std::wstring 路径(static_cast<std::size_t>(需长) + 1, L'\0');
+    const DWORD 取长 =
+        ::GetFinalPathNameByHandleW(文件句柄, 路径.data(), 需长 + 1, FILE_NAME_NORMALIZED);
+    ::CloseHandle(文件句柄);
+    if (取长 == 0 || 取长 > 需长) return false;
+    路径.resize(取长);
+    if (路径.size() >= 4 && 路径.compare(0, 4, L"\\\\?\\") == 0) {
+        路径.erase(0, 4);  // 去掉本地卷路径的 \\?\ 前缀
+    }
+    完整路径列表 = 枚举硬链接(static_cast<WORD>(盘符字母), 路径);
+    return !完整路径列表.empty();
+}
+
+bool 枚举文件硬链接路径(std::string_view 路径UTF8, std::vector<std::string>& 完整路径列表) {
+    完整路径列表.clear();
+    if (路径UTF8.empty()) return false;
+    const std::wstring 宽路径 = UTF8转宽文本(路径UTF8);
+    if (宽路径.empty()) return false;
+    HANDLE 文件句柄 = ::CreateFileW(宽路径.c_str(), FILE_READ_ATTRIBUTES,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING,
+                                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                                    nullptr);
+    if (文件句柄 == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION 数据{};
+    const BOOL 成功 = ::GetFileInformationByHandle(文件句柄, &数据);
+    ::CloseHandle(文件句柄);
+    if (!成功 || 数据.nNumberOfLinks <= 1) return false;  // 单链接无兄弟行，省一次枚举
+    WORD 盘符字母 = 0;
+    if (宽路径.size() >= 3 && 宽路径[1] == L':') {
+        wchar_t 字 = 宽路径[0];
+        if (字 >= L'a' && 字 <= L'z') 字 = static_cast<wchar_t>(字 - L'a' + L'A');
+        if (字 >= L'A' && 字 <= L'Z') 盘符字母 = static_cast<WORD>(字);
+    }
+    if (盘符字母 == 0) return false;
+    完整路径列表 = 枚举硬链接(盘符字母, 宽路径);
+    return !完整路径列表.empty();
 }
 
 std::uint64_t 文件属性查询::读记录失败数(char 盘符字母) const {

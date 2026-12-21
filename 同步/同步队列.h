@@ -21,6 +21,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <condition_variable>
@@ -47,17 +48,42 @@ public:
     void 压入(同步事件 事件);
 
     // 旧源 压入普通监听事件（API 监听）。D-236：内置 API 队列背压——USN 路径已有
-    // 批处理器.等待队列回落（软上限 3000，journal 可重放零丢失）；API 事件没有
+    // 批处理器.等待队列回落（软上限默认 3000，journal 可重放零丢失）；API 事件没有
     // journal 可回放，只能就地等待消费：队列 ≥ 软上限时让出/短睡等待，累计等待超过
-    // m_API等待毫秒 仍 ≥ 硬上限（软上限×4）则丢弃本事件并计数（安全阀：宁可丢一条
-    // 变化，不能拖垮进程；消费线程活着时通常毫秒级回落，等待几乎不触发）。
-    bool 压入普通监听事件(文件变化类型 类型, bool 是否为目录, std::string_view 新路径, std::string_view 旧路径);
+    // m_API等待毫秒 仍 ≥ 硬上限则丢弃本事件并计数（安全阀：宁可丢一条变化，不能拖垮
+    // 进程；消费线程活着时通常毫秒级回落，等待几乎不触发）。
+    // 硬上限默认 20000 条（≈ 6~9MB 常驻），可用 xjs_SetValue 运行期调整。
+    // 不等待背压 = 目录监听线程专用：暂停/扫描期间消费者不排水，监听线程若阻塞在队列
+    // 背压里就无法重投 ReadDirectoryChangesW，Windows 在没有在飞 IRP 期间静默丢弃的
+    // 变更不会给出溢出错误 → 永久缺行。此类调用方改为不阻塞（软上限~硬上限照常入队，
+    // 满硬上限丢事件并返回假，由监听线程按溢出投递重扫对账）。
+    // 任何丢弃都会经 通知丢弃 转成引擎的通用错误回调（见 设置丢弃通知）。
+    bool 压入普通监听事件(文件变化类型 类型, bool 是否为目录, std::string_view 新路径,
+                     std::string_view 旧路径, bool 不等待背压 = false,
+                     bool* 因背压丢弃 = nullptr);
 
     // P1-1 旧源 :610-640 判重查库钩子（引擎注入；队列本身不持引擎，避免头文件成环）。
     // 读锁必须在队列互斥锁之前取、跨临界区持有、锁外释放；任一回调为空 = 不查库（按“库内无”退化）。
     void 设置数据库查询(std::function<bool()> 尝试取读锁,
                         std::function<bool(std::string_view)> 路径存在,
                         std::function<void()> 释放读锁);
+
+    // 合并闸门（引擎注入）：返回真 = 库内状态与事件流不同步（消费暂停 / 正在遍历 / 加载中），
+    // 压入普通监听事件 一律原样入队，不做任何依赖库内状态的合并。
+    // 依据：链式改名合并、改名+删除改写旧路径、闪现抵消都以"库内 = 事件发生前"为前提；
+    // 暂停期遍历线程仍在写库（可能已按事件发生后的状态建行），合并会把已生效的事件抵消掉，
+    // 留下幽灵行 / 同一文件两行。消费线程按事件流顺序重放对任意库内状态都成立。
+    void 设置合并闸门(std::function<bool()> 禁止合并);
+
+    // 丢弃通知（引擎注入，构造期一次）：监听事件因队列满 / 内核缓冲溢出而不得不丢弃时触发，
+    // 由引擎转成通用错误回调（XJS_EVENT_SYNC_ERROR）。目标键/文本仅在回调期间有效。
+    // 触发线程 = 发生丢弃的线程（目录监听线程 / USN 读数线程）；回调内只允许短操作，
+    // 禁止写库 / 等待引擎锁 / 扫盘（监听线程被拖住就不再重投 ReadDirectoryChangesW）。
+    using 丢弃通知 = std::function<void(const std::string& 目标键, const std::string& 文本)>;
+    void 设置丢弃通知(丢弃通知 通知);
+    // 平台线程主动上报"不可避免的丢弃"（内核缓冲溢出 / USN 硬天花板）。
+    // 内部按 1 秒节流并累计丢弃条数：风暴期每秒可能丢上千条，逐条进宿主回调会拖住监听线程。
+    void 通知丢弃(const std::string& 目标键, const std::string& 文本);
 
     // 旧源 五类 USN 压入（内部含合并规则）。
     // 记录保持 const：同一记录对象可安全重复压入（合并判定按记录内容比对）；
@@ -115,13 +141,55 @@ public:
     static bool USN是否同一文件(const 同步事件& 甲, const 同步事件& 乙);
     static bool 同一事件(const 同步事件& 甲, const 同步事件& 乙);
 
-    // D-236：API 队列背压参数（测试可缩；生产默认 131072 条 ≈ 上限 40MB / 硬上限 160MB）
+    // D-236：API 队列背压参数（测试可缩；生产默认 硬上限 20000 条 ≈ 6~9MB 常驻）。
+    //   硬上限 = 丢弃阈值：监听线程不等待，队列达到即丢本条并触发溢出重扫对账；
+    //   软上限 = 等待路径的回落阈值（= 硬上限/4；生产没有等待调用方，仅测试/工具用）；
+    //   等待毫秒 = 等待路径超时（超时后仍 ≥ 硬上限才丢弃）。
     void 设置API队列上限(std::size_t 软上限, std::size_t 等待毫秒) {
-        m_API队列软上限 = 软上限;
-        m_API等待毫秒 = 等待毫秒;
+        m_API队列软上限.store(软上限, std::memory_order_relaxed);
+        m_API队列硬上限.store(软上限 * 4, std::memory_order_relaxed);
+        m_API等待毫秒.store(等待毫秒, std::memory_order_relaxed);
+    }
+    // 运行期单独调硬上限（xjs_SetValue 走这里）：软上限自动 = 硬上限/4（至少 1）。
+    void 设置API队列硬上限(std::size_t 硬上限) {
+        m_API队列硬上限.store(硬上限, std::memory_order_relaxed);
+        m_API队列软上限.store(硬上限 / 4 == 0 ? 1 : 硬上限 / 4, std::memory_order_relaxed);
+    }
+    void 设置API等待毫秒(std::size_t 毫秒) noexcept {
+        m_API等待毫秒.store(毫秒, std::memory_order_relaxed);
+    }
+    std::size_t 取API队列硬上限() const noexcept {
+        return m_API队列硬上限.load(std::memory_order_relaxed);
+    }
+    std::size_t 取API队列软上限() const noexcept {
+        return m_API队列软上限.load(std::memory_order_relaxed);
+    }
+    std::size_t 取API等待毫秒() const noexcept {
+        return m_API等待毫秒.load(std::memory_order_relaxed);
+    }
+    // USN 队列背压软上限（读线程等待消费阈值；硬天花板 = 软上限×16）。0 = 关闭背压。
+    void 设置USN队列软上限(std::size_t 上限) noexcept {
+        m_USN队列软上限.store(上限, std::memory_order_relaxed);
+    }
+    std::size_t 取USN队列软上限() const noexcept {
+        return m_USN队列软上限.load(std::memory_order_relaxed);
+    }
+    // 目录监听内核缓冲字节（ReadDirectoryChangesW 缓冲）：0 = 平台默认
+    // （本地固定盘 1MB / 网络盘与可移动盘 64KB）。缓冲在监听线程启动时分配一次，
+    // 运行期改值对已在跑的监听线程无效，下次启动该监听线程才生效。
+    void 设置监听缓冲字节(std::size_t 字节) noexcept {
+        m_监听缓冲字节.store(字节, std::memory_order_relaxed);
+    }
+    std::size_t 取监听缓冲字节() const noexcept {
+        return m_监听缓冲字节.load(std::memory_order_relaxed);
     }
     std::uint64_t 取API超额丢弃() const {
         return m_API超额丢弃.load(std::memory_order_relaxed);
+    }
+    // 退出标志已置位：压入入口统一拒收（监听线程据此区分“停止拒收”与“背压丢弃”）。
+    // 说明：监听线程现在通过 因背压丢弃 输出参数判定丢弃；保留此只读查询仅供诊断。
+    bool 正在退出() const noexcept {
+        return m_退出标志.load(std::memory_order_acquire);
     }
 
 private:
@@ -200,14 +268,25 @@ private:
     // 合并规则用：按索引取某 USN 键的现有位置；返回 nullptr 表示无同文件历史
     位置表* 取位置(const USN索引键& 键);
     // D-236：API 背压等待（无锁自旋/短睡）。返回假 = 硬上限安全阀触发，本事件应丢弃。
-    bool 等待API背压();
+    // 目标路径仅用于丢弃时的通知（错误回调的目标键）。
+    bool 等待API背压(std::string_view 目标路径);
 
-    std::size_t m_API队列软上限 = 1000;      // 对齐旧源 USN队列文件上限数量级；131072 ≈ 40MB 常驻
-    std::size_t m_API等待毫秒 = 3000;
+    // 运行期可调（xjs_SetValue）：监听线程读、宿主线程写 → 原子，避免数据竞争。
+    std::atomic<std::size_t> m_API队列软上限{5000};   // = 硬上限/4，仅等待路径回落阈值
+    std::atomic<std::size_t> m_API队列硬上限{20000};  // 丢弃阈值（默认 20000 条）
+    std::atomic<std::size_t> m_API等待毫秒{3000};
+    std::atomic<std::size_t> m_USN队列软上限{3000};   // USN 读线程背压阈值；硬天花板 = ×16
+    std::atomic<std::size_t> m_监听缓冲字节{0};       // 0 = 平台默认（见 设置监听缓冲字节）
     std::atomic<std::uint64_t> m_API超额丢弃{0};  // 安全阀丢弃计数（诊断）
     std::function<bool()> m_尝试取读锁;
     std::function<bool(std::string_view)> m_路径存在;
     std::function<void()> m_释放读锁;
+    std::function<bool()> m_禁止合并;  // 见 设置合并闸门
+    丢弃通知 m_丢弃通知;               // 见 设置丢弃通知（构造期注入后只读）
+    // 通知节流状态：独立锁，不与 m_锁 嵌套（丢弃路径在取队列锁之前就返回）。
+    std::mutex m_通知锁;
+    std::chrono::steady_clock::time_point m_上次丢弃通知{};
+    std::uint64_t m_待报丢弃 = 0;
 
     mutable std::mutex m_锁;
     std::condition_variable m_条件;  // 压入/清空时唤醒消费线程（D-227④）

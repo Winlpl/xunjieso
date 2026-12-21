@@ -5,6 +5,7 @@
 // 把「一块原始缓冲」变成「队列事件」：跨平台，便于单测；Windows 线程只负责读批与调度。
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -43,7 +44,9 @@ public:
     // （用户现场：133 万积压 / 1500 万事件 / 9GB 内存）。上限 0 = 关闭（单测）。
     // 应停止：线程退出时丢弃剩余记录；豁免：暂停/扫描建库期间不等待（否则全部
     // USN 监视线程停摆整个重扫周期，journal 回绕后静默丢更新）。
-    void 设置背压(std::size_t 上限, std::function<bool()> 应停止, std::function<bool()> 豁免);
+    // 动态上限：给了就每次现取（宿主运行期调 xjs_SetValue 立即生效），不给则用固定上限。
+    void 设置背压(std::size_t 上限, std::function<bool()> 应停止, std::function<bool()> 豁免,
+                std::function<std::size_t()> 动态上限 = {});
 
 private:
     // 队列满时等待；返回 false 表示应放弃本批剩余记录（线程退出或触发安全阀）。
@@ -53,7 +56,8 @@ private:
     USN分派器& m_分派器;
     bool m_补录 = false;
     std::int64_t m_补录起始 = 0;
-    std::size_t m_背压上限 = 0;
+    std::atomic<std::size_t> m_背压上限{0};
+    std::function<std::size_t()> m_动态上限;
     std::function<bool()> m_应停止;
     std::function<bool()> m_豁免;
 };

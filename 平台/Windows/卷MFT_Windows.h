@@ -60,6 +60,11 @@ public:
     // false=扩展记录大小交给索引层顺序归并。
     void 设置合并扩展数据大小(bool 值) noexcept { m_合并扩展数据大小 = 值; }
 
+    // 遍历参数覆盖（0 = 生产默认：流缓冲 16MB 选项值 / 在飞 4 路）；下次 枚举() 生效。
+    // 遍历层还会把流缓冲钳制到 [32MB, 512MB]、在飞路数钳制到 [1, 64]。
+    void 设置流缓冲字节(std::uint32_t 字节) noexcept { m_流缓冲字节 = 字节; }
+    void 设置在飞读取数(int 路数) noexcept { m_在飞读取数 = 路数; }
+
 private:
     void* m_卷句柄 = nullptr;
     wchar_t m_盘符字母 = 0;
@@ -71,6 +76,8 @@ private:
     bool m_合并文件扩展名 = false;
     bool m_合并目录扩展名 = false;
     bool m_合并扩展数据大小 = false;
+    std::uint32_t m_流缓冲字节 = 0;  // 0 = 生产默认（见 设置流缓冲字节）
+    int m_在飞读取数 = 0;             // 0 = 生产默认（见 设置在飞读取数）
     std::string m_错误;
 };
 

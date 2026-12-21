@@ -43,6 +43,8 @@ from pathlib import Path
     "GetLastErrorMsg": "引擎",
     "ClearLastError": "引擎",
     "SetCallback": "引擎",
+    "SetValue": "引擎",
+    "GetValue": "引擎",
     "GetUserValue": "引擎",
     "SetUserValue": "引擎",
     "IsReadLock": "引擎",

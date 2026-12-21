@@ -17,28 +17,33 @@ void USN批处理器::设置补录(bool 启用, std::int64_t 起始时间戳) {
 }
 
 void USN批处理器::设置背压(std::size_t 上限, std::function<bool()> 应停止,
-                            std::function<bool()> 豁免) {
-    m_背压上限 = 上限;
+                            std::function<bool()> 豁免,
+                            std::function<std::size_t()> 动态上限) {
+    m_背压上限.store(上限, std::memory_order_relaxed);
     m_应停止 = std::move(应停止);
     m_豁免 = std::move(豁免);
+    m_动态上限 = std::move(动态上限);
 }
 
 bool USN批处理器::等待队列回落(bool& 超额) {
     超额 = false;
-    if (m_背压上限 == 0) {
+    // 动态上限优先：宿主运行期调 xjs_SetValue 后立即生效，不必重启读线程。
+    const std::size_t 上限 = m_动态上限 ? m_动态上限()
+                                        : m_背压上限.load(std::memory_order_relaxed);
+    if (上限 == 0) {
         return true;
     }
     // 安全阀：即使处于暂停/扫描豁免态，也不能让队列无界增长。
     // 原版靠「journal 容量有限」自然有界，但暂停若长期不恢复，实时游标会持续读到
     // journal 新记录 → 内存仍会爆（用户现场 1500 万条 / 9GB）。这里设硬天花板，
     // 超限丢弃本批剩余并计数：宁可丢变化（恢复后重建可补齐），也不能拖垮进程。
-    const std::size_t 硬上限 = m_背压上限 * 16;
+    const std::size_t 硬上限 = 上限 * 16;
     if (m_分派器.队列数量() > 硬上限) {
         超额 = true;
         return false;
     }
     std::size_t 自旋 = 0;
-    while (m_分派器.队列数量() > m_背压上限) {
+    while (m_分派器.队列数量() > 上限) {
         if (m_应停止 && m_应停止()) {
             return false;  // 线程要退出：剩余变化可以丢（旧源 返回(0)）
         }

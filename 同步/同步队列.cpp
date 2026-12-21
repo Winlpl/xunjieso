@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include <iterator>
 #include <string>
 #include <string_view>
@@ -328,21 +329,26 @@ bool 同步队列::压入USN修改(std::string_view 盘符, const USN记录& 记
 }
 
 // D-236：API 队列背压等待（见 头文件注释）。无锁自旋/短睡，超时后若队列仍在
-// 硬上限（软上限×4）之上则丢弃本事件（安全阀）。
-bool 同步队列::等待API背压() {
+// 硬上限之上则丢弃本事件（安全阀）并上报丢弃通知。
+bool 同步队列::等待API背压(std::string_view 目标路径) {
+    const std::size_t 软上限 = m_API队列软上限.load(std::memory_order_relaxed);
+    const std::size_t 硬上限 = m_API队列硬上限.load(std::memory_order_relaxed);
+    const std::size_t 等待毫秒 = m_API等待毫秒.load(std::memory_order_relaxed);
     const auto 起 = std::chrono::steady_clock::now();
     std::size_t 自旋 = 0;
     for (;;) {
         const std::size_t 数 = 数量();
-        if (数 < m_API队列软上限) {
+        if (数 < 软上限) {
             return true;
         }
         const bool 超时 =
-            m_API等待毫秒 == 0 ||
+            等待毫秒 == 0 ||
             std::chrono::steady_clock::now() - 起 >=
-                std::chrono::milliseconds(m_API等待毫秒);
-        if (超时 && 数 >= m_API队列软上限 * 4) {
+                std::chrono::milliseconds(等待毫秒);
+        if (超时 && 数 >= 硬上限) {
             m_API超额丢弃.fetch_add(1, std::memory_order_relaxed);
+            通知丢弃(std::string(目标路径),
+                    "目录监听事件队列已达硬上限且等待超时，本次变化被丢弃");
             return false;  // 安全阀：丢本条（消费线程已长时间无进展）
         }
         if (超时) {
@@ -365,12 +371,61 @@ void 同步队列::设置数据库查询(std::function<bool()> 尝试取读锁,
     m_释放读锁 = std::move(释放读锁);
 }
 
+void 同步队列::设置合并闸门(std::function<bool()> 禁止合并) {
+    m_禁止合并 = std::move(禁止合并);
+}
+
+void 同步队列::设置丢弃通知(丢弃通知 通知) {
+    m_丢弃通知 = std::move(通知);
+}
+
+// 丢弃上报：最多每秒通知一次，文本里带上节流窗口内累计丢弃条数。
+// 必须在不持有 m_锁 时调用（丢弃路径都在取队列锁之前返回）。
+void 同步队列::通知丢弃(const std::string& 目标键, const std::string& 文本) {
+    if (!m_丢弃通知) {
+        return;  // 单测/工具未注入：什么都不做
+    }
+    const auto 现在 = std::chrono::steady_clock::now();
+    std::uint64_t 本次累计 = 0;
+    {
+        std::lock_guard<std::mutex> 锁(m_通知锁);
+        ++m_待报丢弃;
+        // 首次丢弃立即通知；之后 1 秒内只累计，避免风暴期把监听线程拖进宿主回调。
+        if (m_上次丢弃通知.time_since_epoch().count() != 0 &&
+            现在 - m_上次丢弃通知 < std::chrono::seconds(1)) {
+            return;
+        }
+        m_上次丢弃通知 = 现在;
+        本次累计 = m_待报丢弃;
+        m_待报丢弃 = 0;
+    }
+    std::string 全文 = 文本;
+    全文 += "（本次上报累计丢弃 " + std::to_string(本次累计) + " 条）";
+    m_丢弃通知(目标键, 全文);  // 锁外触发：宿主回调不得反过来等队列锁
+}
+
 bool 同步队列::压入普通监听事件(文件变化类型 类型, bool 是否为目录, std::string_view 新路径,
-                                std::string_view 旧路径) {
+                                std::string_view 旧路径, bool 不等待背压, bool* 因背压丢弃) {
+    if (因背压丢弃 != nullptr) {
+        *因背压丢弃 = false;
+    }
     if (m_退出标志.load(std::memory_order_acquire)) {
         return false;  // DOM-17 旧源 同步队列:586-589 / vpkg:926-929：退出 → 返回假
     }
-    if (!等待API背压()) {
+    if (不等待背压) {
+        // 监听线程不能阻塞：消费者暂停（扫描/加载/用户暂停）期间队列只进不出，
+        // 监听线程若卡在等待里就不再重投 ReadDirectoryChangesW，之后的变更会静默丢失。
+        // 软上限 ~ 硬上限之间照常入队；达硬上限丢本事件并计数，由调用方触发根重扫。
+        if (数量() >= m_API队列硬上限.load(std::memory_order_relaxed)) {
+            m_API超额丢弃.fetch_add(1, std::memory_order_relaxed);
+            if (因背压丢弃 != nullptr) {
+                *因背压丢弃 = true;
+            }
+            通知丢弃(std::string(新路径),
+                    "目录监听事件队列已达硬上限，本次变化被丢弃（由监听线程投递溢出重扫对账）");
+            return false;
+        }
+    } else if (!等待API背压(新路径)) {
         return false;  // 硬上限安全阀：本事件丢弃（调用方不计数）
     }
     同步事件 待加入;
@@ -384,10 +439,18 @@ bool 同步队列::压入普通监听事件(文件变化类型 类型, bool 是�
     // 锁序铁律：引擎读锁在队列互斥锁之前取，跨临界区持有，锁外释放；
     // 遍历/加载中取不到读锁 → 按“库内无”退化，绝不阻塞监听线程。
     // 两把锁都由 RAII 收：入队() 抛 bad_alloc 时手写配对会漏解锁（队列锁死 + 读锁泄漏）。
-    引擎读锁守卫 读守卫{类型 == 文件变化类型::删除 || 类型 == 文件变化类型::新建
+    // 合并闸门：暂停/遍历/加载期库内状态与事件流不同步 → 不查库、不合并，原样入队。
+    const bool 禁止合并 = m_禁止合并 && m_禁止合并();
+    引擎读锁守卫 读守卫{!禁止合并 && (类型 == 文件变化类型::删除 || 类型 == 文件变化类型::新建)
                             ? &m_尝试取读锁 : nullptr,
                         &m_释放读锁};
     const bool 已持读锁 = 读守卫.已持锁;
+    const bool 需要查库 =
+        !禁止合并 && (类型 == 文件变化类型::删除 || 类型 == 文件变化类型::新建);
+    // 遍历/加载期取不到读锁（或正在遍历直接返回假）：库内是否存在未知，不能当成“库内无”
+    // 做闪现抵消——扫描可能刚把该文件写进库，抵消掉删除事件会留下删不掉的幽灵行。
+    // 未注入数据库查询（单测）维持原语义（按库内无处理）。
+    const bool 库内未知 = 需要查库 && m_尝试取读锁 && !已持读锁;
     bool 库内存在 = false;
 
     std::lock_guard<std::mutex> 锁(m_锁);
@@ -397,7 +460,11 @@ bool 同步队列::压入普通监听事件(文件变化类型 类型, bool 是�
 
     bool 允许加入 = true;
     // API 事件量极低，按原版线性扫描两条链（实时链 + 补录链）。
-    for (std::list<同步事件>* 容器 : {&m_实时队列, &m_补录队列}) {
+    // 禁止合并时给空范围：整段规则都以“库内 = 事件发生前”为前提，暂停期一律原样入队。
+    const std::initializer_list<std::list<同步事件>*> 合并范围 =
+        禁止合并 ? std::initializer_list<std::list<同步事件>*>{}
+                 : std::initializer_list<std::list<同步事件>*>{&m_实时队列, &m_补录队列};
+    for (std::list<同步事件>* 容器 : 合并范围) {
         for (auto 迭代 = 容器->begin(); 迭代 != 容器->end();) {
             if (迭代->监听类型 != 分区监听类型::API) {
                 ++迭代;
@@ -433,8 +500,8 @@ bool 同步队列::压入普通监听事件(文件变化类型 类型, bool 是�
                     break;
                 case 文件变化类型::删除:
                     if (历史 == 文件变化类型::新建 && 路径相同) {
-                        删除历史 = true;  // 新建+删除：库内无=闪现抵消，库内有=删除
-                        if (!库内存在) {
+                        删除历史 = true;  // 新建+删除：库内无=闪现抵消，库内有/未知=删除
+                        if (!库内存在 && !库内未知) {
                             允许加入 = false;
                         }
                     } else if (历史 == 文件变化类型::修改 && 路径相同) {
@@ -461,10 +528,31 @@ bool 同步队列::压入普通监听事件(文件变化类型 类型, bool 是�
                         允许加入 = false;  // 删除A + A→B = 删除A（文件已死，不可改名）
                     } else if (历史 == 文件变化类型::重命名 &&
                                待加入.旧文件路径 == 迭代->新文件路径) {
-                        // A→B, B→C = A→C；合并标记随旧路径移交
-                        待加入.旧文件路径 = 迭代->旧文件路径;
-                        待加入.合并了修改 = 迭代->合并了修改;
-                        删除历史 = true;
+                        // A→B, B→C = A→C；合并标记随旧路径移交。
+                        // 例外：存在别的待处理重命名正要把某个文件改到 A（例如 A→TMP、B→A、
+                        // TMP→B 的互换/环形改名）时，A→B 与 B→C 的链式合并会跨过 B→A，
+                        // 把整串改名折叠成错误的单条甚至自映射（A→TMP + TMP→B 合出 A→B，
+                        // 却丢了 B→A，行身份/大小对调丢失）。这类有环链必须按原顺序逐条消费。
+                        bool 有环碰撞 = 迭代->旧文件路径 == 待加入.新文件路径;
+                        if (!有环碰撞) {
+                            for (const std::list<同步事件>* 扫描容器 : {&m_实时队列, &m_补录队列}) {
+                                for (const 同步事件& 扫描项 : *扫描容器) {
+                                    if (&扫描项 == &*迭代) continue;
+                                    if (扫描项.监听类型 == 分区监听类型::API &&
+                                        扫描项.变化类型 == 文件变化类型::重命名 &&
+                                        扫描项.新文件路径 == 迭代->旧文件路径) {
+                                        有环碰撞 = true;
+                                        break;
+                                    }
+                                }
+                                if (有环碰撞) break;
+                            }
+                        }
+                        if (!有环碰撞) {
+                            待加入.旧文件路径 = 迭代->旧文件路径;
+                            待加入.合并了修改 = 迭代->合并了修改;
+                            删除历史 = true;
+                        }
                     }
                     break;
                 default:

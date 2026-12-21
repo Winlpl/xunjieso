@@ -118,6 +118,11 @@ bool 读取基础文件信息(std::string_view 路径UTF8, 基础文件信息& �
     return true;
 }
 
+bool 枚举文件硬链接路径(std::string_view, std::vector<std::string>& 完整路径列表) {
+    完整路径列表.clear();
+    return false;  // POSIX 同步走 API 路径轨，硬链接无稳定文件编号概念，不聚合
+}
+
 bool 路径是挂载点(std::string_view 路径UTF8) {
     if (路径UTF8.empty()) {
         return false;
@@ -150,6 +155,11 @@ bool 文件属性查询::添加盘(char) { return false; }
 void 文件属性查询::移除盘(char) {}
 void 文件属性查询::清空() {}
 bool 文件属性查询::查询(char, std::uint64_t, 基础文件信息&) const { return false; }
+bool 文件属性查询::枚举硬链接路径(char, std::uint64_t,
+                                 std::vector<std::string>& 完整路径列表) const {
+    完整路径列表.clear();
+    return false;
+}
 std::uint64_t 文件属性查询::读记录失败数(char) const { return 0; }
 std::uint64_t 文件属性查询::结构异常回退数(char) const { return 0; }
 

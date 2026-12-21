@@ -190,7 +190,8 @@ enum xjs_event_type {
     XJS_EVENT_SYNC_AFTER       = 16, /* 同步后_文件变化 (单线程: 文件同步线程触发, 引擎读锁内, 回调内禁止写库/等待锁; 参数: 变化JSON(UTF-8文本); 返回值忽略) */
     XJS_EVENT_SYNC_PARTITION_REMOVED = 17, /* 同步_分区被移除 (检测到已索引分区从系统消失, U盘拔出/硬盘拔出等; 单线程: 文件同步线程空闲检查触发; 回调内禁止写库/等待引擎锁; 参数: 盘符文本(UTF-8, 如 "E:"); 该盘文件行仍在库中, 是否清理由宿主决定(回调内调写库导出会被拒并置 XJS_ERROR_THREAD_FORBIDDEN, 请在回调外由宿主线程调 xjs_db_RemovePath 传盘符根); 返回值忽略) */
     XJS_EVENT_SYNC_PARTITION_ADDED   = 18, /* 同步_分区到达 (检测到新分区挂载, U盘插入/移动硬盘接入等; 需先 xjs_sync_SetDriveWatch(真); 单线程: 文件同步线程空闲检查派发, 回调内禁止写库/等待引擎锁; 引擎只发事件不自动扫描, 是否建索引由宿主决定(回调内调 xjs_db_ScanPath 会被拒并置 XJS_ERROR_THREAD_FORBIDDEN, 请在回调外由宿主线程调用); 参数: 盘符文本(UTF-8, 如 "E:"); 返回值忽略) */
-    XJS_EVENT_SYNC_ERROR        = 19, /* 同步_错误 (可能来自调用线程/扫描线程/加载线程等: 同一磁盘监听模式冲突或监听启动失败;
+    XJS_EVENT_SYNC_ERROR        = 19, /* 同步_错误 (可能来自调用线程/扫描线程/加载线程/目录变更监听线程/USN 读数线程等: 同一磁盘监听模式冲突、监听启动失败、
+                                          或监听事件因队列达硬上限/内核缓冲溢出/USN 硬天花板被丢弃(错误码 XJS_ERROR_SYNC_EVENT_DROPPED=63, 丢弃类事件按 1 秒节流上报并在文本里带累计条数);
                                           参数: 目标监听路径(UTF-8)、错误码(xjs_error_code)、错误文本(UTF-8, 仅在回调期间有效);
                                           回调内禁止写库/等待引擎锁; 返回值忽略) */
     XJS_EVENT_RESULT_CREATE    = 20, /* 搜索结果_已创建 (单线程: 调用 xjs_result_Create 的物理线程触发; 通常为该引擎的创建线程或宿主其他调用线程, 若在回调内重入则为该回调线程类型) */
@@ -638,9 +639,12 @@ XJS_API BOOL XJS_CALL xjs_SetCallback(
                                 // 回调内禁止写库/等待引擎锁, 返回值忽略
                             XJS_EVENT_SYNC_ERROR (19):
                                 typedef void (*SyncErrorCallback)(void* userData, xjs_engine* engine, const char* path, int errorCode, const char* errorText);
-                                // 触发线程: 可能来自调用线程(同步 AddPath/AddPathEx/SetDriveAutoSync)、扫描线程(ScanPath 自动登记)、加载线程(自动恢复)等
+                                // 触发线程: 可能来自调用线程(同步 AddPath/AddPathEx/SetDriveAutoSync)、扫描线程(ScanPath 自动登记)、加载线程(自动恢复)等;
+                                //   丢弃类(错误码 63)来自目录变更监听线程 / USN 读数线程
                                 // 回调内禁止写库/等待引擎锁; path: 目标监听路径(UTF-8); errorCode: xjs_error_code
-                                // (XJS_ERROR_SYNC_CONFLICT=62 同盘监听方式冲突 / XJS_ERROR_SYNC_ADD_FAILED=61 监听启动失败);
+                                // (XJS_ERROR_SYNC_CONFLICT=62 同盘监听方式冲突 / XJS_ERROR_SYNC_ADD_FAILED=61 监听启动失败
+                                //  / XJS_ERROR_SYNC_EVENT_DROPPED=63 监听事件被丢弃: 队列达硬上限/内核缓冲溢出/USN 硬天花板);
+                                // 丢弃类按 1 秒节流上报(文本带累计丢弃条数), 宿主可据此调 xjs_SetValue 放宽队列上限或安排重扫
                                 // errorText 仅在回调期间有效
                             XJS_EVENT_RESULT_CREATE (20):
                                 typedef void (*ResultCreateCallback)(void* userData, xjs_engine* engine, xjs_result* result);
@@ -1261,6 +1265,45 @@ XJS_API BOOL XJS_CALL xjs_sync_SetDriveWatch(xjs_engine* engine, BOOL enable);
 
 /** @brief 取盘变化监视开关当前值(不表示监视线程正在运行; 运行状态随同步域) */
 XJS_API BOOL XJS_CALL xjs_sync_IsDriveWatch(xjs_engine* engine);
+
+// ============================================================================
+// 引擎内部参数 API (运行期调整引擎内部阈值; 不写库、不加引擎锁, 任意线程可调)
+// ============================================================================
+
+/* 可调参数类型 (xjs_SetValue / xjs_GetValue 的 valueType 参数; 编号只追加不改号) */
+enum xjs_value_type {
+    XJS_VALUE_SYNC_API_QUEUE_LIMIT   = 1, /* 目录监听(ReadDirectoryChangesW)事件队列硬上限(条): 队列达到即丢弃本次变化并投递溢出重扫对账; 默认 20000; 软上限自动 = 该值/4 */
+    XJS_VALUE_SYNC_API_QUEUE_WAIT_MS = 2, /* 目录监听队列背压等待上限(毫秒): 仅等待路径使用(生产监听线程不等待); 默认 3000; 0 = 不等待 */
+    XJS_VALUE_SYNC_USN_QUEUE_LIMIT   = 3, /* USN 卷根监听队列背压软上限(条): 超过即在读线程内等待消费; 硬天花板 = 该值×16; 默认 3000 */
+    XJS_VALUE_SYNC_CONSUME_BATCH_LIMIT = 4, /* 同步消费线程每批出队上限(条): 默认 4096; 1..100000000; 立即生效(下一批) */
+    XJS_VALUE_SYNC_CONSUME_WINDOW_MS   = 5, /* 同步消费去抖窗口(毫秒): 队首事件距压入时刻不足该值不出队; 默认 100; 1..60000; 立即生效; 想去抖请设 1 */
+    XJS_VALUE_SYNC_WATCH_BUFFER_BYTES  = 6, /* 目录监听内核缓冲(字节): 0 = 平台默认(本地固定盘 1MB / 网络盘与可移动盘 64KB); 4096..67108864; 下次启动该监听线程生效 */
+    XJS_VALUE_SCAN_MFT_STREAM_BUFFER_BYTES = 7, /* MFT 遍历流缓冲(字节): 0 = 默认; 33554432..536870912(遍历层同口径钳制); 下次扫描生效 */
+    XJS_VALUE_SCAN_MFT_INFLIGHT_READS  = 8, /* MFT 遍历在飞读取路数: 0 = 默认 4; 1..64; 下次扫描生效 */
+    XJS_VALUE_AUTO_RESUME_DELAY_MS     = 9, /* 加载后自动恢复同步的延迟(毫秒): 0 = 平台默认; 1..600000; 下次加载后安排生效 */
+    XJS_VALUE_PERF_SWITCH_LOADSAVE     = 10, /* 加载/保存性能统计开关: 0=关 1=开(默认 1); 立即生效; 与 xjs_db_SetPerformanceSwitch 同一份值 */
+    XJS_VALUE_PERF_SWITCH_SCAN         = 11, /* 遍历性能统计开关: 0=关 1=开(默认 1); 立即生效; 与 xjs_db_SetScanPerformanceSwitch 同一份值 */
+    XJS_VALUE_PERF_SWITCH_SYNC         = 12, /* 同步性能统计开关: 0=关 1=开(默认 1); 立即生效; 与 xjs_sync_SetPerformanceSwitch 同一份值 */
+    XJS_VALUE_DEFAULT_QUERY_SAVE       = 13, /* 默认查询顺序落盘开关: 0=保存只写未落盘标记(加载端重建) 1=落盘(默认 1); 下次保存生效 */
+    XJS_VALUE_FILE_READ_LIMIT_MB       = 14  /* 内容读取单文件大小限制(MB): 0=不限制(内部 200MB 硬上限); 0..100000000; 立即生效; 与 xjs_db_SetFileReadLimitJSON 的"读取大小限制"同一份值 */
+};
+
+/** @brief 设置引擎内部参数值 (运行期生效, 不随数据库保存, 每次启动需重设)
+    valueType: 见 xjs_value_type; value: 新值(条数/毫秒/字节)
+    - 不写库、不加引擎锁, 任意线程(含引擎回调内, 如 XJS_EVENT_SYNC_ERROR)均可调用; 立即生效,
+      对队列里已积压的事件不追溯(只影响之后的入队判定).
+    - 上限类取值范围 1..100000000; 等待毫秒 0..100000000; 4~9 号值传 0 = 恢复内置/平台默认;
+      10~13 号为布尔(0/1, 越界返回假); 14 号 0 = 不限制; 其余取值范围见各值注释; 越界或未知 valueType 返回假.
+    @return 真=设置成功; 假=引擎无效/未知 valueType/取值越界(错误码 XJS_ERROR_INVALID_ARG=参数无效) */
+XJS_API BOOL XJS_CALL xjs_SetValue(xjs_engine* engine, int valueType, unsigned long long value);
+
+/** @brief 读取引擎内部参数当前值 (与 xjs_SetValue 同一套 valueType)
+    value: 输出当前值; 不写库、不加引擎锁, 任意线程可调.
+    - 1~5 号返回当前生效值(队列/消费线程参数源; 未设置即内置默认);
+      6~9 号未覆盖时返回 0(0 = 按平台默认, 见各值注释);
+      10~13 号返回 0/1; 14 号返回当前限制(MB, 0 = 不限制).
+    @return 真=读取成功; 假=引擎无效/未知 valueType/value 为空(错误码 XJS_ERROR_INVALID_ARG=参数无效) */
+XJS_API BOOL XJS_CALL xjs_GetValue(xjs_engine* engine, int valueType, unsigned long long* value);
 
 // ============================================================================
 // 目录大小同步 API (目录占用大小是否级联同步到上级目录)
@@ -2440,6 +2483,7 @@ enum xjs_error_code {
     XJS_ERROR_SCANNING            = 60,  /* 正在遍历磁盘(遍历/加载期间, 需要加引擎锁的接口立即返回默认值/失败并置此错误码, 不阻塞) */
     XJS_ERROR_SYNC_ADD_FAILED     = 61,  /* 同步_添加监控失败(添加/移除同步监控盘符失败/监听启动失败) */
     XJS_ERROR_SYNC_CONFLICT       = 62,  /* 同步_监听方式冲突(同一磁盘不能同时使用卷根监听与目录监听: 两者文件编号体系不同) */
+    XJS_ERROR_SYNC_EVENT_DROPPED  = 63,  /* 同步_监听事件丢弃(队列达硬上限/内核缓冲溢出/USN 硬天花板, 变化已丢弃并触发重扫对账; 经 XJS_EVENT_SYNC_ERROR 上报) */
     XJS_ERROR_RESULT_INVALID      = 70,  /* 结果对象无效(搜索结果对象为空或已失效) */
     XJS_ERROR_MAIN_THREAD_WAIT    = 71,  /* 主线程禁止搜索等待(主线程调用搜索时不能等待搜索完成) */
     XJS_ERROR_STOP_SEARCH_FAILED  = 72,  /* 停止搜索失败(未在搜索/指纹不匹配/搜索已结束) */

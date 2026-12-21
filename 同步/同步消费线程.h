@@ -20,7 +20,9 @@ class 同步消费线程 {
 public:
     同步消费线程(同步队列& 队列, 同步消费者& 消费者,
                  std::size_t 每批上限 = 4096, std::int64_t 窗口毫秒 = 100,
-                 std::function<void()> 空闲检查回调 = {});
+                 std::function<void()> 空闲检查回调 = {},
+                 const std::atomic<std::size_t>* 每批上限源 = nullptr,
+                 const std::atomic<std::int64_t>* 窗口毫秒源 = nullptr);
     ~同步消费线程();
 
     同步消费线程(const 同步消费线程&) = delete;
@@ -47,6 +49,10 @@ private:
     同步消费者& m_消费者;
     std::size_t m_每批上限;
     std::int64_t m_窗口毫秒;
+    // 运行期参数源（引擎注入，可空）：非空时循环每拍现读，宿主改值立即生效。
+    // 指针指向引擎成员；引擎析构先停同步线程（join）再销毁成员，生命周期安全。
+    const std::atomic<std::size_t>* m_每批上限源 = nullptr;
+    const std::atomic<std::int64_t>* m_窗口毫秒源 = nullptr;
     std::function<void()> m_空闲检查回调;
     同步消费者::空闲计时配置 m_空闲计时{};
     std::thread m_线程;

@@ -19,6 +19,7 @@
 #include "../工具/平铺表.h"
 
 #include <cstdint>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
@@ -70,7 +71,9 @@ public:
                int 统计_评分计算添加 = -1, int 统计_评分计算重命名 = -1,
                std::function<void(std::int32_t)> 别名移除 = nullptr,
                std::function<std::uint8_t(std::string_view)> 取后缀类型 = nullptr,
-               存储::自定义字段集* 自定义字段 = nullptr);
+               存储::自定义字段集* 自定义字段 = nullptr,
+               std::shared_ptr<std::atomic<std::uint64_t>> 批内缓存代际 = nullptr,
+               const std::atomic<bool>* 统计开关 = nullptr);
 
     // 旧源 ___同步添加；成功返回新行 ID，-1 = 父不存在/失败，-2 = 同父同名已存在（重复事件）。
     // -2 区分使调用方免于失败后再查一次（原实现 查同父同名 要把父目录子链再遍历一遍）。
@@ -160,6 +163,8 @@ public:
     std::string 行完整路径(std::int32_t 父ID, std::string_view 文件名) const {
         return 组路径(父ID, 文件名);
     }
+    // 诊断/对账删除前核实磁盘路径用：按行 ID 拼当前完整路径（失败返回空串）。
+    std::string 行完整路径按ID(std::int32_t ID) const { return 取行完整路径(ID); }
 
     // 行内磁盘文件编号（API 事件父目录 → 子项事件所需的父编号）
     std::int64_t 取文件编号(std::int32_t ID) const;
@@ -254,6 +259,11 @@ private:
     void 摘除行(std::int32_t ID, bool 已批量摘链 = false);
     // 批内子项缓存的插入维护（添加/重命名后立即可查；删除侧靠命中校验自愈，无需摘除）
     void 批内缓存插入(std::int32_t 父ID, std::int32_t 名字索引, std::int32_t 行ID);
+    // 跨更新器实例的批内缓存一致性：实例各自持有缓存，但共享同一数据库。
+    // 任一实例改库都递增共享代际；其它实例下次访问前发现代际变化即整体失效，
+    // 避免“全量建表后无此条目 = 真不存在”把别线程刚添加的行误判为缺失而重复插入。
+    void 校准批内缓存代际();
+    void 递增批内缓存代际();
     存储::数据库内存& m_内存;
     存储::名字池& m_名字;
     索引::索引集合& m_索引;
@@ -263,6 +273,12 @@ private:
     迅捷搜::工具::性能统计* m_统计表 = nullptr;
     int m_统计_评分计算添加 = -1;
     int m_统计_评分计算重命名 = -1;
+    // 统计开关（引擎注入；空=单测恒开）：与消费者同一份引擎原子，关闭时评分计算两段
+    // 也不采样（此前硬编码 true，宿主关掉同步统计后这里照旧采样）。
+    const std::atomic<bool>* m_统计开关 = nullptr;
+    bool 统计启用() const noexcept {
+        return m_统计开关 == nullptr || m_统计开关->load(std::memory_order_relaxed);
+    }
     // 行释放的别名表项移除（原版 rg_BieMing_YiChuBiaoXiang；空=单测/别名未开启）
     std::function<void(std::int32_t)> m_别名移除;
     // 后缀 → 文件类型（引擎注入；空=单测保留调用方给的 新增参数.文件类型）。
@@ -280,6 +296,8 @@ private:
     std::unique_ptr<迅捷搜::平台::大页分配器> m_批内分配器;
     std::unique_ptr<迅捷搜::工具::平铺表> m_批内查表;
     std::unique_ptr<迅捷搜::工具::平铺表> m_批内目录状态;
+    std::shared_ptr<std::atomic<std::uint64_t>> m_缓存代际;
+    std::uint64_t m_已同步代际 = 0;
     // D-227：批内缓存最后一次被使用/改动的时刻（跨批保留 + 空闲 5s 淘汰的依据）
     mutable std::chrono::steady_clock::time_point m_批内活动时刻{};
     // 批内父路径前缀缓存（评分用）：父ID → 父行完整路径。组路径 逐级上溯拼串

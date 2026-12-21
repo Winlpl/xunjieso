@@ -59,6 +59,9 @@ public:
     // 背压用：当前队列待处理条数（旧源 取队列数量）
     std::size_t 队列数量() const { return m_队列.数量(); }
 
+    // 背压上限（队列侧原子值，宿主可用 xjs_SetValue 运行期调整；0 = 关闭背压）。
+    std::size_t 取背压上限() const { return m_队列.取USN队列软上限(); }
+
 private:
     struct 待配对项 {
         USN记录 记录;

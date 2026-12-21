@@ -34,6 +34,7 @@ std::int32_t 同步更新器::查同父同名_按槽(std::int32_t 父ID, std::in
     if (父ID < 0 || 名字索引 < 0) {
         return -1;
     }
+    校准批内缓存代际();
     m_批内活动时刻 = std::chrono::steady_clock::now();  // D-227：跨批保留的空闲淘汰计时
     // 键编码保证非 0（平铺表以键 0 为空槽）：目录状态 = 父ID+1；条目 = (父ID, 名字索引+1)
     const std::uint64_t 目录键 = static_cast<std::uint32_t>(父ID + 1);
@@ -165,6 +166,7 @@ void 同步更新器::批内缓存插入(std::int32_t 父ID, std::int32_t 名字
     if (父ID < 0 || 名字索引 < 0 || 行ID < 0) {
         return;
     }
+    校准批内缓存代际();
     m_批内活动时刻 = std::chrono::steady_clock::now();
     // 目录未进过批内缓存：跳过（下次查询自然走链，无需建表）
     const std::uint64_t 目录键 = static_cast<std::uint32_t>(父ID + 1);
@@ -210,8 +212,35 @@ bool 同步更新器::空闲收缩() {
     return 变化;
 }
 
+void 同步更新器::校准批内缓存代际() {
+    if (!m_缓存代际) {
+        return;
+    }
+    const std::uint64_t 当前代际 = m_缓存代际->load(std::memory_order_acquire);
+    if (当前代际 == m_已同步代际) {
+        return;
+    }
+    m_批内查表->重置();
+    m_批内目录状态->重置();
+    m_批内父路径.clear();
+    m_已同步代际 = 当前代际;
+}
+
+void 同步更新器::递增批内缓存代际() {
+    校准批内缓存代际();
+    if (!m_缓存代际) {
+        return;
+    }
+    const std::uint64_t 新代际 =
+        m_缓存代际->fetch_add(1, std::memory_order_acq_rel) + 1;
+    m_已同步代际 = 新代际;
+}
+
 void 同步更新器::失效批内缓存() {
-    批结束();
+    校准批内缓存代际();
+    m_批内查表->重置();
+    m_批内目录状态->重置();
+    m_批内父路径.clear();
 }
 
 std::int32_t 同步更新器::按路径找ID(std::string_view 完整路径) {

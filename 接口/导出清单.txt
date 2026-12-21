@@ -1,4 +1,4 @@
-xunjieso.h 导出总数: 270
+xunjieso.h 导出总数: 272
 
 序号	域	返回类型	函数名	参数个数
 1	工具	const char*	xjs_util_FormatFileSize	1
@@ -66,9 +66,9 @@ xunjieso.h 导出总数: 270
 63	数据库	BOOL	xjs_db_Save	2
 64	数据库	BOOL	xjs_db_SetPerformanceSwitch	2
 65	数据库	BOOL	xjs_db_IsPerformanceSwitch	1
-66	数据库	const char*	xjs_db_GetPerformanceText	1
+66	数据库	const char*	xjs_db_GetPerformanceText	2
 67	数据库	void	xjs_db_ClearPerformanceText	1
-68	数据库	const char*	xjs_db_GetScanPerformanceText	1
+68	数据库	const char*	xjs_db_GetScanPerformanceText	2
 69	数据库	void	xjs_db_ClearScanPerformanceText	1
 70	数据库	BOOL	xjs_db_SetScanPerformanceSwitch	2
 71	数据库	BOOL	xjs_db_IsScanPerformanceSwitch	1
@@ -133,141 +133,143 @@ xunjieso.h 导出总数: 270
 130	同步	BOOL	xjs_sync_GetDriveAutoSync	2
 131	同步	BOOL	xjs_sync_SetDriveAutoSync	3
 132	同步	const char*	xjs_sync_GetDriveStatusJson	1
-133	同步	const char*	xjs_sync_GetPerformanceText	1
+133	同步	const char*	xjs_sync_GetPerformanceText	2
 134	同步	void	xjs_sync_ClearPerformanceText	1
 135	同步	BOOL	xjs_sync_SetPerformanceSwitch	2
 136	同步	BOOL	xjs_sync_SetAutoStart	2
 137	同步	BOOL	xjs_sync_IsPerformanceSwitch	1
 138	同步	BOOL	xjs_sync_SetDriveWatch	2
 139	同步	BOOL	xjs_sync_IsDriveWatch	1
-140	数据库	BOOL	xjs_db_SetParentSizeSync	2
-141	数据库	BOOL	xjs_db_IsParentSizeSync	1
-142	数据库	BOOL	xjs_db_SetDefaultQuerySave	2
-143	数据库	BOOL	xjs_db_IsDefaultQuerySave	1
-144	数据库	BOOL	xjs_db_AddExcludedDir	2
-145	数据库	BOOL	xjs_db_RemoveExcludedDir	2
-146	数据库	const char*	xjs_db_GetExcludedDirs	1
-147	别名	BOOL	xjs_alias_SetAliasJSON	4
-148	别名	const char*	xjs_alias_GetAliasJSON	1
-149	筛选器	BOOL	xjs_filter_SetFilterJSON	4
-150	筛选器	const char*	xjs_filter_GetFilterJSON	1
-151	数据库	BOOL	xjs_db_SetFileReadLimitJSON	2
-152	数据库	const char*	xjs_db_GetFileReadLimitJSON	1
-153	Lua	BOOL	xjs_lua_RegisterFunction	4
-154	Lua	BOOL	xjs_lua_UnregisterFunction	3
-155	结果	BOOL	xjs_result_LuaRegisterFunction	4
-156	结果	BOOL	xjs_result_LuaUnregisterFunction	3
-157	Lua	int	xjs_lua_GetTop	1
-158	Lua	long long	xjs_lua_ToInteger	2
-159	Lua	double	xjs_lua_ToNumber	2
-160	Lua	const char*	xjs_lua_ToString	2
-161	Lua	BOOL	xjs_lua_ToBoolean	2
-162	Lua	void	xjs_lua_PushInteger	2
-163	Lua	void	xjs_lua_PushNumber	2
-164	Lua	void	xjs_lua_PushString	2
-165	Lua	void	xjs_lua_PushBoolean	2
-166	Lua	void	xjs_lua_PushNil	1
-167	Lua	BOOL	xjs_lua_PushJson	2
-168	Lua	int	xjs_lua_ToJson	4
-169	Lua	int	xjs_lua_ArgsToJson	3
-170	提示词	const char*	xjs_Query_GetPrompt	1
-171	结果	xjs_result*	xjs_result_Create	1
-172	结果	BOOL	xjs_result_SetCallback	4
-173	结果	BOOL	xjs_result_Destroy	1
-174	结果	BOOL	xjs_result_IsEffective	1
-175	结果	int	xjs_result_Query	5
-176	结果	int	xjs_result_GetFingerprint	1
-177	结果	const char*	xjs_result_GetKeyword	1
-178	结果	BOOL	xjs_result_CancelSearch	3
-179	结果	int	xjs_result_GetPendingIconCount	2
-180	结果	BOOL	xjs_result_IsIconPending	3
-181	结果	const void*	xjs_result_GetFileIco	6
-182	结果	BOOL	xjs_result_IsCompleted	2
-183	结果	xjs_engine*	xjs_result_GetXjsEngine	1
-184	结果	int	xjs_result_GetElapsed	1
-185	结果	const char*	xjs_result_GetMatchKeywords	2
-186	结果	const char*	xjs_result_GetMatchKeywordsEx	2
-187	结果	const char*	xjs_result_GetSearchSettings	1
-188	结果	BOOL	xjs_result_SetSearchSettings	2
-189	结果	int	xjs_result_GetCount	1
-190	结果	int	xjs_result_GetFileId	2
-191	结果	int	xjs_result_GetFileIdIndex	2
-192	结果	int	xjs_result_CopyAllFileId	3
-193	结果	int	xjs_result_CopyFileIdsByRange	4
-194	结果	void	xjs_result_SetSortField	3
-195	结果	const char*	xjs_result_GetSortField	1
-196	结果	BOOL	xjs_result_GetSortway	1
-197	结果	const char*	xjs_result_GetAllSortFieldArray	1
-198	结果	const char*	xjs_result_GetLuaKeyArray	1
-199	结果	const char*	xjs_result_GetLuaStats	2
-200	结果	int64_t	xjs_result_GetLuaNumber	3
-201	结果	const char*	xjs_result_GetLuaText	3
-202	结果	BOOL	xjs_result_IsLuaValueWritten	3
-203	结果	BOOL	xjs_result_SetSelectedFilter	2
-204	结果	const char*	xjs_result_GetSelectedFilter	1
-205	结果	const char*	xjs_result_GetAllFilter	1
-206	结果	const char*	xjs_result_GetFileTypeStats	1
-207	结果	int	xjs_result_AddBoostPath	3
-208	结果	int	xjs_result_AddBoostExt	3
-209	结果	int	xjs_result_RemoveFileId	3
-210	结果	int	xjs_result_ResetFileId	3
-211	结果	BOOL	xjs_result_Clear	2
-212	结果	BOOL	xjs_result_SetSyncFileChange	2
-213	结果	BOOL	xjs_result_IsSyncFileChange	1
-214	结果	int	xjs_result_SetSnippetLimit	2
-215	结果	int	xjs_result_GetSnippetLimit	1
-216	结果	BOOL	xjs_result_SelectAdd	2
-217	结果	BOOL	xjs_result_SelectRemove	2
-218	结果	void	xjs_result_SelectClear	1
-219	结果	BOOL	xjs_result_IsSelected	2
-220	结果	BOOL	xjs_result_IsSelectedByIndex	2
-221	结果	int	xjs_result_GetSelectedCount	1
-222	结果	int	xjs_result_CopySelectedFileId	3
-223	结果	BOOL	xjs_result_SelectAll	1
-224	结果	void*	xjs_result_GetUserValue	1
-225	结果	void	xjs_result_SetUserValue	2
-226	结果	int	xjs_result_GetSQLFieldCount	1
-227	结果	int	xjs_result_GetSQLRowCount	1
-228	结果	const char*	xjs_result_GetSQLFieldName	2
-229	结果	int	xjs_result_GetSQLFieldType	2
-230	结果	BOOL	xjs_result_GetSQLIsNull	3
-231	结果	BOOL	xjs_result_GetSQLBoolValue	3
-232	结果	double	xjs_result_GetSQLDoubleValue	3
-233	结果	const char*	xjs_result_GetSQLTextValue	3
-234	结果	int64_t	xjs_result_GetSQLInt64Value	3
-235	结果	int	xjs_result_GetSQLIntValue	3
-236	结果	int	xjs_result_GetSQLGroupCount	1
-237	结果	int64_t	xjs_result_GetSQLGroupKeyInt64	2
-238	结果	const char*	xjs_result_GetSQLGroupKeyText	2
-239	结果	int64_t	xjs_result_GetSQLGroupCountValue	2
-240	结果	int64_t	xjs_result_GetSQLGroupSum	2
-241	结果	int64_t	xjs_result_GetSQLGroupMin	2
-242	结果	int64_t	xjs_result_GetSQLGroupMax	2
-243	结果	int	xjs_result_GetSQLGroupAggCount	2
-244	结果	int64_t	xjs_result_GetSQLGroupAggValue	3
-245	结果	int64_t	xjs_result_GetSQLGroupDistinctTextCount	2
-246	结果	int64_t	xjs_result_GetSQLGroupDistinctIntCount	2
-247	结果	int	xjs_result_GetSQLGroupMemberCount	2
-248	结果	int	xjs_result_GetSQLGroupMemberId	3
-249	结果	const int*	xjs_result_GetSQLGroupMemberIds	3
-250	结果	BOOL	xjs_result_GetSQLGroupSummary	3
-251	结果	int	xjs_result_GetSQLGroupBatch	4
-252	结果	int	xjs_result_GetSQLGroupStatCount	1
-253	结果	const char*	xjs_result_GetSQLGroupStatName	2
-254	结果	int64_t	xjs_result_GetSQLGroupStat	3
-255	结果	BOOL	xjs_result_IsSQLGroupStatEnabled	2
-256	结果	BOOL	xjs_result_SetSQLCompactGroupOutput	2
-257	结果	BOOL	xjs_result_SetSQLCompactGroupNoProjection	2
-258	结果	BOOL	xjs_result_ReleaseSQLFieldValues	1
-259	结果	BOOL	xjs_result_ReleaseSQLGroupKeys	1
-260	结果	BOOL	xjs_result_ReleaseSQLGroups	1
-261	结果	BOOL	xjs_result_ReleaseSQLGroupBatch	3
-262	结果	int	xjs_result_GetSQLSortColumnCount	1
-263	结果	const char*	xjs_result_GetSQLSortColumnName	2
-264	结果	int	xjs_result_GetSQLSortDescending	2
-265	结果	int	xjs_result_GetSearchType	1
-266	结果	int	xjs_result_IsSQLAggregate	1
-267	结果	const char*	xjs_result_GetSQLErrorMessage	1
-268	结果	int	xjs_result_GetSQLErrorPosition	1
-269	结果	int	xjs_result_GetSQLErrorLength	1
-270	结果	const char*	xjs_result_GetSQLJson	3
+140	引擎	BOOL	xjs_SetValue	3
+141	引擎	BOOL	xjs_GetValue	3
+142	数据库	BOOL	xjs_db_SetParentSizeSync	2
+143	数据库	BOOL	xjs_db_IsParentSizeSync	1
+144	数据库	BOOL	xjs_db_SetDefaultQuerySave	2
+145	数据库	BOOL	xjs_db_IsDefaultQuerySave	1
+146	数据库	BOOL	xjs_db_AddExcludedDir	2
+147	数据库	BOOL	xjs_db_RemoveExcludedDir	2
+148	数据库	const char*	xjs_db_GetExcludedDirs	1
+149	别名	BOOL	xjs_alias_SetAliasJSON	4
+150	别名	const char*	xjs_alias_GetAliasJSON	1
+151	筛选器	BOOL	xjs_filter_SetFilterJSON	4
+152	筛选器	const char*	xjs_filter_GetFilterJSON	1
+153	数据库	BOOL	xjs_db_SetFileReadLimitJSON	2
+154	数据库	const char*	xjs_db_GetFileReadLimitJSON	1
+155	Lua	BOOL	xjs_lua_RegisterFunction	4
+156	Lua	BOOL	xjs_lua_UnregisterFunction	3
+157	结果	BOOL	xjs_result_LuaRegisterFunction	4
+158	结果	BOOL	xjs_result_LuaUnregisterFunction	3
+159	Lua	int	xjs_lua_GetTop	1
+160	Lua	long long	xjs_lua_ToInteger	2
+161	Lua	double	xjs_lua_ToNumber	2
+162	Lua	const char*	xjs_lua_ToString	2
+163	Lua	BOOL	xjs_lua_ToBoolean	2
+164	Lua	void	xjs_lua_PushInteger	2
+165	Lua	void	xjs_lua_PushNumber	2
+166	Lua	void	xjs_lua_PushString	2
+167	Lua	void	xjs_lua_PushBoolean	2
+168	Lua	void	xjs_lua_PushNil	1
+169	Lua	BOOL	xjs_lua_PushJson	2
+170	Lua	int	xjs_lua_ToJson	4
+171	Lua	int	xjs_lua_ArgsToJson	3
+172	提示词	const char*	xjs_Query_GetPrompt	1
+173	结果	xjs_result*	xjs_result_Create	1
+174	结果	BOOL	xjs_result_SetCallback	4
+175	结果	BOOL	xjs_result_Destroy	1
+176	结果	BOOL	xjs_result_IsEffective	1
+177	结果	int	xjs_result_Query	5
+178	结果	int	xjs_result_GetFingerprint	1
+179	结果	const char*	xjs_result_GetKeyword	1
+180	结果	BOOL	xjs_result_CancelSearch	3
+181	结果	int	xjs_result_GetPendingIconCount	2
+182	结果	BOOL	xjs_result_IsIconPending	3
+183	结果	const void*	xjs_result_GetFileIco	6
+184	结果	BOOL	xjs_result_IsCompleted	2
+185	结果	xjs_engine*	xjs_result_GetXjsEngine	1
+186	结果	int	xjs_result_GetElapsed	1
+187	结果	const char*	xjs_result_GetMatchKeywords	2
+188	结果	const char*	xjs_result_GetMatchKeywordsEx	2
+189	结果	const char*	xjs_result_GetSearchSettings	1
+190	结果	BOOL	xjs_result_SetSearchSettings	2
+191	结果	int	xjs_result_GetCount	1
+192	结果	int	xjs_result_GetFileId	2
+193	结果	int	xjs_result_GetFileIdIndex	2
+194	结果	int	xjs_result_CopyAllFileId	3
+195	结果	int	xjs_result_CopyFileIdsByRange	4
+196	结果	void	xjs_result_SetSortField	3
+197	结果	const char*	xjs_result_GetSortField	1
+198	结果	BOOL	xjs_result_GetSortway	1
+199	结果	const char*	xjs_result_GetAllSortFieldArray	1
+200	结果	const char*	xjs_result_GetLuaKeyArray	1
+201	结果	const char*	xjs_result_GetLuaStats	2
+202	结果	int64_t	xjs_result_GetLuaNumber	3
+203	结果	const char*	xjs_result_GetLuaText	3
+204	结果	BOOL	xjs_result_IsLuaValueWritten	3
+205	结果	BOOL	xjs_result_SetSelectedFilter	2
+206	结果	const char*	xjs_result_GetSelectedFilter	1
+207	结果	const char*	xjs_result_GetAllFilter	1
+208	结果	const char*	xjs_result_GetFileTypeStats	1
+209	结果	int	xjs_result_AddBoostPath	3
+210	结果	int	xjs_result_AddBoostExt	3
+211	结果	int	xjs_result_RemoveFileId	3
+212	结果	int	xjs_result_ResetFileId	3
+213	结果	BOOL	xjs_result_Clear	2
+214	结果	BOOL	xjs_result_SetSyncFileChange	2
+215	结果	BOOL	xjs_result_IsSyncFileChange	1
+216	结果	int	xjs_result_SetSnippetLimit	2
+217	结果	int	xjs_result_GetSnippetLimit	1
+218	结果	BOOL	xjs_result_SelectAdd	2
+219	结果	BOOL	xjs_result_SelectRemove	2
+220	结果	void	xjs_result_SelectClear	1
+221	结果	BOOL	xjs_result_IsSelected	2
+222	结果	BOOL	xjs_result_IsSelectedByIndex	2
+223	结果	int	xjs_result_GetSelectedCount	1
+224	结果	int	xjs_result_CopySelectedFileId	3
+225	结果	BOOL	xjs_result_SelectAll	1
+226	结果	void*	xjs_result_GetUserValue	1
+227	结果	void	xjs_result_SetUserValue	2
+228	结果	int	xjs_result_GetSQLFieldCount	1
+229	结果	int	xjs_result_GetSQLRowCount	1
+230	结果	const char*	xjs_result_GetSQLFieldName	2
+231	结果	int	xjs_result_GetSQLFieldType	2
+232	结果	BOOL	xjs_result_GetSQLIsNull	3
+233	结果	BOOL	xjs_result_GetSQLBoolValue	3
+234	结果	double	xjs_result_GetSQLDoubleValue	3
+235	结果	const char*	xjs_result_GetSQLTextValue	3
+236	结果	int64_t	xjs_result_GetSQLInt64Value	3
+237	结果	int	xjs_result_GetSQLIntValue	3
+238	结果	int	xjs_result_GetSQLGroupCount	1
+239	结果	int64_t	xjs_result_GetSQLGroupKeyInt64	2
+240	结果	const char*	xjs_result_GetSQLGroupKeyText	2
+241	结果	int64_t	xjs_result_GetSQLGroupCountValue	2
+242	结果	int64_t	xjs_result_GetSQLGroupSum	2
+243	结果	int64_t	xjs_result_GetSQLGroupMin	2
+244	结果	int64_t	xjs_result_GetSQLGroupMax	2
+245	结果	int	xjs_result_GetSQLGroupAggCount	2
+246	结果	int64_t	xjs_result_GetSQLGroupAggValue	3
+247	结果	int64_t	xjs_result_GetSQLGroupDistinctTextCount	2
+248	结果	int64_t	xjs_result_GetSQLGroupDistinctIntCount	2
+249	结果	int	xjs_result_GetSQLGroupMemberCount	2
+250	结果	int	xjs_result_GetSQLGroupMemberId	3
+251	结果	const int*	xjs_result_GetSQLGroupMemberIds	3
+252	结果	BOOL	xjs_result_GetSQLGroupSummary	3
+253	结果	int	xjs_result_GetSQLGroupBatch	4
+254	结果	int	xjs_result_GetSQLGroupStatCount	1
+255	结果	const char*	xjs_result_GetSQLGroupStatName	2
+256	结果	int64_t	xjs_result_GetSQLGroupStat	3
+257	结果	BOOL	xjs_result_IsSQLGroupStatEnabled	2
+258	结果	BOOL	xjs_result_SetSQLCompactGroupOutput	2
+259	结果	BOOL	xjs_result_SetSQLCompactGroupNoProjection	2
+260	结果	BOOL	xjs_result_ReleaseSQLFieldValues	1
+261	结果	BOOL	xjs_result_ReleaseSQLGroupKeys	1
+262	结果	BOOL	xjs_result_ReleaseSQLGroups	1
+263	结果	BOOL	xjs_result_ReleaseSQLGroupBatch	3
+264	结果	int	xjs_result_GetSQLSortColumnCount	1
+265	结果	const char*	xjs_result_GetSQLSortColumnName	2
+266	结果	int	xjs_result_GetSQLSortDescending	2
+267	结果	int	xjs_result_GetSearchType	1
+268	结果	int	xjs_result_IsSQLAggregate	1
+269	结果	const char*	xjs_result_GetSQLErrorMessage	1
+270	结果	int	xjs_result_GetSQLErrorPosition	1
+271	结果	int	xjs_result_GetSQLErrorLength	1
+272	结果	const char*	xjs_result_GetSQLJson	3
