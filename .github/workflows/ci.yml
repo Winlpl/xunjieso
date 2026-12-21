@@ -41,6 +41,58 @@ jobs:
       # 仓库 .gitignore 明确不入库第三方预编译 .lib；CI 在全新检出上补齐：
       #   libpg_query 用仓库内 build_x64.bat 从源码编；
       #   oneTBB / PCRE2 用 runner 自带 vcpkg 的 x64-windows-static（与项目 /MT 对齐）。
+      - name: Build libpg_query
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location 依赖/libpg_query/源码
+          cmd /c "echo 1| ..\build_x64.bat"
+          if ($LASTEXITCODE -ne 0) { throw "libpg_query build_x64.bat failed" }
+          New-Item -ItemType Directory -Force -Path ../x64 | Out-Null
+          Copy-Item build_x64/pg_query.lib ../x64/pg_query.lib -Force
+          Pop-Location
+
+      - name: Install TBB and PCRE2
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vcpkg = $null
+          foreach ($root in @($env:VCPKG_ROOT, $env:VCPKG_INSTALLATION_ROOT, 'C:\vcpkg')) {
+            if ($root -and (Test-Path (Join-Path $root 'vcpkg.exe'))) {
+              $vcpkg = Join-Path $root 'vcpkg.exe'
+              break
+            }
+          }
+          if (-not $vcpkg) { throw 'vcpkg.exe not found' }
+          Write-Host "vcpkg: $vcpkg"
+          & $vcpkg install tbb:x64-windows-static pcre2:x64-windows-static
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg install failed" }
+          $instLib = Join-Path (Split-Path $vcpkg) 'installed/x64-windows-static/lib'
+          Copy-Item (Join-Path $instLib 'tbb12.lib') 依赖/TBB/lib/tbb12.lib -Force
+          Copy-Item (Join-Path $instLib 'pcre2-8.lib') 依赖/pcre2/lib/x64/pcre2-8-static.lib -Force
+          if (Test-Path (Join-Path $instLib 'pcre2-16.lib')) {
+            Copy-Item (Join-Path $instLib 'pcre2-16.lib') 依赖/pcre2/lib/x64/pcre2-16-static.lib -Force
+          }
+
+      - name: Configure
+        run: cmake --preset linux-x64
+
+      - name: Build
+        run: cmake --build build/linux-x64 -j"$(nproc)"
+
+      - name: Test
+        run: ctest --test-dir build/linux-x64 -j2 --output-on-failure --timeout 600
+
+  windows:
+    name: Windows x64 (MSVC, Release)
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      # 仓库 .gitignore 明确不入库第三方预编译 .lib；CI 在全新检出上补齐：
+      #   libpg_query 用仓库内 build_x64.bat 从源码编；
+      #   oneTBB / PCRE2 用 runner 自带 vcpkg 的 x64-windows-static（与项目 /MT 对齐）。
       - name: Prepare third-party libraries
         shell: pwsh
         run: |
