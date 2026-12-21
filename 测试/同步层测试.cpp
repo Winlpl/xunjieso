@@ -1483,8 +1483,12 @@ int main() {
         };
 
         const std::int32_t 系统根ID = 建行(-1, "/", true, 0, 0);
-        const std::int32_t tmpID = 建行(系统根ID, "tmp", true, 0, 0);
-        const std::int32_t 根ID = 建行(tmpID, 根路径.filename().string(), true, 0, 0);
+        // temp_directory_path 在 Linux 是 /tmp/...，在 macOS 是 /var/folders/...：
+        // 按实际路径逐段建祖先目录行，不能写死只有一层 /tmp。
+        std::int32_t 根ID = 系统根ID;
+        for (const auto& 段 : 根路径.relative_path()) {
+            根ID = 建行(根ID, 段.string(), true, 0, 0);
+        }
         const std::int32_t 保留ID = 建行(根ID, "keep.txt", false, 1, 100);
         建行(根ID, "gone.txt", false, 2, 100);  // 消失行：只入库不在磁盘
         const std::int32_t 旧目录ID = 建行(根ID, "olddir", true, 7, 100);
