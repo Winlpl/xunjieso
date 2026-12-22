@@ -1,0 +1,6 @@
+{
+    global:
+        xjs_*;
+    local:
+        *;
+};

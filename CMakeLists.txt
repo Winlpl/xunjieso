@@ -312,6 +312,17 @@ add_library(xunjieso SHARED ${XJS_IFACE_SOURCES} ${XJS_ENTRY_SOURCES} ${XJS_DLL_
 
 target_link_libraries(xunjieso PRIVATE xjs_biz)
 
+# 非 Windows：全局 operator new/delete 由 平台/内存.cpp 接管，但 libstdc++/libc++ 的 <new>
+# 声明带 default 可见性，-fvisibility=hidden 压不住 → 必须用链接器导出白名单把替换过的
+# new/delete 锁在库内，只导出 C ABI 的 xjs_*，否则加载到宿主进程后会抢占其全局分配符号。
+if (APPLE)
+    target_link_options(xunjieso PRIVATE
+        "LINKER:-exported_symbols_list,${XJS_ROOT}/xunjieso_exports.symbols")
+elseif (UNIX)
+    target_link_options(xunjieso PRIVATE
+        "LINKER:--version-script=${XJS_ROOT}/xunjieso_exports.map")
+endif()
+
 if (TARGET xjs_pg_query_build)
     add_dependencies(xunjieso xjs_pg_query_build)
 endif()
