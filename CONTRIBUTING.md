@@ -13,7 +13,7 @@
 
 ## 开发与构建 / Development and build
 
-需要 CMake 3.24+、C++20 编译器；Windows 使用 MSVC，Linux / macOS 使用 GCC 或 Clang。第三方依赖随源码放在 `依赖/` 下，不需要额外下载。
+需要 CMake 3.24+、C++20 编译器；Windows 使用 MSVC，Linux / macOS 使用 GCC 或 Clang。Lua 5.4.7 与已抽取的 libpg_query 源码随仓库放在 `依赖/` 下；oneTBB / PCRE2 在 Linux、macOS 用系统包（`libtbb-dev libpcre2-dev` / `brew install tbb pcre2`），Windows 的预编译 `.lib` 不入库，需本机自备或按 `.github/workflows/ci.yml` 从官方源码构建。Linux / macOS 构建 libpg_query 不联网（仓库自带已抽取源码）。
 
 ```bash
 cmake --preset windows-x64

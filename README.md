@@ -126,7 +126,7 @@ int n = xjs_result_GetCount(r);
 
 * CMake 3.24+，C++20。Windows 用 MSVC，Linux / macOS 用 GCC 或 Clang。
 
-* 第三方依赖（oneTBB、PCRE2、Lua 5.4.7、libpg\_query）都在 `依赖/` 下，随源码走，不需要额外下载。
+* 第三方依赖（oneTBB、PCRE2、Lua 5.4.7、libpg\_query）：Lua 5.4.7 与已抽取的 libpg\_query 源码随仓库放在 `依赖/` 下，Linux / macOS 编译 libpg\_query 不联网（仅 `make extract_source` 才会下载 PostgreSQL 18.4 源码）。oneTBB / PCRE2 在 Linux、macOS 走系统包（Debian/Ubuntu：`libtbb-dev libpcre2-dev`；macOS：`brew install tbb pcre2`）；Windows 的预编译 `.lib`（`依赖/**/*.lib`）不入库，需本机自备或按 `.github/workflows/ci.yml` 从官方源码构建。
 
 * 测试用 ctest，默认随构建开启。
 

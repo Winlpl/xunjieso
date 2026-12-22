@@ -86,7 +86,7 @@ The `xunjieso.h` header documents the 27-column `alltable` schema, which is enou
 ## Build
 
 - CMake 3.24+, C++20. MSVC on Windows; GCC or Clang on Linux/macOS.
-- Third-party dependencies (oneTBB, PCRE2, Lua 5.4.7, libpg_query) live under `依赖/` and ship with the source — no extra downloads are required.
+- Third-party dependencies (oneTBB, PCRE2, Lua 5.4.7, libpg_query): Lua 5.4.7 and the pre-extracted libpg_query sources ship in `依赖/`. On Linux/macOS, install TBB and PCRE2 from system packages (`libtbb-dev libpcre2-dev` on Debian/Ubuntu; `brew install tbb pcre2` on macOS); building libpg_query needs no network (only `make extract_source` downloads the PostgreSQL 18.4 sources). On Windows, the prebuilt static `.lib` files under `依赖/` are not tracked in git — provide them locally or build them from the official sources as in `.github/workflows/ci.yml`.
 - Tests use `ctest` and are enabled by default with the build.
 
 ```bash
