@@ -13,7 +13,8 @@
 //   释放时用 指针→页号→类 反查，O(1)，不需要每个对象挂块头。
 //   段空间申请失败时自动退化为“直块”路径，功能不受影响。
 //
-//   全局 operator new / delete（含数组/对齐/nothrow 全部重载）在这里转发到同一层。
+//   全局 operator new / delete（含数组/对齐/nothrow 全部重载）在 **Windows** 转发到同一层；
+//   非 Windows 不替换（跨 DSO 的 STL 会与本库内联代码混用两个分配器，见文件尾注释）。
 #include "内存.h"
 
 #include <atomic>
@@ -1194,8 +1195,17 @@ void 归还空闲内存() noexcept {
 }  // namespace 迅捷搜::平台::内存
 
 // ============================================================================
-// 全局 operator new / delete：全部转发到统一内存层（各平台同一套实现）
+// 全局 operator new / delete：**仅 Windows** 替换（非 Windows 刻意不做，见下）
+//
+// 非 Windows 上共享库内的 operator new/delete 是隐藏符号（CMAKE_CXX_VISIBILITY_PRESET
+// hidden），只截获本库内联代码；libstdc++.so/libc++.dylib 里的 std::getline、
+// std::string::_M_mutate 等仍调用系统分配器。同一个 std::string 的缓冲区于是
+// “本库内 substr 段池分配 → getline 扩容时 glibc free”两边交替，直接
+// `free(): invalid pointer`（2026-12-22 Linux 启动崩溃实锤栈）。
+// 因此非 Windows 上 STL 统一走系统分配器；引擎自己的显式分配（平台::内存::申请 /
+// 申请大块 等）照旧走本层，互不混用。
 // ============================================================================
+#if defined(_WIN32)
 
 namespace {
 
@@ -1269,3 +1279,5 @@ void operator delete(void* 指针, std::align_val_t, const std::nothrow_t&) noex
 void operator delete[](void* 指针, std::align_val_t, const std::nothrow_t&) noexcept {
     迅捷搜::平台::内存::释放对齐(指针);
 }
+
+#endif  // _WIN32（全局 operator new/delete 替换）

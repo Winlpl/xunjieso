@@ -7,8 +7,10 @@
 //     实测 512B~16KB 再切槽利用率只有 ~69%，反比 CRT 直块多占 2.23MB，故 512B 以上一律走直块。
 //   - 直块（>512B 或段不可用兜底）：带 16B 块头的独立堆块，释放即还分配器。
 //   - 大块（页粒度，数据表/名字池/默认查询序等）：VirtualAlloc / mmap，释放即还系统。
-//   - 全局 operator new/delete（含数组/对齐/nothrow）转发到本层，std::vector/std::string
-//     的分配也走本层。
+//   - 全局 operator new/delete（含数组/对齐/nothrow）**仅 Windows** 转发到本层（std::vector/
+//     std::string 的分配也走本层）；Linux/macOS 不替换，STL 走系统分配器 —— 共享库里的
+//     替换符号是隐藏的，而 libstdc++/libc++ 的 STD 实现仍用系统分配器，同一个 string 的
+//     缓冲区会在两边交替分配/释放（2026-12-22 Linux 启动 `free(): invalid pointer`）。
 //
 // 统计口径：
 //   - 申请次数 / 释放次数 / 活动申请数 = 用户级请求（不随段切分变化）；
