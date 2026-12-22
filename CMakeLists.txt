@@ -108,15 +108,22 @@ else()
         "${XJS_ROOT}/平台/Linux/*.cpp")
 endif()
 
+set(XJS_DLL_ENTRY_SOURCES "")
 if (WIN32)
     # MFT 遍历模块（平台/Windows/MFT原版/mft遍历.*）只编译中文版；
     # mft_enum.cpp 保留作对照，不进构建，避免同一实现编译两份。
     list(REMOVE_ITEM XJS_PLATFORM_SOURCES "${XJS_ROOT}/平台/Windows/MFT原版/mft_enum.cpp")
+    # DllMain 必须由 DLL 自己直接编译：静态库里没被引用的目标文件不会被链接进来。
+    list(REMOVE_ITEM XJS_PLATFORM_SOURCES "${XJS_ROOT}/平台/Windows/入口_Windows.cpp")
+    set(XJS_DLL_ENTRY_SOURCES "${XJS_ROOT}/平台/Windows/入口_Windows.cpp")
     # 仅关闭两条只与其源码风格有关的 /W4 警告（未引用形参 / 内部链接未引用函数），
     # 其余告警照常检查，保证本项目零警告纪律。
     set_source_files_properties("${XJS_ROOT}/平台/Windows/MFT原版/mft遍历.cpp" PROPERTIES
         COMPILE_OPTIONS "/wd4100;/wd4505")
 endif()
+# PAL 平台实现源进业务静态库：一处编译一次，DLL 与所有测试统一链接，
+# 不再由每个测试 target 各自重复编译同一批平台文件。
+list(APPEND XJS_BIZ_SOURCES ${XJS_PLATFORM_SOURCES})
 
 # ============================================================================
 # 第三方：libpg_query 18.4（PostgreSQL 语法解析器）
@@ -140,19 +147,18 @@ if (WIN32)
     message(STATUS "libpg_query: 预编译静态库 ${XJS_PG_ARCH_DIR}/pg_query.lib")
 else()
     # 非 Windows（Linux / macOS）：上游 Makefile 是唯一权威构建路径——
-    # 它负责下载 PostgreSQL 18.4 源码、打 12 个补丁、生成平台头（linux / darwin），
-    # 再把 src/*.c + src/postgres/*.c + vendor + protobuf 编成 libpg_query.a。
-    # 这些生成步骤无法用 file(GLOB) 复刻（src/postgres/include/port 下只有 win32 头），
-    # 所以这里做「产物探测 + 按需调用 make」，不发明第二套构建。
+    # 已抽取的 src/*.c + src/postgres/*.c + protobuf 等源码随仓库入仓（无需联网），
+    # 这里只调 `make build` 编出 libpg_query.a（不连带编 examples / test）。
+    # 注意：只有 `extract_source` 目标才会下载 PostgreSQL 18.4 源码并打 12 个补丁，正常构建不触发。
     set(XJS_PG_SRC_DIR "${XJS_PG_ROOT}/源码")
     set(XJS_PG_LIB "${XJS_PG_SRC_DIR}/libpg_query.a")
     if (NOT EXISTS "${XJS_PG_LIB}")
         find_program(XJS_PG_MAKE NAMES gmake make REQUIRED)
         add_custom_command(
             OUTPUT "${XJS_PG_LIB}"
-            COMMAND ${XJS_PG_MAKE} -j
+            COMMAND ${XJS_PG_MAKE} -j build
             WORKING_DIRECTORY "${XJS_PG_SRC_DIR}"
-            COMMENT "构建 libpg_query（首次会下载 PostgreSQL 18.4 源码并打补丁，耗时数分钟）"
+            COMMENT "构建 libpg_query（仓库自带已抽取源码，耗时数分钟）"
             VERBATIM)
         add_custom_target(xjs_pg_query_build DEPENDS "${XJS_PG_LIB}")
         message(STATUS "libpg_query: 二进制缺失 → 触发 make（${XJS_PG_SRC_DIR}）")
@@ -283,6 +289,9 @@ if (WIN32)
     # 链接它的 target 必须同样 /MT：pg_query_parse 内部分配内存、pg_query_free_parse_result
     # 内部释放，跨 CRT 堆的 malloc/free 是未定义行为（D-062）。
     set_property(TARGET xjs_biz PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
+    # PAL 平台源已进 xjs_biz；其 Shell/注册表/COM 依赖随静态库一起传给消费者（DLL 与所有测试）。
+    target_link_libraries(xjs_biz PRIVATE
+        advapi32 shell32 shlwapi ole32 oleaut32 user32 gdi32 gdiplus version uuid)
 
     target_compile_options(xjs_biz PRIVATE
         /utf-8            # 中文标识符/中文注释源文件
@@ -299,7 +308,7 @@ else()
     # 以及 xunjieso、全部测试与工具目标（只挂本 target 会让测试链不到 sanitizer 运行库）。
 endif()
 
-add_library(xunjieso SHARED ${XJS_IFACE_SOURCES} ${XJS_ENTRY_SOURCES} ${XJS_PLATFORM_SOURCES})
+add_library(xunjieso SHARED ${XJS_IFACE_SOURCES} ${XJS_ENTRY_SOURCES} ${XJS_DLL_ENTRY_SOURCES})
 
 target_link_libraries(xunjieso PRIVATE xjs_biz)
 
@@ -333,8 +342,6 @@ if (WIN32)
     target_sources(xunjieso PRIVATE "${XJS_ROOT}/xunjieso.def")
     target_compile_definitions(xunjieso PRIVATE XJS_BUILD_DEF_EXPORTS)
 
-    target_link_libraries(xunjieso PRIVATE
-        advapi32 shell32 shlwapi ole32 oleaut32 user32 gdi32 gdiplus version uuid)
     target_compile_options(xunjieso PRIVATE
         /utf-8 /W4 /permissive- /Zc:__cplusplus /Zc:preprocessor /EHsc)
     target_compile_definitions(xunjieso PRIVATE

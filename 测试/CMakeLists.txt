@@ -3,55 +3,16 @@
 # 注意：CMake target 名必须 ASCII（中文只用于源文件/目录/测试名）。
 #
 # 结构（D-088 根因修复）：单测统一链接 xjs_biz 业务静态库（此前每个 target 手写源列表，
-# 已 5+ 次漏同步底层新增依赖而断链）；唯一需要按 target 手补的是 PAL 平台源（随平台走）
-# 与 Windows-only 工具的 Windows 平台件（USN 监听/卷 MFT 等，不在 xjs_biz 内）。
+# 已 5+ 次漏同步底层新增依赖而断链）。PAL 平台实现源已并入 xjs_biz，一处编一次、
+# DLL 与所有测试共享，测试 target 不再重复编译平台源。
+# 直接编接口层源的目标（导出测试/并发审查/诊断工具）统一链接 xjs_iface_static。
 
-# 平台工厂源（PAL 实现入口，业务库只带接口）
-if (WIN32)
-    # 平台_Windows*.cpp 按前缀自动收集：图标/活动/崩溃等子实现拆文件后不必逐个登记。
-    file(GLOB XJS_WIN_PLATFORM_SOURCES CONFIGURE_DEPENDS
-        "${CMAKE_SOURCE_DIR}/平台/Windows/平台_Windows*.cpp")
-endif()
+# Windows-only 工具仍需要的平台头文件搜索路径（MFT原版头）；shlwapi 等系统库
+# 由 xjs_biz 的 PRIVATE 链接依赖自动传给所有消费者。
 function(xjs_add_platform_sources tgt)
     if (WIN32)
-        target_sources(${tgt} PRIVATE
-            ${XJS_WIN_PLATFORM_SOURCES}
-            ${CMAKE_SOURCE_DIR}/平台/Windows/文件属性_Windows.cpp
-            ${CMAKE_SOURCE_DIR}/平台/Windows/文件属性查询_Windows.cpp
-            ${CMAKE_SOURCE_DIR}/平台/Windows/卷MFT_Windows.cpp
-            ${CMAKE_SOURCE_DIR}/平台/Windows/MFT原版/mft遍历.cpp
-            ${CMAKE_SOURCE_DIR}/平台/Windows/评分规则_Windows.cpp
-            ${CMAKE_SOURCE_DIR}/平台/Windows/盘变化_Windows.cpp)
         target_include_directories(${tgt} PRIVATE
             ${CMAKE_SOURCE_DIR}/平台/Windows/MFT原版)
-        # 平台_Windows.cpp 里的 SHLoadIndirectString（别名资源解析）需要 shlwapi；
-        # DLL 目标已在主 CMakeLists 链接，测试/工具目标必须在这里补齐，否则 LNK2019。
-        target_link_libraries(${tgt} PRIVATE shlwapi)
-    elseif (APPLE)
-        # 评分规则按“扩展名 / 前缀 / 路径”拆成多个 TU；测试目标必须收全，否则链接期缺符号。
-        file(GLOB XJS_MACOS_SCORING_SOURCES "${CMAKE_SOURCE_DIR}/平台/macOS/评分规则_macOS*.cpp")
-        # POSIX 平台层也已按功能拆成多个 TU（文件与时间 / 卷与路径 / 图标 / 活动 / 监听），
-        # 这里统一收全；非目标平台的监听文件由 #if 编成空 TU。
-        file(GLOB XJS_POSIX_PLATFORM_SOURCES "${CMAKE_SOURCE_DIR}/平台/Unix/平台_POSIX*.cpp")
-        target_sources(${tgt} PRIVATE
-            ${XJS_POSIX_PLATFORM_SOURCES}
-            ${CMAKE_SOURCE_DIR}/平台/Unix/文件属性_POSIX.cpp
-            ${CMAKE_SOURCE_DIR}/平台/Unix/盘符枚举_POSIX.cpp
-            ${CMAKE_SOURCE_DIR}/平台/Unix/盘变化_POSIX.cpp
-            ${CMAKE_SOURCE_DIR}/平台/macOS/平台_macOS.cpp
-            ${XJS_MACOS_SCORING_SOURCES})
-    else ()
-        # 同上：Linux 评分规则与 POSIX 平台层都已拆分，测试目标不能只收主文件。
-        file(GLOB XJS_LINUX_SCORING_SOURCES "${CMAKE_SOURCE_DIR}/平台/Linux/评分规则_Linux*.cpp")
-        file(GLOB XJS_POSIX_PLATFORM_SOURCES "${CMAKE_SOURCE_DIR}/平台/Unix/平台_POSIX*.cpp")
-        file(GLOB XJS_LINUX_PLATFORM_SOURCES "${CMAKE_SOURCE_DIR}/平台/Linux/平台_Linux*.cpp")
-        target_sources(${tgt} PRIVATE
-            ${XJS_POSIX_PLATFORM_SOURCES}
-            ${CMAKE_SOURCE_DIR}/平台/Unix/文件属性_POSIX.cpp
-            ${CMAKE_SOURCE_DIR}/平台/Unix/盘符枚举_POSIX.cpp
-            ${CMAKE_SOURCE_DIR}/平台/Unix/盘变化_POSIX.cpp
-            ${XJS_LINUX_PLATFORM_SOURCES}
-            ${XJS_LINUX_SCORING_SOURCES})
     endif ()
 endfunction()
 
@@ -74,20 +35,18 @@ endfunction()
 # 2026-12-07：这三组源列表与平台无关，原先写在 if (WIN32) 里，导致 Linux/macOS 上
 # xjs_result_export_tests（声明在 WIN32 块外）拿到空列表、链接期 undefined reference
 # （实测 Linux：undefined reference to 迅捷搜::接口::置文本）。这里提到块外，三端共用。
-set(XJS_IFACE_COMMON_SOURCES ../接口/接口公共.cpp)
-# 数据库导出面按域拆成多个 TU（2026-12-03 起）：主/加载保存/扫描/内部内核/元数据/内存，
-# 直接编接口源的目标必须整组带上，漏一个就是 LNK2001。按文件名前缀自动收集，新增域文件免登记。
-file(GLOB XJS_IFACE_DB_SOURCES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/接口/实现_数据库*.cpp")
-# 扫描根的卷根枚举按平台分文件（接口/Windows|Unix），直接编接口源的测试目标必须同步带上。
+# 2026-12-22：直接编接口层的目标从 5+ 个收敛成共享静态库 xjs_iface_static 一处编一次
+#（此前每个目标重复编译 ~20 个接口 TU + 入口_main + 平台分派件，冷构建多出上百个步骤）。
+file(GLOB XJS_IFACE_ALL_SOURCES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/接口/*.cpp")
 if (WIN32)
-    list(APPEND XJS_IFACE_DB_SOURCES "${CMAKE_SOURCE_DIR}/接口/Windows/扫描根枚举_平台.cpp")
-else()
-    list(APPEND XJS_IFACE_DB_SOURCES "${CMAKE_SOURCE_DIR}/接口/Unix/扫描根枚举_平台.cpp")
-endif()
-# 结果导出面（2026-12-03）：主 TU 只留查询/行数据，生命周期与 Lua、图标、SQL、设置各一个 TU，
-# 共用 结果_内部.h 的 结果可用；直接编接口源的目标必须整组带上，按文件名前缀自动收集。
-file(GLOB XJS_IFACE_RESULT_SOURCES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/接口/实现_结果*.cpp")
-list(APPEND XJS_IFACE_RESULT_SOURCES ../接口/结果_内部.cpp)
+    list(APPEND XJS_IFACE_ALL_SOURCES "${CMAKE_SOURCE_DIR}/接口/Windows/扫描根枚举_平台.cpp")
+else ()
+    list(APPEND XJS_IFACE_ALL_SOURCES "${CMAKE_SOURCE_DIR}/接口/Unix/扫描根枚举_平台.cpp")
+endif ()
+list(APPEND XJS_IFACE_ALL_SOURCES "${CMAKE_SOURCE_DIR}/入口/入口_main.cpp")
+add_library(xjs_iface_static STATIC ${XJS_IFACE_ALL_SOURCES})
+target_compile_definitions(xjs_iface_static PRIVATE XJS_EXPORTS)  # 与 DLL 同口径直连实现
+xjs_test_common(xjs_iface_static)
 
 if (WIN32)
 
@@ -112,10 +71,7 @@ add_test(NAME 公开API契约测试 COMMAND xjs_api_contract_tests $<TARGET_FILE
 # ---------------------------------------------------------------------------
 # 阶段3：真盘 MFT 冒烟（需管理员；卷 MFT + mft遍历 是 Windows 平台件）
 # ---------------------------------------------------------------------------
-add_executable(xjs_mft_smoke 真盘MFT冒烟.cpp
-    ${CMAKE_SOURCE_DIR}/平台/Windows/卷MFT_Windows.cpp
-    ${CMAKE_SOURCE_DIR}/平台/Windows/MFT原版/mft遍历.cpp
-)
+add_executable(xjs_mft_smoke 真盘MFT冒烟.cpp)
 target_link_libraries(xjs_mft_smoke PRIVATE xjs_biz)
 target_include_directories(xjs_mft_smoke PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/索引)
 target_compile_definitions(xjs_mft_smoke PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
@@ -248,10 +204,7 @@ add_executable(xjs_diff_db tools/差库比对.cpp)
 xjs_test_common(xjs_diff_db)
 
 if (WIN32)
-    add_executable(xjs_build_db tools/建库真盘.cpp
-        ${CMAKE_SOURCE_DIR}/平台/Windows/卷MFT_Windows.cpp
-        ${CMAKE_SOURCE_DIR}/平台/Windows/MFT原版/mft遍历.cpp
-    )
+    add_executable(xjs_build_db tools/建库真盘.cpp)
     target_link_libraries(xjs_build_db PRIVATE xjs_biz)
     xjs_add_platform_sources(xjs_build_db)
     target_include_directories(xjs_build_db PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
@@ -261,8 +214,7 @@ if (WIN32)
     set_property(TARGET xjs_build_db PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
 
     # 4-4 冒烟：USN 监听（真盘，需管理员）
-    add_executable(xjs_usn_smoke tools/USN冒烟.cpp
-        ${CMAKE_SOURCE_DIR}/平台/Windows/USN监听_Windows.cpp)
+    add_executable(xjs_usn_smoke tools/USN冒烟.cpp)
     target_link_libraries(xjs_usn_smoke PRIVATE xjs_biz)
     target_include_directories(xjs_usn_smoke PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_SOURCE_DIR}/同步 ${CMAKE_SOURCE_DIR}/平台/Windows)
@@ -271,10 +223,7 @@ if (WIN32)
     set_property(TARGET xjs_usn_smoke PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
 
     # 4-9 冒烟：USN 读数线程 → 分派器 → 队列（真盘，需管理员）
-    add_executable(xjs_usn_thread_smoke tools/USN线程冒烟.cpp
-        ${CMAKE_SOURCE_DIR}/平台/Windows/USN监听_Windows.cpp
-        ${CMAKE_SOURCE_DIR}/平台/Windows/USN读数线程_Windows.cpp
-        ${CMAKE_SOURCE_DIR}/平台/Windows/API监听_Windows.cpp)
+    add_executable(xjs_usn_thread_smoke tools/USN线程冒烟.cpp)
     target_link_libraries(xjs_usn_thread_smoke PRIVATE xjs_biz)
     target_include_directories(xjs_usn_thread_smoke PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_SOURCE_DIR}/同步 ${CMAKE_SOURCE_DIR}/存储 ${CMAKE_SOURCE_DIR}/索引
@@ -285,8 +234,7 @@ if (WIN32)
     endif ()
 
     # 4-10 冒烟：API 监听（ReadDirectoryChangesW → 队列）
-    add_executable(xjs_api_smoke tools/API监听冒烟.cpp
-        ${CMAKE_SOURCE_DIR}/平台/Windows/API监听_Windows.cpp)
+    add_executable(xjs_api_smoke tools/API监听冒烟.cpp)
     target_link_libraries(xjs_api_smoke PRIVATE xjs_biz)
     target_include_directories(xjs_api_smoke PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_SOURCE_DIR}/同步 ${CMAKE_SOURCE_DIR}/平台/Windows)
@@ -361,21 +309,8 @@ endif()
 #   用法：xjs_idle_cpu_probe <db路径> [秒数]
 # ---------------------------------------------------------------------------
 if (WIN32)
-    add_executable(xjs_idle_cpu_probe tools/空闲CPU诊断.cpp
-        ${XJS_IFACE_RESULT_SOURCES} ../接口/实现_引擎.cpp ../接口/实现_筛选器.cpp
-        ${XJS_IFACE_DB_SOURCES}
-        ../接口/实现_工具.cpp ../接口/实现_图标.cpp
-        ../接口/实现_同步.cpp ../入口/入口_main.cpp ${XJS_IFACE_COMMON_SOURCES}
-        ${XJS_RESULT_EXPORT_SYNC_SOURCES})
-    target_sources(xjs_idle_cpu_probe PRIVATE
-        ${CMAKE_SOURCE_DIR}/平台/Windows/盘符枚举_Windows.cpp
-        ${CMAKE_SOURCE_DIR}/平台/Windows/卷MFT_Windows.cpp
-        ${CMAKE_SOURCE_DIR}/平台/Windows/MFT原版/mft遍历.cpp
-        ${CMAKE_SOURCE_DIR}/平台/Windows/USN监听_Windows.cpp
-        ${CMAKE_SOURCE_DIR}/平台/Windows/USN读数线程_Windows.cpp
-        ${CMAKE_SOURCE_DIR}/平台/Windows/API监听_Windows.cpp)
-    set_source_files_properties("${CMAKE_SOURCE_DIR}/平台/Windows/MFT原版/mft遍历.cpp" PROPERTIES
-        COMPILE_OPTIONS "/wd4100;/wd4505")
+    add_executable(xjs_idle_cpu_probe tools/空闲CPU诊断.cpp)
+    target_link_libraries(xjs_idle_cpu_probe PRIVATE xjs_iface_static)
     target_compile_definitions(xjs_idle_cpu_probe PRIVATE XJS_EXPORTS)  # 与 DLL 同口径直连实现
     xjs_test_common(xjs_idle_cpu_probe)
     target_compile_options(xjs_idle_cpu_probe PRIVATE /Zi)          # 诊断工具需要 PDB 还原热点符号
@@ -384,19 +319,8 @@ if (WIN32)
 
     # D-326 端到端: 新建文件 → 进库 → 搜索 的同步时效验收（需管理员）
     #   用法：xjs_sync_latency <db路径> <目标目录> [文件名]
-    add_executable(xjs_sync_latency tools/同步时效.cpp
-        ${XJS_IFACE_RESULT_SOURCES} ../接口/实现_引擎.cpp ../接口/实现_筛选器.cpp
-        ${XJS_IFACE_DB_SOURCES}
-        ../接口/实现_工具.cpp ../接口/实现_图标.cpp
-        ../接口/实现_同步.cpp ../入口/入口_main.cpp ${XJS_IFACE_COMMON_SOURCES}
-        ${XJS_RESULT_EXPORT_SYNC_SOURCES})
-    target_sources(xjs_sync_latency PRIVATE
-        ${CMAKE_SOURCE_DIR}/平台/Windows/盘符枚举_Windows.cpp
-        ${CMAKE_SOURCE_DIR}/平台/Windows/卷MFT_Windows.cpp
-        ${CMAKE_SOURCE_DIR}/平台/Windows/MFT原版/mft遍历.cpp
-        ${CMAKE_SOURCE_DIR}/平台/Windows/USN监听_Windows.cpp
-        ${CMAKE_SOURCE_DIR}/平台/Windows/USN读数线程_Windows.cpp
-        ${CMAKE_SOURCE_DIR}/平台/Windows/API监听_Windows.cpp)
+    add_executable(xjs_sync_latency tools/同步时效.cpp)
+    target_link_libraries(xjs_sync_latency PRIVATE xjs_iface_static)
     target_compile_definitions(xjs_sync_latency PRIVATE XJS_EXPORTS)
     xjs_test_common(xjs_sync_latency)
 
@@ -469,50 +393,29 @@ xjs_test_common(xjs_lua_search_tests)
 add_test(NAME Lua搜索测试 COMMAND xjs_lua_search_tests)
 
 # 阶段7-4: 用户 C 函数注册/挂载 + xjs_lua_* 栈辅助（JSON 双向、深度、整数精度）
-add_executable(xjs_lua_func_tests Lua用户函数测试.cpp ../接口/实现_Lua.cpp)
+add_executable(xjs_lua_func_tests Lua用户函数测试.cpp)
+target_link_libraries(xjs_lua_func_tests PRIVATE xjs_iface_static)
 target_compile_definitions(xjs_lua_func_tests PRIVATE XJS_EXPORTS)
 xjs_test_common(xjs_lua_func_tests)
 add_test(NAME Lua用户函数测试 COMMAND xjs_lua_func_tests)
 
 # 阶段7-5: 内嵌提示词资源（xjs_Query_GetPrompt 0/1/2/3 全文与长度）
-add_executable(xjs_prompt_tests Lua提示词测试.cpp ../接口/实现_提示词.cpp)
+add_executable(xjs_prompt_tests Lua提示词测试.cpp)
+target_link_libraries(xjs_prompt_tests PRIVATE xjs_iface_static)
 target_compile_definitions(xjs_prompt_tests PRIVATE XJS_EXPORTS)
 xjs_test_common(xjs_prompt_tests)
 add_test(NAME Lua提示词测试 COMMAND xjs_prompt_tests)
 
 # 8-B result 组第一批: xjs_result 句柄 + 结果级 Lua 注册 + output 统计列展示出口
-# D-130：引擎同步线程组直接引用 Windows USN 读数线程，Windows 下补两份平台源。
-set(XJS_RESULT_EXPORT_SYNC_SOURCES)
-if (WIN32)
-    list(APPEND XJS_RESULT_EXPORT_SYNC_SOURCES
-        ${CMAKE_SOURCE_DIR}/平台/Windows/USN监听_Windows.cpp
-        ${CMAKE_SOURCE_DIR}/平台/Windows/USN读数线程_Windows.cpp
-        ${CMAKE_SOURCE_DIR}/平台/Windows/API监听_Windows.cpp)
-endif()
-add_executable(xjs_result_export_tests 结果导出测试.cpp ${XJS_IFACE_RESULT_SOURCES} ../接口/实现_引擎.cpp ../接口/实现_筛选器.cpp ${XJS_IFACE_DB_SOURCES} ../接口/实现_工具.cpp ../接口/实现_图标.cpp ../接口/实现_同步.cpp ../入口/入口_main.cpp ${XJS_IFACE_COMMON_SOURCES} ${XJS_RESULT_EXPORT_SYNC_SOURCES})
-if (WIN32)
-    # D-150：实现_数据库 的盘符根 MFT 接线需要平台枚举器 + 原版 MFT 读取件
-    target_sources(xjs_result_export_tests PRIVATE
-        ${CMAKE_SOURCE_DIR}/平台/Windows/盘符枚举_Windows.cpp
-        ${CMAKE_SOURCE_DIR}/平台/Windows/卷MFT_Windows.cpp
-        ${CMAKE_SOURCE_DIR}/平台/Windows/MFT原版/mft遍历.cpp)
-    set_source_files_properties("${CMAKE_SOURCE_DIR}/平台/Windows/MFT原版/mft遍历.cpp" PROPERTIES
-        COMPILE_OPTIONS "/wd4100;/wd4505")
-endif()
+add_executable(xjs_result_export_tests 结果导出测试.cpp)
+target_link_libraries(xjs_result_export_tests PRIVATE xjs_iface_static)
 target_compile_definitions(xjs_result_export_tests PRIVATE XJS_EXPORTS)
 xjs_test_common(xjs_result_export_tests)
 add_test(NAME 结果导出测试 COMMAND xjs_result_export_tests)
 
 # 自定义字段公开 API / 二进制落盘 / SQL 动态列端到端回归
-add_executable(xjs_custom_field_tests 自定义字段测试.cpp ${XJS_IFACE_RESULT_SOURCES} ../接口/实现_引擎.cpp ../接口/实现_筛选器.cpp ../接口/实现_自定义字段.cpp ${XJS_IFACE_DB_SOURCES} ../接口/实现_工具.cpp ../接口/实现_图标.cpp ../接口/实现_同步.cpp ../入口/入口_main.cpp ${XJS_IFACE_COMMON_SOURCES} ${XJS_RESULT_EXPORT_SYNC_SOURCES})
-if (WIN32)
-    target_sources(xjs_custom_field_tests PRIVATE
-        ${CMAKE_SOURCE_DIR}/平台/Windows/盘符枚举_Windows.cpp
-        ${CMAKE_SOURCE_DIR}/平台/Windows/卷MFT_Windows.cpp
-        ${CMAKE_SOURCE_DIR}/平台/Windows/MFT原版/mft遍历.cpp)
-    set_source_files_properties("${CMAKE_SOURCE_DIR}/平台/Windows/MFT原版/mft遍历.cpp" PROPERTIES
-        COMPILE_OPTIONS "/wd4100;/wd4505")
-endif()
+add_executable(xjs_custom_field_tests 自定义字段测试.cpp)
+target_link_libraries(xjs_custom_field_tests PRIVATE xjs_iface_static)
 target_compile_definitions(xjs_custom_field_tests PRIVATE XJS_EXPORTS)
 xjs_test_common(xjs_custom_field_tests)
 add_test(NAME 自定义字段测试 COMMAND xjs_custom_field_tests)
@@ -536,19 +439,8 @@ add_test(NAME 引擎审查复现 COMMAND xjs_audit_repro)
 
 # 2026-12-08 批次 B 并发审查（R6 搜索代次令牌 / R7 结果回调表无锁读写）。
 # 需要真实 xjs_result_Query / xjs_result_SetCallback，按 xjs_result_export_tests 同口径直编接口层源。
-add_executable(xjs_concurrency_audit 引擎并发审查测试.cpp
-    ${XJS_IFACE_RESULT_SOURCES} ../接口/实现_引擎.cpp ../接口/实现_筛选器.cpp
-    ${XJS_IFACE_DB_SOURCES} ../接口/实现_工具.cpp ../接口/实现_图标.cpp
-    ../接口/实现_同步.cpp ../入口/入口_main.cpp ${XJS_IFACE_COMMON_SOURCES}
-    ${XJS_RESULT_EXPORT_SYNC_SOURCES})
-if (WIN32)
-    target_sources(xjs_concurrency_audit PRIVATE
-        ${CMAKE_SOURCE_DIR}/平台/Windows/盘符枚举_Windows.cpp
-        ${CMAKE_SOURCE_DIR}/平台/Windows/卷MFT_Windows.cpp
-        ${CMAKE_SOURCE_DIR}/平台/Windows/MFT原版/mft遍历.cpp)
-    set_source_files_properties("${CMAKE_SOURCE_DIR}/平台/Windows/MFT原版/mft遍历.cpp" PROPERTIES
-        COMPILE_OPTIONS "/wd4100;/wd4505")
-endif()
+add_executable(xjs_concurrency_audit 引擎并发审查测试.cpp)
+target_link_libraries(xjs_concurrency_audit PRIVATE xjs_iface_static)
 target_compile_definitions(xjs_concurrency_audit PRIVATE XJS_EXPORTS)
 xjs_test_common(xjs_concurrency_audit)
 add_test(NAME 引擎并发审查测试 COMMAND xjs_concurrency_audit)
