@@ -2,6 +2,7 @@
 // D-152：把 POSIX 目录项包装成与 Windows $MFT 同形的 MFT记录，复用 索引/盘符枚举器
 // 的归一化/父回填/评分回填整条链，避免 ScanPath 在 POSIX 上另走一条只写基础字段的旁路。
 #include "盘符枚举_POSIX.h"
+#include "POSIX内部.h"
 #include "POSIX编号.h"
 #include "POSIX属性.h"
 #include "POSIX时间.h"
@@ -20,29 +21,6 @@ std::int64_t 转FILETIME(const timespec& 时间) noexcept {
     if (时间.tv_sec == 0 && 时间.tv_nsec == 0) return 0;
     return (static_cast<std::int64_t>(时间.tv_sec) + 11644473600LL) * 10000000LL +
            static_cast<std::int64_t>(时间.tv_nsec) / 100;
-}
-
-/* 整卷根 "/" 下只跳过“挂载点/伪文件系统/系统缓存”整棵子树：这些目录里的条目
-   要么属于别的卷（重复入库），要么读取会失败（VMware 共享目录 I/O error 实测会
-   把 recursive_directory_iterator 直接终止，导致后面的 /Users、/Applications 全丢）。
-   跳过的是子树，目录自身的行仍由调用方照常入库。 */
-bool 根下应跳过整棵子树(const std::filesystem::path& 路径) {
-    const std::string 文本 = 路径.lexically_normal().string();
-#if defined(__APPLE__)
-    static const char* const 跳过[] = {
-        "/Volumes", "/System/Volumes", "/dev", "/Network",
-        "/.Spotlight-V100", "/.fseventsd", "/.DocumentRevisions-V100", "/.Trashes",
-        "/private/var/vm"
-    };
-#else
-    static const char* const 跳过[] = {
-        "/proc", "/sys", "/dev", "/run"
-    };
-#endif
-    for (const char* 项 : 跳过) {
-        if (文本 == 项) return true;
-    }
-    return false;
 }
 
 void 填记录(迅捷搜::索引::MFT记录& 记录, const std::filesystem::path& 路径,
@@ -169,7 +147,7 @@ bool 枚举目录_POSIX(迅捷搜::存储::数据库内存& 内存, 迅捷搜::�
                     return true;  // 调用方停止：整体仍算正常跑完，由结果.已停止判定
                 }
                 if (是目录 && !是符号链接 &&
-                    !根下应跳过整棵子树(路径)) {
+                    !根下应跳过整棵子树(路径.lexically_normal().string())) {
                     栈.push_back({路径, 编号});
                 }
             }

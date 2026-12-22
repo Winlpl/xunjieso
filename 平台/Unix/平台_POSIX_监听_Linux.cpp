@@ -184,8 +184,11 @@ private:
             const std::string 子 = 路径 == "/" ? "/" + std::string(项->d_name)
                                                : 路径 + "/" + std::string(项->d_name);
             // 用 lstat：符号链接不是本目录的子树（不递归进去，避免跨卷/成环）。
+            // 根 "/" 下的伪文件系统/系统挂载（/proc /sys /dev /run 等）与目录枚举共用跳过表：
+            // 不跳过会给它们整棵树挂 watch，撞 max_user_watches 后导致真实目录监视失败漏事件。
             struct stat 信息 {};
-            if (::lstat(子.c_str(), &信息) == 0 && S_ISDIR(信息.st_mode)) {
+            if (::lstat(子.c_str(), &信息) == 0 && S_ISDIR(信息.st_mode) &&
+                !根下应跳过整棵子树(子)) {
                 (void)加监视目录(子);
             }
         }

@@ -34,6 +34,30 @@ inline std::string 小写后缀(std::string_view 路径) {
     return 后缀;
 }
 
+// 整卷根 "/" 下只跳过“挂载点/伪文件系统/系统缓存”整棵子树：这些目录里的条目
+// 要么属于别的卷（重复入库），要么读取会失败（VMware 共享目录 I/O error 实测会
+// 把 recursive_directory_iterator 直接终止，导致后面的 /Users、/Applications 全丢）。
+// 除目录枚举外，inotify 监听根目录 "/" 也必须跳过同一份表：否则会把 /proc /sys /
+// /dev /run 整棵树都挂上 watch，轻易撞上 max_user_watches 导致部分目录静默漏事件。
+// 参数须是 lexically_normal 后的绝对路径；跳过的是子树，目录自身的行仍由调用方照常入库。
+inline bool 根下应跳过整棵子树(std::string_view 文本) {
+#if defined(__APPLE__)
+    static constexpr const char* const 跳过[] = {
+        "/Volumes", "/System/Volumes", "/dev", "/Network",
+        "/.Spotlight-V100", "/.fseventsd", "/.DocumentRevisions-V100", "/.Trashes",
+        "/private/var/vm"
+    };
+#else
+    static constexpr const char* const 跳过[] = {
+        "/proc", "/sys", "/dev", "/run"
+    };
+#endif
+    for (const char* 项 : 跳过) {
+        if (文本 == 项) return true;
+    }
+    return false;
+}
+
 // 以下三个显示名解析由 平台_POSIX_图标.cpp 实现，用户活动与别名来源共用。
 std::string 读桌面入口显示名(const std::string& 文件, std::string* 图标 = nullptr);
 
