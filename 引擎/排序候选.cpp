@@ -174,7 +174,8 @@ static std::vector<std::int32_t> 构建排序候选_逐项比较(xjs_engine* eng
         if (是目录(ID)) return {};
         const std::string_view 名 = 取名字(ID);
         const std::size_t 点 = 名.rfind('.');
-        return 点 != std::string_view::npos && 点 + 1 < 名.size()
+        // 点在第 0 位（.gitignore 这类点开头的文件名）没有扩展名，与 xjs_db_GetFileExt/SQL Ext 同口径。
+        return 点 != std::string_view::npos && 点 > 0 && 点 + 1 < 名.size()
                    ? 名.substr(点 + 1)
                    : std::string_view{};
     };
@@ -999,7 +1000,7 @@ std::vector<std::int32_t> 构建排序候选(xjs_engine* engine, 迅捷搜::结�
             std::string_view 文本;
             if (!是目录) {
                 const std::size_t 点 = 名.rfind('.');
-                if (点 != std::string_view::npos && 点 + 1 < 名.size()) {
+                if (点 != std::string_view::npos && 点 > 0 && 点 + 1 < 名.size()) {
                     文本 = 名.substr(点 + 1);
                 }
             }
@@ -1300,9 +1301,11 @@ std::vector<std::int32_t> 构建排序候选(xjs_engine* engine, 迅捷搜::结�
     // 若把 递归统计 放进 if 块，包装在块结束后调用会悬空引用并触发 bad_function_call。
     std::function<子树统计结果(std::int32_t, int)> 递归统计;
     std::function<std::int64_t(std::int32_t, int)> 取子树统计;
+    // 走链上限必须留在 if 外：递归/包装 lambda 以 [&] 捕获它；若定义在 if 块内，
+    // 出块后 lambda 仍按引用读取已结束生命周期的局部变量（macOS libc++ 实测读到 0）。
+    const std::size_t 走链上限 = 槽数 + 1;
     if (统计模式 >= 0) {
         统计缓存.resize(槽数);
-        const std::size_t 走链上限 = 库->槽数() + 1;
         递归统计 = [&](std::int32_t 目录ID, int 深度) -> 子树统计结果 {
             if (engine->索引 == nullptr || 深度 > 500 || !库->是否目录(目录ID)) return {};
             const bool 可缓存 = 目录ID >= 0 && static_cast<std::size_t>(目录ID) < 槽数;

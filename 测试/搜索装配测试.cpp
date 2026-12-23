@@ -1742,8 +1742,9 @@ int main() {
                 并行搜索参数 参数;
                 std::string 装配错误;
                 初始化输入 装配输入;
-                装配输入.搜索内容 =
+                const std::string 聚合SQL =
                     "SELECT count(*) FROM alltable WHERE parentid = " + std::to_string(用户ID);
+                装配输入.搜索内容 = 聚合SQL;
                 装配输入.设置 = &全库设置;
                 装配输入.指定类型 = 搜索类型::SQL语句;
                 断言(参数.初始化(装配输入, 装配错误), "全库聚合窄化装配");

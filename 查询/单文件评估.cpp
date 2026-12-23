@@ -563,7 +563,7 @@ bool 单文件评估器::前于(std::int32_t 甲, std::int32_t 乙) const {
         if (是目录(ID)) return {};
         const std::string_view 名 = 取名字(ID);
         const std::size_t 点 = 名.rfind('.');
-        return 点 != std::string_view::npos && 点 + 1 < 名.size() ? 名.substr(点 + 1) : std::string_view{};
+        return 点 != std::string_view::npos && 点 > 0 && 点 + 1 < 名.size() ? 名.substr(点 + 1) : std::string_view{};
     };
     const auto 取主文件名 = [&](std::int32_t ID) -> std::string_view {
         const std::string_view 名 = 取名字(ID);

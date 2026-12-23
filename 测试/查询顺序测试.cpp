@@ -491,6 +491,10 @@ void 测动态维护顺序() {
     // 大批删除（>8 走批量路径）：同时摘除待插入缓冲与主数组条目，压实后顺序保持
     {
         源.行.resize(30);
+        // 扩容新增的 18/19 必须给唯一名字：默认空名会与彼此完全同键，
+        // std::sort/tbb::parallel_sort 对完全同键行的相对顺序不作保证。
+        源.行[18] = {0, false, true, "r18.txt"};
+        源.行[19] = {0, false, true, "r19.txt"};
         for (std::int32_t ID = 20; ID < 30; ++ID) {
             源.行[static_cast<std::size_t>(ID)] = {ID, false, true, "b" + std::to_string(ID) + ".txt"};
         }

@@ -154,7 +154,8 @@ std::string_view 数据库行取值::扩展名() const {
     }
     const std::string_view 名 = 自身名();
     const std::size_t 点 = 名.find_last_of('.');
-    if (点 == std::string::npos || 点 + 1 >= 名.size()) {
+    // 点在第 0 位（.gitignore 这类点开头的文件名）没有扩展名，与 xjs_db_GetFileExt 同口径。
+    if (点 == std::string::npos || 点 == 0 || 点 + 1 >= 名.size()) {
         return {};
     }
     return std::string_view(名).substr(点 + 1);

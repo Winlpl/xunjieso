@@ -465,7 +465,7 @@ int main() {
             if (库->是否目录(ID)) return {};
             const std::string_view 名 = 取名字(ID);
             const std::size_t 点 = 名.rfind('.');
-            return 点 != std::string_view::npos && 点 + 1 < 名.size()
+            return 点 != std::string_view::npos && 点 > 0 && 点 + 1 < 名.size()
                        ? 名.substr(点 + 1)
                        : std::string_view{};
         };
