@@ -143,6 +143,69 @@ private:
     std::uint32_t m_下一码 = 1;  // 0 留作"未触碰"
 };
 
+// 无界整数键开放寻址哈希表：替代 std::unordered_map<int64_t,uint32_t>，避免
+// 百万级分组时每键一次节点分配与指针跳转。键域由调用方先过滤无效分组键
+// （int64 最小值），故可用它作为空槽哨兵。
+class 扁平整数索引表 {
+public:
+    static constexpr std::int64_t 空键 = std::numeric_limits<std::int64_t>::min();
+
+    static std::size_t 哈希(std::int64_t 键) {
+        std::uint64_t x = static_cast<std::uint64_t>(键);
+        x += 0x9e3779b97f4a7c15ULL;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        return static_cast<std::size_t>(x ^ (x >> 31));
+    }
+
+    // 返回 {组下标, 是否新建}；新建时把新值写入表中。
+    std::pair<std::uint32_t, bool> 取或插(std::int64_t 键, std::uint32_t 新值) {
+        if (m_键.empty()) 初始化容量(256);
+        if ((m_已有 + 1) * 10 > m_键.size() * 7) {
+            扩容();
+        }
+        std::size_t 槽 = 哈希(键) & m_掩码;
+        while (m_键[槽] != 空键 && m_键[槽] != 键) {
+            槽 = (槽 + 1) & m_掩码;
+        }
+        if (m_键[槽] == 键) {
+            return {m_值[槽], false};
+        }
+        m_键[槽] = 键;
+        m_值[槽] = 新值;
+        ++m_已有;
+        return {新值, true};
+    }
+
+private:
+    void 初始化容量(std::size_t 需要) {
+        std::size_t 容量 = 256;
+        while (容量 < 需要) 容量 <<= 1;
+        m_键.assign(容量, 空键);
+        m_值.assign(容量, 0);
+        m_掩码 = 容量 - 1;
+        m_已有 = 0;
+    }
+    void 扩容() {
+        std::vector<std::int64_t> 旧键 = std::move(m_键);
+        std::vector<std::uint32_t> 旧值 = std::move(m_值);
+        初始化容量(旧键.size() * 2);
+        for (std::size_t i = 0; i < 旧键.size(); ++i) {
+            if (旧键[i] == 空键) continue;
+            std::size_t 槽 = 哈希(旧键[i]) & m_掩码;
+            while (m_键[槽] != 空键) 槽 = (槽 + 1) & m_掩码;
+            m_键[槽] = 旧键[i];
+            m_值[槽] = 旧值[i];
+            ++m_已有;
+        }
+    }
+
+    std::vector<std::int64_t> m_键;
+    std::vector<std::uint32_t> m_值;
+    std::size_t m_掩码 = 0;
+    std::size_t m_已有 = 0;
+};
+
 template <typename 组类型>
 class 计数表 {
 public:
@@ -157,14 +220,12 @@ public:
             }
             return 结果;
         }
-        const auto 已有 = m_哈希.find(键);
-        if (已有 != m_哈希.end()) {
-            return {已有->second, false};
-        }
         const auto 码 = static_cast<std::uint32_t>(m_组表.size());
-        m_组表.emplace_back();
-        m_哈希.emplace(键, 码);
-        return {码, true};
+        auto 结果 = m_哈希.取或插(键, 码);
+        if (结果.second) {
+            m_组表.emplace_back();
+        }
+        return 结果;
     }
     std::vector<组类型>& 组表() { return m_组表; }
     const std::vector<组类型>& 组表() const { return m_组表; }
@@ -172,7 +233,7 @@ public:
 private:
     bool m_槽界;
     稀疏索引表 m_稀疏;
-    std::unordered_map<std::int64_t, std::uint32_t> m_哈希;
+    扁平整数索引表 m_哈希;
     std::vector<组类型> m_组表;
 };
 

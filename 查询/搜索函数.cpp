@@ -6,6 +6,7 @@
 #include "../公共/JSON文本.h"
 #include "../结果/搜索结果集.h"
 #include "../索引/文件路径索引.h"
+#include "../匹配/通配内核.h"
 #include "../算法/位图.h"
 #include "内容谓词过滤.h"
 #include "多重搜索执行.h"
@@ -13,6 +14,7 @@
 #include "../平台/线程池.h"  // 平台::并行循环（范围预过滤并行化）
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <string>
 
@@ -38,6 +40,52 @@ private:
     const 存储::数据库内存& m_库;
 };
 
+// 路径锚点为目录前缀、余下模式为 "* + 纯 ASCII 无通配后缀"（如 C:\Windows\*.dll）时，
+// 锚子树内行匹配等价于文件名匹配 "*后缀"：前导 * 可吸收任意目录层，后缀不含分隔符/通配符，
+// 匹配结果只由文件名结尾决定。返回归一后的 "*后缀"；不满足则返回空串（不走快速判定）。
+std::string 提取路径尾部等价模式(std::string_view 搜索内容, std::string& 后缀输出) {
+    后缀输出.clear();
+    if (搜索内容.empty() || 搜索内容.find('|') != std::string_view::npos) return {};
+    bool 在引号内 = false;
+    for (const char 字符 : 搜索内容) {
+        if (字符 == '"') {
+            在引号内 = !在引号内;
+        } else if (字符 == ' ' && !在引号内) {
+            return {};
+        }
+    }
+    const char k分隔 = 平台::是Windows形路径(搜索内容) ? '\\' : 平台::路径分隔符();
+    std::string 路径(搜索内容);
+    for (char& 字符 : 路径) {
+        if (字符 != k分隔 && 平台::是路径分隔符(路径, 字符)) 字符 = k分隔;
+    }
+    while (路径.size() > 1 && 路径.back() == k分隔) 路径.pop_back();
+    const std::size_t 通配 = 路径.find_first_of("*?");
+    if (通配 == std::string::npos || 路径[通配] != '*') return {};
+    const std::size_t 分隔 = 路径.rfind(k分隔, 通配);
+    if (分隔 == std::string::npos) return {};
+    std::string_view 余下(路径);
+    余下.remove_prefix(分隔 + 1);
+    std::size_t 星数 = 0;
+    while (星数 < 余下.size() && 余下[星数] == '*') ++星数;
+    if (星数 == 0) return {};
+    const std::string_view 后缀 = 余下.substr(星数);
+    if (后缀.empty()) return {};  // 纯星：路径候选全命中那条分支处理
+    for (const char 字符 : 后缀) {
+        const unsigned char 无符号 = static_cast<unsigned char>(字符);
+        if (无符号 <= 0x20 || 无符号 >= 0x7F || 字符 == '*' || 字符 == '?' || 字符 == '\\' ||
+            字符 == '/') {
+            return {};
+        }
+    }
+    std::string 模式;
+    后缀输出.assign(后缀.data(), 后缀.size());
+    模式.reserve(1 + 后缀.size());
+    模式.push_back('*');
+    模式.append(后缀.data(), 后缀.size());
+    return 模式;
+}
+
 // D-317：路径通配符的锚目录子树位图。只做预筛，不替换候选源，结果顺序仍由候选源决定。
 // 旧源 :2434-2453 的“路径预筛_是否拒绝”是按行自底向上特征比对；这里把锚目录解析一次，
 // 用子链 DFS 把子树 ID 写进位图，扫描时先 O(1) 判位。对 c:\* / c:\** 这类锚目录下只剩
@@ -46,6 +94,10 @@ bool 建立路径候选位图(const 搜索环境& 环境, const 并行搜索参�
                      std::string_view 搜索内容, 算法::位图& 位图, bool& 全命中) {
     if (环境.库 == nullptr || 环境.名字池 == nullptr || 环境.根表 == nullptr ||
         环境.子链 == nullptr) {
+        return false;
+    }
+    // 关闭星号通配时 '*' 按字面匹配：锚子树展开/尾部后缀快路径都会误放行，直接退精判。
+    if ((查询参数.m_通配掩码 & 匹配::掩码_星号) == 0) {
         return false;
     }
     // Windows 形路径用 '\'，POSIX 原生路径用 '/'：不能把 POSIX 文件名里的 '\' 当分隔符。
@@ -98,41 +150,127 @@ bool 建立路径候选位图(const 搜索环境& 环境, const 并行搜索参�
         return false;
     }
 
-    // P1(F2)：位图「字面前缀 ⇒ 锚子树」只在匹配器逐字（ASCII 折大小写）吃掉字面前缀时成立。
-    // 拼音/全半角/简繁/同音/英文缩写任一桥接都可能让匹配器命中锚子树之外的行
-    //（如 c:\w\* 经拼音命中 C:\文件\...）→ 漏报；支持星号/问号关闭则模式变字面量 → 多报；
-    // 区分大小写开则锚按不区分大小写解析而匹配器区分 → 边界不一致。
-    // 例外：锚为盘符根（"c:"）时首段是盘符字母，任何容错都无法桥接盘根段，
-    // 位图=整盘子树 ⊇ 可命中集，对任意掩码都"只多不少"。
-    const bool 锚为盘根 = 前缀.size() == 2 && 前缀[1] == ':' &&
-                          ((前缀[0] >= 'A' && 前缀[0] <= 'Z') || (前缀[0] >= 'a' && 前缀[0] <= 'z'));
-    if (!锚为盘根) {
-        if (查询参数.m_通配掩码 != (匹配::掩码_星号 | 匹配::掩码_问号) ||
-            查询参数.是否需要同音兜底重扫()) {
-            return false;  // 掩码含容错桥接位（或缺星/问号）→ 不做可能漏行/多行的收窄
-        }
+    // P1(F2)：位图「字面前缀 ⇒ 锚子树」只在匹配器逐字吃掉字面前缀时成立；拼音/全半角等
+    // 容错可能让锚段命中非字面目录名（例如相邻目录名是汉字或全角字符）。直接按字面锚
+    // 子树会漏报，因此这里用同一套通配语义逐个枚举可与锚路径各段匹配的目录，再对这些
+    // 目录的子树建位图（是字面锚的安全超集）。无法枚举完整时返回 false，退回逐行精判。
+    // 同音兜底第二趟会临时扩大掩码，可能命中第一趟枚举不到的目录；有兜底重扫时不做位图。
+    if ((查询参数.m_通配掩码 & 匹配::掩码_反斜杠转义) != 0 ||
+        查询参数.是否需要同音兜底重扫()) {
+        return false;
     }
 
-    const std::int32_t 锚ID = 索引::取文件路径ID_忽略大小写(
-        *环境.库, *环境.名字池, *环境.根表, *环境.子链, 前缀);
-    if (锚ID < 0 || !环境.库->是否目录(锚ID)) {
-        return false;  // 锚目录不存在 / 锚到文件：不做可能漏行的收窄
+    // 解析锚路径段（只含字面段；通配符在下一段或更后，前段不会含通配符）
+    std::vector<std::string_view> 锚段;
+    const bool 是Windows盘符 = 前缀.size() >= 2 && 前缀[1] == ':';
+    const bool 是POSIX绝对 = !是Windows盘符 && k路径分隔 == '/' && !前缀.empty() &&
+                          前缀.front() == '/';
+    bool 子链完整 = true;
+    auto 收集子目录 = [&](std::int32_t 父ID, std::string_view 目标段,
+                         std::vector<std::int32_t>& 子目录) {
+        const std::size_t 走链上限 = 环境.子链->走链上限();
+        std::int32_t 子ID = 环境.子链->取首子ID(父ID);
+        std::size_t 步数 = 0;
+        while (子ID != -1 && 步数 < 走链上限) {
+            ++步数;
+            std::int32_t 父索引 = 0;
+            bool 是目录 = false;
+            if (环境.库->取遍历行信息(子ID, 父索引, 是目录) && 父索引 == 父ID && 是目录) {
+                const std::int32_t 名槽 = 环境.库->取文件名索引(子ID);
+                if (名槽 >= 0 && static_cast<std::size_t>(名槽) < 环境.名字池->成员数() &&
+                    环境.名字池->是否有效(static_cast<std::size_t>(名槽)) &&
+                    匹配::通配是否匹配(
+                        环境.名字池->取文本(static_cast<std::size_t>(名槽)), 目标段,
+                        查询参数.m_通配掩码)) {
+                    子目录.push_back(子ID);
+                }
+            }
+            子ID = 环境.子链->取下一兄弟(子ID);
+        }
+        if (子ID != -1 && 步数 >= 走链上限) {
+            子链完整 = false;  // 兄弟链异常（成环/超限），枚举可能缺项 → 整趟退精判
+        }
+    };
+
+    std::vector<std::int32_t> 当前锚;
+    if (是Windows盘符) {
+        std::size_t 起 = 0;
+        for (std::size_t i = 0; i <= 前缀.size(); ++i) {
+            if (i == 前缀.size() || 前缀[i] == k路径分隔) {
+                if (i > 起) 锚段.push_back(std::string_view(前缀).substr(起, i - 起));
+                起 = i + 1;
+            }
+        }
+        if (锚段.empty()) return false;
+        for (const std::int32_t 根ID : 环境.根表->数组()) {
+            if (根ID < 0 || !环境.库->是否目录(根ID) || 环境.库->取父索引(根ID) != -1) continue;
+            const std::int32_t 名槽 = 环境.库->取文件名索引(根ID);
+            if (名槽 < 0 || static_cast<std::size_t>(名槽) >= 环境.名字池->成员数() ||
+                !环境.名字池->是否有效(static_cast<std::size_t>(名槽))) {
+                continue;
+            }
+            if (匹配::通配是否匹配(
+                    环境.名字池->取文本(static_cast<std::size_t>(名槽)), 锚段[0],
+                    查询参数.m_通配掩码)) {
+                当前锚.push_back(根ID);
+            }
+        }
+    } else if (是POSIX绝对) {
+        std::size_t 起 = 1;
+        for (std::size_t i = 1; i <= 前缀.size(); ++i) {
+            if (i == 前缀.size() || 前缀[i] == k路径分隔) {
+                if (i > 起) 锚段.push_back(std::string_view(前缀).substr(起, i - 起));
+                起 = i + 1;
+            }
+        }
+        for (const std::int32_t 根ID : 环境.根表->数组()) {
+            if (根ID < 0 || !环境.库->是否目录(根ID) || 环境.库->取父索引(根ID) != -1) continue;
+            const std::int32_t 名槽 = 环境.库->取文件名索引(根ID);
+            if (名槽 < 0 || static_cast<std::size_t>(名槽) >= 环境.名字池->成员数() ||
+                !环境.名字池->是否有效(static_cast<std::size_t>(名槽))) {
+                continue;
+            }
+            if (环境.名字池->取文本(static_cast<std::size_t>(名槽)) == "/") {
+                当前锚.push_back(根ID);
+            }
+        }
+    } else {
+        return false;
+    }
+
+    // Windows 首段已用于匹配盘根，后续段从锚段[1]开始沿子链逐层收窄。
+    const std::size_t 首目录段 = 是Windows盘符 ? 1 : 0;
+    for (std::size_t 层 = 首目录段; 层 < 锚段.size() && !当前锚.empty() && 子链完整; ++层) {
+        std::vector<std::int32_t> 下帧;
+        for (const std::int32_t 父ID : 当前锚) {
+            收集子目录(父ID, 锚段[层], 下帧);
+        }
+        当前锚.swap(下帧);
+    }
+    if (!子链完整 || 当前锚.empty()) {
+        return false;  // 锚目录不存在或枚举不完整：不做收窄，退回原有逐行精判
     }
 
     位图.重置(环境.库->槽数(), false);
     全命中 = 只有星;
     // 全命中时锚点本身不置位：完整路径 C: 不含模式里锚点后的分隔符，原匹配器也不会命中它；
     // 非全命中时把锚点放进去，让原匹配器去判定，位图只保证“只多不少”。
-    if (!全命中 && static_cast<std::size_t>(锚ID) < 位图.成员数()) {
-        位图.置位(static_cast<std::size_t>(锚ID));
-    }
-    索引::遍历目录下所有ID(*环境.库, *环境.子链, 锚ID, true,
-        [&位图](std::int32_t 子ID) {
-            if (子ID >= 0 && static_cast<std::size_t>(子ID) < 位图.成员数()) {
-                位图.置位(static_cast<std::size_t>(子ID));
+    if (!全命中) {
+        for (const std::int32_t 锚ID : 当前锚) {
+            if (锚ID >= 0 && static_cast<std::size_t>(锚ID) < 位图.成员数()) {
+                位图.置位(static_cast<std::size_t>(锚ID));
             }
-            return 0;
-        });
+        }
+    }
+    for (const std::int32_t 锚ID : 当前锚) {
+        索引::遍历目录下所有ID(*环境.库, *环境.子链, 锚ID, true,
+            [&位图](std::int32_t 子ID) {
+                if (子ID >= 0 && static_cast<std::size_t>(子ID) < 位图.成员数()) {
+                    位图.置位(static_cast<std::size_t>(子ID));
+                }
+                return 0;
+            });
+    }
     return true;
 }
 
@@ -344,15 +482,65 @@ bool 搜索函数(const 搜索环境 &环境, std::string_view 搜索内容, std
                 // 不按候选总数过度预留（避免大库空词+类型筛选白占候选数×4B，结束后再收缩）。
                 if (!筛类型) {
                     全部.reserve(候选.size());
-                }
-                for (std::size_t 序 = 0; 序 < 候选.size(); ++序) {
-                    const std::int32_t ID = 候选[序];
-                    if (ID < 0 || 环境.库->取有效行地址(ID) == nullptr) continue;
-                    if (筛类型 &&
-                        !选中类型.取值(static_cast<std::uint8_t>(环境.库->取文件类型(ID)))) {
-                        continue;
+                    for (std::size_t 序 = 0; 序 < 候选.size(); ++序) {
+                        const std::int32_t ID = 候选[序];
+                        if (ID < 0 || 环境.库->取有效行地址(ID) == nullptr) continue;
+                        全部.push_back(ID);
                     }
-                    全部.push_back(ID);
+                } else {
+                    // 空词 + 选中部分类型（旧源 搜索空文本 → 查询自定义_按数组_多线程）：
+                    // 旧源本来就是多线程（按块并行 + 命中回填保序）；这里按分段切候选
+                    //（默认序源即 默认查询顺序 的分段，32768 条/段，约 190 段；数组源按同尺寸切片），
+                    // 每段一个并行任务：
+                    //   · 段内裸指针顺序扫，不走 按行号取 的逐行定位；
+                    //   · 每行只取一次 取有效行地址，直接读类型字节（省掉 取文件类型 的第二次行定位）；
+                    //   · 命中写进本段自己的 段命中[段号]（互不共享、无锁）；
+                    //   · 收尾按段号顺序拼接 —— 段拼接顺序 = 默认查询序，与串行逐项结果一致。
+                    struct 扫描段 {
+                        const std::int32_t *数据;
+                        std::size_t 条数;
+                    };
+                    constexpr std::size_t k段容量 = 32768;  // 同 默认查询顺序 段容量
+                    std::vector<扫描段> 段表;
+                    候选.逐段访问([&](const std::int32_t *数据, std::size_t 条数) {
+                        while (条数 > 0) {
+                            const std::size_t 本段 = 条数 > k段容量 ? k段容量 : 条数;
+                            段表.push_back({数据, 本段});
+                            数据 += 本段;
+                            条数 -= 本段;
+                        }
+                    });
+                    std::vector<std::vector<std::int32_t>> 段命中(段表.size());
+                    const auto 扫一段 = [&](std::size_t 段号) {
+                        // 整搜取消（新查询打断）：后续段直接跳过，与串行循环中途放弃同语义。
+                        if (环境.任务 != nullptr &&
+                            环境.任务->已放弃.load(std::memory_order_relaxed)) {
+                            return;
+                        }
+                        const 扫描段 &段 = 段表[段号];
+                        std::vector<std::int32_t> &命中 = 段命中[段号];
+                        for (std::size_t i = 0; i < 段.条数; ++i) {
+                            const std::int32_t ID = 段.数据[i];
+                            if (ID < 0) continue;
+                            const std::uint8_t *行 = 环境.库->取有效行地址(ID);
+                            if (行 == nullptr) continue;
+                            if (!选中类型.取值(环境.库->取行文件类型(行))) continue;
+                            命中.push_back(ID);
+                        }
+                    };
+                    if (环境.池 != nullptr && 环境.组 != nullptr) {
+                        平台::并行循环(*环境.池, *环境.组, 0, 段表.size(), 扫一段);
+                    } else {
+                        for (std::size_t 段号 = 0; 段号 < 段表.size(); ++段号) {
+                            扫一段(段号);
+                        }
+                    }
+                    std::size_t 命中总数 = 0;
+                    for (const auto &命中 : 段命中) 命中总数 += 命中.size();
+                    全部.reserve(命中总数);
+                    for (const auto &命中 : 段命中) {
+                        全部.insert(全部.end(), 命中.begin(), 命中.end());
+                    }
                 }
             }
             结果对象.用户输入类型 = 结果对象.m_用户输入.取用户输入类型();
@@ -600,6 +788,13 @@ bool 搜索函数(const 搜索环境 &环境, std::string_view 搜索内容, std
             if (有路径候选位图) {
                 行参.路径候选位图 = &路径候选位图;
                 行参.路径候选全命中 = 路径候选全命中;
+                if (!路径候选全命中 &&
+                    (查询参数.m_通配掩码 & 匹配::掩码_英文缩写) == 0) {
+                    // 英文缩写可跨目录词首匹配，不能只拿文件名判尾部后缀；该掩码下走全路径精判。
+                    行参.路径尾部模式 =
+                        提取路径尾部等价模式(搜索内容, 行参.路径尾部后缀);
+                    行参.路径尾部掩码 = 查询参数.m_通配掩码;
+                }
             }
             文件名搜索(*环境.库, *环境.名字池, *环境.池, *环境.组, 候选源, 输出数组, 行参, nullptr);
             // 旧源 :2504 路径形态没有名称预扫趟可复用，兜底只能整趟再来一遍（仅 0 命中时）

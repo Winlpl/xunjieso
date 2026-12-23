@@ -413,6 +413,84 @@ target_compile_definitions(xjs_result_export_tests PRIVATE XJS_EXPORTS)
 xjs_test_common(xjs_result_export_tests)
 add_test(NAME 结果导出测试 COMMAND xjs_result_export_tests)
 
+# 类型统计分块并行 / 搜索线程与 TBB 工作线程门禁回退 / 并发与空洞回归
+add_executable(xjs_stats_parallel_tests 类型统计并行测试.cpp)
+target_link_libraries(xjs_stats_parallel_tests PRIVATE xjs_iface_static)
+target_compile_definitions(xjs_stats_parallel_tests PRIVATE XJS_EXPORTS)
+xjs_test_common(xjs_stats_parallel_tests)
+add_test(NAME 类型统计并行测试 COMMAND xjs_stats_parallel_tests)
+set_tests_properties(类型统计并行测试 PROPERTIES TIMEOUT 60)
+
+# JSON 严格解析 / 容错预处理 / 转义 / 文本编码与平台转换边界
+add_executable(xjs_json_text_tests JSON与文本边界测试.cpp)
+xjs_test_common(xjs_json_text_tests)
+add_test(NAME JSON与文本边界测试 COMMAND xjs_json_text_tests)
+
+# 用户输入管理器与搜索筛选 JSON（整体替换/失败不落地/指纹推进/范围解析/并发写）
+add_executable(xjs_user_input_tests 用户输入测试.cpp)
+xjs_test_common(xjs_user_input_tests)
+add_test(NAME 用户输入测试 COMMAND xjs_user_input_tests)
+set_tests_properties(用户输入测试 PROPERTIES TIMEOUT 60)
+
+# 底层工具（平铺表/内存缓存/原子共享指针/线程错误码/字节序/空文本）
+add_executable(xjs_util_extra_tests 底层工具补充测试.cpp)
+xjs_test_common(xjs_util_extra_tests)
+add_test(NAME 底层工具补充测试 COMMAND xjs_util_extra_tests)
+set_tests_properties(底层工具补充测试 PROPERTIES TIMEOUT 60)
+
+# 统一内存分配层（申请/对齐/重分配/大块/统计/大页分配器包装）
+add_executable(xjs_memory_allocator_tests 内存分配器测试.cpp)
+xjs_test_common(xjs_memory_allocator_tests)
+add_test(NAME 内存分配器测试 COMMAND xjs_memory_allocator_tests)
+
+# 结果层补充（Lua 统计列建列/扩容/文本字典/并发原子加、图标结果键排序）
+add_executable(xjs_result_extra_tests 结果补充测试.cpp)
+xjs_test_common(xjs_result_extra_tests)
+add_test(NAME 结果补充测试 COMMAND xjs_result_extra_tests)
+set_tests_properties(结果补充测试 PROPERTIES TIMEOUT 60)
+
+# 平台文件读取与 MD5（大小/上限/取消/二进制/中文路径/失败清空）
+add_executable(xjs_file_io_tests 文件读取与摘要测试.cpp)
+xjs_test_common(xjs_file_io_tests)
+add_test(NAME 文件读取与摘要测试 COMMAND xjs_file_io_tests)
+
+# 排序候选边界（优化路径 1024/1025 层截断、失效父索引、自指父链与逐项比较一致性）
+add_executable(xjs_sort_candidate_boundary_tests 排序候选边界测试.cpp)
+xjs_test_common(xjs_sort_candidate_boundary_tests)
+add_test(NAME 排序候选边界测试 COMMAND xjs_sort_candidate_boundary_tests)
+
+# 查询顺序准确性（顺序源/默认序精确排序/动态维护/子集拾取跨段/多重链顺序保持）
+add_executable(xjs_query_order_tests 查询顺序测试.cpp)
+xjs_test_common(xjs_query_order_tests)
+add_test(NAME 查询顺序测试 COMMAND xjs_query_order_tests)
+set_tests_properties(查询顺序测试 PROPERTIES TIMEOUT 60)
+
+# 文件筛选器纯配置层（默认/自定义 JSON、后缀大小写、重复/越界/图标、并发读写）
+add_executable(xjs_filter_tests 筛选器测试.cpp)
+xjs_test_common(xjs_filter_tests)
+add_test(NAME 筛选器测试 COMMAND xjs_filter_tests)
+
+# 路径别名匹配器（精确/通配/锚点/兜底/同键链/优先级/损坏行）
+add_executable(xjs_alias_path_tests 别名路径匹配测试.cpp)
+xjs_test_common(xjs_alias_path_tests)
+add_test(NAME 别名路径匹配测试 COMMAND xjs_alias_path_tests)
+
+# 文本高亮（正则 / SQL 字面量 LIKE~ / 通配 或且拆分与路径拆段）
+add_executable(xjs_text_highlight_tests 文本高亮测试.cpp)
+xjs_test_common(xjs_text_highlight_tests)
+add_test(NAME 文本高亮测试 COMMAND xjs_text_highlight_tests)
+
+# 文件评分器（后缀/卸载/时间分档/路径特征/关键词/路径算法/相对分差）
+add_executable(xjs_scorer_tests 评分器测试.cpp)
+xjs_test_common(xjs_scorer_tests)
+add_test(NAME 评分器测试 COMMAND xjs_scorer_tests)
+
+# 算法与线程池（位图/文本特征/线程池/任务组/并行循环/并行排序）
+add_executable(xjs_algo_threadpool_tests 算法与线程池测试.cpp)
+xjs_test_common(xjs_algo_threadpool_tests)
+add_test(NAME 算法与线程池测试 COMMAND xjs_algo_threadpool_tests)
+set_tests_properties(算法与线程池测试 PROPERTIES TIMEOUT 120)
+
 # 自定义字段公开 API / 二进制落盘 / SQL 动态列端到端回归
 add_executable(xjs_custom_field_tests 自定义字段测试.cpp)
 target_link_libraries(xjs_custom_field_tests PRIVATE xjs_iface_static)

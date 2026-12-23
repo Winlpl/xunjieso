@@ -47,6 +47,32 @@ struct 默认排序行源 {
         (void)ID;
         return {};
     }
+    // 批量有效性位图（位=1 表示槽有效）：反序列化逐 ID 校验时避免 600 万次随机行寻址。
+    // 默认实现按槽序调用 行有效；行存储实现可顺序扫行覆盖为 O(槽数) 连续读。
+    virtual void 建立有效位图(std::vector<std::uint8_t> &位图) const {
+        const std::size_t 数量 = 槽数();
+        位图.assign((数量 + 7u) >> 3, 0);
+        for (std::size_t i = 0; i < 数量; ++i) {
+            if (行有效(static_cast<std::int32_t>(i))) {
+                位图[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7u));
+            }
+        }
+    }
+    // 批量取默认序排序键前的可选准备；表的内容/索引口径由行源实现自行解释（调用方只透传）。
+    // 默认空表、不改变既有假源行为；真实行源可在此建一次 槽→名次 表，免去逐行二分。
+    virtual void 建立临时名次表(std::vector<std::int32_t> &表) const { 表.clear(); }
+    // 一次取齐默认序排序键所需的行属性。默认退回原有逐字段调用（测试假源口径不变）；
+    // 真实行源可一次行定位取齐 目录位/名字槽/评分，并用 临时名次表 O(1) 得名次。
+    virtual bool 取排序行信息(std::int32_t ID, const std::vector<std::int32_t> &表,
+                               bool &是目录, std::int64_t &排序序号, std::int32_t &评分,
+                               bool 需要评分) const {
+        (void)表;
+        if (!行有效(ID)) return false;
+        是目录 = this->是目录(ID);
+        排序序号 = 文件名排序序号(ID);
+        评分 = 需要评分 ? 取评分(ID) : 0;
+        return true;
+    }
 };
 
 class 默认查询顺序 {
@@ -316,21 +342,25 @@ private:
         return k无效段号;
     }
     // 写段号：窄表下 k无效段号 落成 0xFF；宽表下按原值写。
+    // 槽位数会在同步新增文件时增长：索引表按需扩到 ID+1（新位填无效哨兵），
+    // 否则新 ID 永远查不到所属段，删除时摘不掉、默认序累积重复/悬空条目。
     void 置ID段号(std::int32_t ID, std::uint16_t 段号) noexcept {
         if (ID < 0) {
             return;
         }
         const std::size_t 位 = static_cast<std::size_t>(ID);
         if (!m_ID段号宽.empty()) {
-            if (位 < m_ID段号宽.size()) {
-                m_ID段号宽[位] = 段号;
+            if (位 >= m_ID段号宽.size()) {
+                m_ID段号宽.resize(位 + 1, k无效段号);
             }
+            m_ID段号宽[位] = 段号;
             return;
         }
-        if (位 < m_ID段号窄.size()) {
-            m_ID段号窄[位] = (段号 == k无效段号) ? static_cast<std::uint8_t>(0xFF)
-                                                : static_cast<std::uint8_t>(段号);
+        if (位 >= m_ID段号窄.size()) {
+            m_ID段号窄.resize(位 + 1, 0xFF);
         }
+        m_ID段号窄[位] = (段号 == k无效段号) ? static_cast<std::uint8_t>(0xFF)
+                                            : static_cast<std::uint8_t>(段号);
     }
     std::size_t 槽位数() const { return m_源 != nullptr ? m_源->槽数() : 0; }
     void 重建ID段号();

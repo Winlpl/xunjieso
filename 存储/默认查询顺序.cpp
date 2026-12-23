@@ -98,9 +98,12 @@ void 默认查询顺序::刷新() {
     const bool 评分模式 = (m_排序字段 == 0);
     const bool 升序 = m_排序方式;
     std::vector<std::uint64_t> 排序键(槽数, 0);
-    // 取键（行有效 + 平局键 3 虚调用 + 评分）是 4.7M 行的串行瓶颈（数百 ms）；改分块并行：
-    // 各块只写自己的 块ID[块号] 与互不相交的 排序键[ID]，无竞争；按块序合并后 m_ID 仍是
-    // ID 升序（与原串行逐 ID push 完全一致），排序输入不变 → 结果逐位相同。
+    // 批量取键准备：真实行源建一次 槽→名次 临时表（约 12MB），把逐行对 3M 名字的
+    // 二分查找（约 22 次随机文本比较/行）降为 O(1) 查表；假源走默认空表不受影响。
+    std::vector<std::int32_t> 临时名次表;
+    m_源->建立临时名次表(临时名次表);
+    // 取键（行有效 + 目录/名字序/评分）是 6M 行的并行瓶颈；分块并行后各块只写自己的
+    // 块ID[块号] 与互不相交的 排序键[ID]，无竞争；按块序合并后 m_ID 仍是 ID 升序。
     const std::size_t 块大小 = std::max<std::size_t>(4096, 槽数 / 256);
     const std::size_t 块数 = (槽数 + 块大小 - 1) / 块大小;
     std::vector<std::vector<std::int32_t>> 块ID(块数);
@@ -111,15 +114,17 @@ void 默认查询顺序::刷新() {
         auto &本地 = 块ID[块号];
         本地.reserve(static_cast<std::size_t>(止 - 起));
         for (std::int32_t ID = 起; ID < 止; ++ID) {
-            if (!m_源->行有效(ID)) {
+            bool 是目录 = false;
+            std::int64_t 排序序号 = 0;
+            std::int32_t 原始评分 = 0;
+            if (!m_源->取排序行信息(ID, 临时名次表, 是目录, 排序序号, 原始评分, 评分模式)) {
                 continue;
             }
-            const std::uint64_t 平局 = 平局键(*m_源, ID);
+            const std::uint64_t 平局 = 平局键(是目录, 排序序号);
             // 原版平局键的方向跟随“从小到大”：评分默认降序时，同分目录/名字序号也降序。
             const std::uint64_t 平局位 = 升序 ? 平局 : (平局键上限 - 平局);
             std::uint64_t 键 = 平局位;
             if (评分模式) {
-                const std::int32_t 原始评分 = m_源->取评分(ID);
                 const std::uint16_t 归一 =
                     static_cast<std::uint16_t>(static_cast<std::int16_t>(原始评分) + 32768);
                 const std::uint16_t 名次 =
@@ -130,10 +135,12 @@ void 默认查询顺序::刷新() {
             本地.push_back(ID);
         }
     });
+    std::vector<std::int32_t>().swap(临时名次表);  // 取键完成即还，排序期不再占 12MB
     m_ID.reserve(槽数);
     for (const auto &块 : 块ID) {
         m_ID.insert(m_ID.end(), 块.begin(), 块.end());
     }
+    std::vector<std::vector<std::int32_t>>().swap(块ID);  // 已并入 m_ID，排序前释放副本
 
     const auto 比较 = [&排序键](std::int32_t 甲, std::int32_t 乙) {
         return 排序键[static_cast<std::size_t>(甲)] < 排序键[static_cast<std::size_t>(乙)];
@@ -143,6 +150,7 @@ void 默认查询顺序::刷新() {
     } else {
         std::sort(m_ID.begin(), m_ID.end(), 比较);
     }
+    std::vector<std::uint64_t>().swap(排序键);  // 排序完成，重建分段前释放 50MB
     重建分段();          // 分段容器以这次的全量排序结果为基准
     if (!m_视图启用) {
         // 2026-12-14：全量重排的结果已由分段承接，视图未启用就当场还内存

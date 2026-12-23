@@ -18,6 +18,7 @@
 #include "接口公共.h"
 #include "线程门禁.h"
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -30,6 +31,33 @@ using 迅捷搜::接口::置文本;
 using 迅捷搜::接口::结果可用;
 using 迅捷搜::接口::结果拦截遍历中;
 using 迅捷搜::引擎::构建排序候选;
+
+// 小结果直接排序只走单文件评估器的 O(1)/文本比较字段；路径拼接、子树统计、
+// 层数上溯等每比较一次要回溯整棵目录树的字段仍走全库候选，避免比较器把排序放大成树遍历。
+bool 可小结果直接排序字段(迅捷搜::结果::排序字段 字段) {
+    using F = 迅捷搜::结果::排序字段;
+    switch (字段) {
+        case F::文件名:
+        case F::别名:
+        case F::扩展名:
+        case F::主文件名:
+        case F::父名称:
+        case F::文件评分:
+        case F::父索引:
+        case F::创建时间:
+        case F::修改时间:
+        case F::访问时间:
+        case F::文件大小:
+        case F::文件属性:
+        case F::文件类型:
+        case F::编号:
+        case F::是否为目录:
+        case F::文件编号:
+            return true;
+        default:
+            return false;
+    }
+}
 
 }  // namespace
 
@@ -249,6 +277,21 @@ XJS_API void XJS_CALL xjs_result_SetSortField(xjs_result* result, const char* fi
         }
         return;
     }
+    // 小结果快路径（表头点击常见场景）：当前结果只有少量行且已有单文件评估器时，
+    // 直接按新排序键原地重排当前数组，不扫全库构建/常驻候选序。
+    // 候选序刚才已被 刷新查询顺序() 释放；下一次 Query 会走它既有的“非默认排序且候选为空”
+    // 分支按需重建，当前列表与后续搜索口径都不变。
+    constexpr std::size_t 小结果直接排序上限 = 8192;
+    const auto 排序字段 = static_cast<迅捷搜::结果::排序字段>(result->对象.m_当前排序字段);
+    if (可小结果直接排序字段(排序字段) &&
+        result->对象.取结果数量() <= 小结果直接排序上限 &&
+        engine->锁.加读锁(0)) {
+        const bool 已排好 = result->对象.小结果直接排序(小结果直接排序上限);
+        engine->锁.解读锁();
+        if (已排好) {
+            return;
+        }
+    }
     // 非默认排序不能走上面的空结果短路：必须按当前字段/方向重建候选，否则
     // 下一次 Query 会拿到空候选（或旧实现灌入的默认评分序），结果顺序仍是评分序。
     if (!engine->锁.加读锁(0)) {
@@ -314,27 +357,73 @@ XJS_API const char* XJS_CALL xjs_result_GetFileTypeStats(xjs_result* result) {
         return 迅捷搜::公共::空文本;
     }
     std::array<std::size_t, 迅捷搜::筛选器::文件筛选器::类型数> 计数{};
-    // 按批读结果 ID（每批 1024 条），不为计数把整张结果数组复制一份。
     const std::size_t 结果总数 = result->对象.取结果数量();
     计数[0] = 结果总数;  // “全部”按结果总数
-    constexpr int 批量 = 1024;
-    std::array<std::int32_t, 批量> 批{};
-    for (std::size_t 起点 = 0; 起点 < 结果总数;) {
-        const int 取到 = result->对象.复制范围ID(static_cast<int>(起点), 批.data(), 批量);
-        if (取到 <= 0) {
-            break;
+    /* 按行号分块统计：每块各自顺序读 ID，累加到自己的局部计数；块间不共享、无锁，
+       全部块结束后按块号汇总 —— 与逐条串行统计结果一致。
+       行寻址只做一次（取行文件类型 直接读行内类型字节，不再走 取文件类型 的第二次寻址）。
+       600 万行单线程要 ~150ms 且全程占着引擎读锁；分块并行后读锁占用缩到 ~20ms。 */
+    constexpr std::size_t 块条数 = 32768;
+    constexpr int 复制批量 = 4096;
+    const std::size_t 块数 = 结果总数 == 0 ? 0 : (结果总数 + 块条数 - 1) / 块条数;
+    if (块数 > 0) {
+        auto* 数据库 = 引擎->数据库.get();
+        constexpr std::size_t 类型槽数 = 迅捷搜::筛选器::文件筛选器::类型数;
+        std::vector<std::array<std::size_t, 类型槽数>> 块计数(块数);
+        for (auto &块 : 块计数) {
+            块.fill(0);
         }
-        for (int i = 0; i < 取到; ++i) {
-            const std::int32_t ID = 批[static_cast<std::size_t>(i)];
-            if (引擎->数据库->取有效行地址(ID) == nullptr) {
-                continue;
+        const auto 统计一块 = [&](std::size_t 块号) {
+            auto &局部 = 块计数[块号];
+            std::array<std::int32_t, 复制批量> 批{};
+            std::size_t 起点 = 块号 * 块条数;
+            const std::size_t 终点 =
+                (起点 + 块条数 < 结果总数) ? (起点 + 块条数) : 结果总数;
+            while (起点 < 终点) {
+                const std::size_t 本批 =
+                    (终点 - 起点 < 复制批量) ? (终点 - 起点) : 复制批量;
+                const int 取到 = result->对象.复制范围ID(
+                    static_cast<int>(起点), 批.data(), static_cast<int>(本批));
+                if (取到 <= 0) {
+                    break;
+                }
+                for (int i = 0; i < 取到; ++i) {
+                    const std::int32_t ID = 批[static_cast<std::size_t>(i)];
+                    if (ID < 0) {
+                        continue;
+                    }
+                    const std::uint8_t *行 = 数据库->取有效行地址(ID);
+                    if (行 == nullptr) {
+                        continue;
+                    }
+                    const std::size_t 类型 = 数据库->取行文件类型(行);
+                    // 类型 0 是保留的“全部”槽，已在 计数[0] 写入结果总数；
+                    // 未配置后缀的文件类型字节也是 0，不能再次累加到“全部”。
+                    if (类型 > 0 && 类型 < 类型槽数) {
+                        ++局部[类型];
+                    }
+                }
+                起点 += static_cast<std::size_t>(取到);
             }
-            const auto 类型 = static_cast<std::size_t>(引擎->数据库->取文件类型(ID));
-            if (类型 < 计数.size()) {
-                ++计数[类型];
+        };
+        /* 搜索回调里（搜索线程本体 / 搜索并行工作线程，TLS 都是 XJS_THREAD_SEARCH）不能
+           再往同一个搜索线程池派 TBB 任务：工作线程本身就属于这个 arena，嵌套投入会互相
+           等任务。此时改走分块串行（结果不变）；外部线程（插件统计后台线程 / MCP 等）
+           照旧走并行循环。 */
+        if (块数 > 1 && 引擎->搜索线程池.已启动() &&
+            !迅捷搜::接口::线程门禁::是搜索线程()) {
+            迅捷搜::平台::任务组 组;
+            迅捷搜::平台::并行循环(引擎->搜索线程池, 组, 0, 块数, 统计一块);
+        } else {
+            for (std::size_t 块号 = 0; 块号 < 块数; ++块号) {
+                统计一块(块号);
             }
         }
-        起点 += static_cast<std::size_t>(取到);
+        for (const auto &局部 : 块计数) {
+            for (std::size_t 类型 = 0; 类型 < 类型槽数; ++类型) {
+                计数[类型] += 局部[类型];
+            }
+        }
     }
     std::string JSON = "[";
     bool 首项 = true;

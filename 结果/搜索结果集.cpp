@@ -597,6 +597,25 @@ void 搜索结果集::按候选序重排当前数组(const std::vector<std::int3
     是否乱序 = false;
 }
 
+bool 搜索结果集::小结果直接排序(std::size_t 最大行数) {
+    std::lock_guard<std::mutex> 锁(m_互斥锁);
+    if (m_数组.empty() || m_数组.size() > 最大行数 || !m_单文件评估器) {
+        return false;
+    }
+    if (结果直读默认 || 单文件评估器过期()) {
+        return false;
+    }
+    // 前于 在 是否乱序/结果直读默认 时退回 ID 序；原地排序前先复位乱序标记，
+    // 让评估器按当前排序字段/方向取真实排序键。排序完成后数组确实按当前键有序。
+    是否乱序 = false;
+    if (m_数组.size() > 1) {
+        std::sort(m_数组.begin(), m_数组.end(), [this](std::int32_t 甲, std::int32_t 乙) {
+            return m_单文件评估器->前于(甲, 乙);
+        });
+    }
+    return true;
+}
+
 bool 搜索结果集::新增搜索结果(std::int32_t ID) {
     if (ID < 0 || !是否有效.load(std::memory_order_relaxed)) {
         return false;

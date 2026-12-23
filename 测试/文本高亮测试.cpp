@@ -1,0 +1,284 @@
+// 测试/文本高亮测试.cpp
+// 查询/文本高亮.cpp 直接功能测试：正则 / SQL / 通配三类高亮区间提取。
+//   · 正则：字节区间、忽略大小写开关、多命中、主文件名/扩展名切片回填、零长与非法表达式
+//   · SQL：无字面量必须空；普通字面量、LIKE/ILIKE 大小写与全串锚定、~/~* 正则、注释跳过、'' 转义、IN 列表
+//   · 通配：裸词/通配符、或组取首个命中组、且组全命中、引号不拆、路径分隔符拆段、匹配目标切片
+#include "../xunjieso.h"
+
+#include "../匹配/匹配掩码.h"
+#include "../平台/平台.h"
+#include "../查询/多重搜索解析.h"
+#include "../查询/文本高亮.h"
+
+#include <cstddef>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_断言 = 0;
+int g_失败 = 0;
+
+void 断言(bool 条件, const char* 说明) {
+    ++g_断言;
+    if (!条件) {
+        ++g_失败;
+        std::printf("  [失败] %s\n", 说明);
+    }
+}
+
+using 区间 = 迅捷搜::匹配::匹配区间;
+using 区间列表 = std::vector<区间>;
+
+void 断言区间(const 区间列表& 片段, std::size_t 序, std::size_t 起, std::size_t 长,
+              const char* 说明) {
+    ++g_断言;
+    if (序 >= 片段.size() || 片段[序].起点 != 起 || 片段[序].长度 != 长) {
+        ++g_失败;
+        std::printf("  [失败] %s（实际 size=%zu", 说明, 片段.size());
+        for (const auto& 项 : 片段) {
+            std::printf(" [%zu+%zu]", 项.起点, 项.长度);
+        }
+        std::printf("，期望第 %zu 项 [%zu+%zu]）\n", 序, 起, 长);
+    }
+}
+
+void 断言区间数(const 区间列表& 片段, std::size_t 期望, const char* 说明) {
+    ++g_断言;
+    if (片段.size() != 期望) {
+        ++g_失败;
+        std::printf("  [失败] %s（实际 size=%zu，期望 %zu）\n", 说明, 片段.size(), 期望);
+    }
+}
+
+void 测正则高亮() {
+    using namespace 迅捷搜::查询;
+
+    {
+        auto 片段 = 正则高亮片段("my report.txt", "report");
+        断言区间数(片段, 1, "正则 基本命中 1 段");
+        断言区间(片段, 0, 3, 6, "正则 基本命中区间");
+    }
+    {
+        auto 片段 = 正则高亮片段("my report.txt", "REPORT", true);
+        断言区间数(片段, 1, "正则 忽略大小写命中");
+        断言区间(片段, 0, 3, 6, "正则 忽略大小写区间");
+        断言(正则高亮片段("my report.txt", "REPORT", false).empty(), "正则 默认区分大小写不命中");
+    }
+    {
+        auto 片段 = 正则高亮片段("a1 b22 c333", "[a-z][0-9]+");
+        断言区间数(片段, 3, "正则 多处命中 3 段");
+        断言区间(片段, 0, 0, 2, "正则 多命中第 1 段");
+        断言区间(片段, 1, 3, 3, "正则 多命中第 2 段");
+        断言区间(片段, 2, 7, 4, "正则 多命中第 3 段");
+    }
+    {
+        断言(正则高亮片段("bbb", "a*").empty(), "正则 零长匹配不入高亮");
+        断言(正则高亮片段("my report.txt", "(").empty(), "正则 非法表达式返回空");
+        断言(正则高亮片段("", "report").empty(), "正则 空文本返回空");
+        断言(正则高亮片段("my report.txt", "").empty(), "正则 空表达式返回空");
+    }
+    {
+        auto 主名 = 正则高亮片段("my report.txt", "report", false, 匹配目标类型::主文件名);
+        断言区间数(主名, 1, "正则 主文件名命中");
+        断言区间(主名, 0, 3, 6, "正则 主文件名区间");
+        断言(正则高亮片段("my report.txt", "txt", false, 匹配目标类型::主文件名).empty(),
+             "正则 主文件名不含扩展名");
+        auto 扩展 = 正则高亮片段("my report.txt", "txt", false, 匹配目标类型::扩展名);
+        断言区间数(扩展, 1, "正则 扩展名命中");
+        断言区间(扩展, 0, 10, 3, "正则 扩展名区间回填切片起点");
+        断言(正则高亮片段("my report.txt", "report", false, 匹配目标类型::扩展名).empty(),
+             "正则 扩展名不含主名");
+    }
+    {
+        auto 片段 = 正则高亮片段("my report.txt", "my|txt", false, 匹配目标类型::完整文件名);
+        断言区间数(片段, 2, "正则 完整文件名目标两处命中");
+        断言区间(片段, 0, 0, 2, "正则 完整文件名第 1 段");
+        断言区间(片段, 1, 10, 3, "正则 完整文件名第 2 段");
+    }
+}
+
+void 测SQL高亮() {
+    using namespace 迅捷搜::查询;
+
+    断言(提取SQL高亮("my report.txt",
+                     "SELECT Name FROM Files WHERE Size > 10 ORDER BY ModTime").empty(),
+         "SQL 无字面量必须空");
+    断言(提取SQL高亮("my report.txt", "SELECT * FROM Files").empty(), "SQL 纯查询无字面量空");
+    断言(提取SQL高亮("", "WHERE Name = 'report'").empty(), "SQL 空文本空");
+    断言(提取SQL高亮("my report.txt", "").empty(), "SQL 空语句空");
+
+    {
+        auto 片段 = 提取SQL高亮("my report.txt", "WHERE Name = 'report'");
+        断言区间数(片段, 1, "SQL 普通字面量命中");
+        断言区间(片段, 0, 3, 6, "SQL 普通字面量区间");
+        断言(提取SQL高亮("my report.txt", "WHERE Name = 'REPORT'").empty(),
+             "SQL 普通字面量区分大小写");
+    }
+    {
+        断言(提取SQL高亮("my report.txt", "WHERE Name LIKE '%REPORT%'").empty(),
+             "SQL LIKE 区分大小写不命中");
+        auto 忽略 = 提取SQL高亮("my report.txt", "WHERE Name ILIKE '%REPORT%'");
+        断言区间数(忽略, 1, "SQL ILIKE 忽略大小写命中");
+        断言区间(忽略, 0, 3, 6, "SQL ILIKE 区间");
+
+        auto 片段 = 提取SQL高亮("my report.txt", "WHERE Name LIKE '%report%'");
+        断言区间数(片段, 1, "SQL LIKE 通配符命中");
+        断言区间(片段, 0, 3, 6, "SQL LIKE 区间");
+        断言(提取SQL高亮("my report.txt", "WHERE Name LIKE 'report'").empty(),
+             "SQL LIKE 无%按整串锚定不命中");
+        断言(!提取SQL高亮("report", "WHERE Name LIKE 'rep_rt'").empty(),
+             "SQL LIKE _ 单字符通配命中");
+        断言(提取SQL高亮("reportx", "WHERE Name LIKE 'rep_rt'").empty(),
+             "SQL LIKE _ 模式整串锚定不命中多字符");
+    }
+    {
+        auto 区 = 提取SQL高亮("my report", "WHERE Name ~ 'rep.*t'");
+        断言区间数(区, 1, "SQL ~ 正则命中");
+        断言区间(区, 0, 3, 6, "SQL ~ 正则区间");
+        断言(提取SQL高亮("my report", "WHERE Name ~ 'REPORT'").empty(),
+             "SQL ~ 区分大小写不命中");
+        auto 忽略 = 提取SQL高亮("my report", "WHERE Name ~* 'REPORT'");
+        断言区间数(忽略, 1, "SQL ~* 忽略大小写命中");
+        断言区间(忽略, 0, 3, 6, "SQL ~* 区间");
+    }
+    {
+        auto 注释 = 提取SQL高亮("my report",
+                              "SELECT * FROM T -- 'report'\n WHERE Name = 'my'");
+        断言区间数(注释, 1, "SQL 行注释里的字面量不参与");
+        断言区间(注释, 0, 0, 2, "SQL 行注释后普通字面量命中");
+        auto 块注释 = 提取SQL高亮("my report",
+                                "SELECT /* 'report' */ Name FROM T WHERE Name = 'my'");
+        断言区间数(块注释, 1, "SQL 块注释里的字面量不参与");
+        断言区间(块注释, 0, 0, 2, "SQL 块注释后普通字面量命中");
+    }
+    {
+        auto 转义 = 提取SQL高亮("it's ok", "WHERE Name = 'it''s'");
+        断言区间数(转义, 1, "SQL '' 转义命中");
+        断言区间(转义, 0, 0, 4, "SQL '' 转义区间");
+    }
+    {
+        auto 列表 = 提取SQL高亮("my report", "WHERE Name IN ('report', 'foo')");
+        断言区间数(列表, 1, "SQL IN 列表只命中出现的字面量");
+        断言区间(列表, 0, 3, 6, "SQL IN 列表区间");
+    }
+    {
+        auto 多字面量 = 提取SQL高亮("my report", "WHERE Name = 'my' OR Name = 'report'");
+        断言区间数(多字面量, 2, "SQL 多字面量累计 2 段");
+        断言区间(多字面量, 0, 0, 2, "SQL 多字面量第 1 段");
+        断言区间(多字面量, 1, 3, 6, "SQL 多字面量第 2 段");
+    }
+}
+
+void 测通配高亮() {
+    using namespace 迅捷搜::查询;
+    using namespace 迅捷搜::匹配;
+    constexpr std::uint32_t 掩码 = 掩码_问号 | 掩码_星号;
+
+    {
+        auto 片段 = 通配高亮片段("my report.txt", "report", '|', ' ', true, 掩码);
+        断言区间数(片段, 1, "通配 裸词命中");
+        断言区间(片段, 0, 3, 6, "通配 裸词区间");
+        auto 大写 = 通配高亮片段("my report.txt", "REPORT", '|', ' ', true, 掩码);
+        断言区间数(大写, 1, "通配 默认忽略大小写");
+        断言区间(大写, 0, 3, 6, "通配 默认忽略大小写区间");
+        auto 通配符 = 通配高亮片段("my report.txt", "re*ort", '|', ' ', true, 掩码);
+        断言区间数(通配符, 2, "通配 词内星号按字面段拆两段");
+        断言区间(通配符, 0, 3, 2, "通配 词内星号第 1 字面段 re");
+        断言区间(通配符, 1, 6, 3, "通配 词内星号第 2 字面段 ort");
+        auto 问号 = 通配高亮片段("my report.txt", "rep?rt", '|', ' ', true, 掩码);
+        断言区间数(问号, 1, "通配 词内问号命中");
+        断言区间(问号, 0, 3, 6, "通配 词内问号区间");
+    }
+    {
+        auto 或组 = 通配高亮片段("my report.txt", "foo|report", '|', ' ', true, 掩码);
+        断言区间数(或组, 1, "通配 或组第二组命中");
+        断言区间(或组, 0, 3, 6, "通配 或组区间");
+        auto 首组 = 通配高亮片段("my report.txt", "zzz|report|abc", '|', ' ', true, 掩码);
+        断言区间数(首组, 1, "通配 只取首个命中或组");
+        断言区间(首组, 0, 3, 6, "通配 首组区间");
+        断言(通配高亮片段("my report.txt", "zzz|abc", '|', ' ', true, 掩码).empty(),
+             "通配 或组全不命中返回空");
+    }
+    {
+        auto 且组 = 通配高亮片段("my report.txt", "my report", '|', ' ', true, 掩码);
+        断言区间数(且组, 2, "通配 且组两词都命中");
+        断言区间(且组, 0, 0, 2, "通配 且组第 1 段");
+        断言区间(且组, 1, 3, 6, "通配 且组第 2 段");
+        断言(通配高亮片段("my report.txt", "report zzz", '|', ' ', true, 掩码).empty(),
+             "通配 且组任一词不命中则整组丢弃");
+        auto 引号 = 通配高亮片段("my report.txt", "\"my report\"", '|', ' ', true, 掩码);
+        断言区间数(引号, 1, "通配 引号内空格不拆且");
+        断言区间(引号, 0, 0, 9, "通配 引号整段区间");
+    }
+    {
+        const char 分隔 = 迅捷搜::平台::路径分隔符();
+        const std::string 引号路径 = std::string("xx docs") + 分隔 + "report yy";
+        const std::string 引号表达式 =
+            std::string("\"docs") + 分隔 + "report\"";
+        auto 引号段 = 通配高亮片段(引号路径, 引号表达式, '|', ' ', true, 掩码);
+        断言区间数(引号段, 1, "通配 引号内路径分隔符不拆段");
+        断言区间(引号段, 0, 3, 11, "通配 引号内路径整段区间");
+
+        const std::string 未引号路径 =
+            std::string("C:") + 分隔 + "docs" + 分隔 + "my report.txt";
+        const std::string 未引号表达式 = std::string("docs") + 分隔 + "report";
+        auto 拆段 = 通配高亮片段(未引号路径, 未引号表达式, '|', ' ', true, 掩码);
+        断言区间数(拆段, 2, "通配 未引号路径拆目录/文件名两段");
+        断言区间(拆段, 0, 3, 4, "通配 目录段区间");
+        断言区间(拆段, 1, 11, 6, "通配 文件名段区间");
+    }
+    {
+        auto 主名 = 通配高亮片段("my report.txt", "report", '|', ' ', true, 掩码,
+                              匹配目标类型::主文件名);
+        断言区间数(主名, 1, "通配 主文件名目标命中");
+        断言区间(主名, 0, 3, 6, "通配 主文件名区间");
+        断言(通配高亮片段("my report.txt", "txt", '|', ' ', true, 掩码,
+                        匹配目标类型::主文件名).empty(),
+             "通配 主文件名目标不含扩展名");
+        auto 扩展 = 通配高亮片段("my report.txt", "txt", '|', ' ', true, 掩码,
+                             匹配目标类型::扩展名);
+        断言区间数(扩展, 1, "通配 扩展名目标命中");
+        断言区间(扩展, 0, 10, 3, "通配 扩展名区间回填切片起点");
+    }
+    {
+        auto 裁剪 = 通配高亮片段("my report.txt", "  report  ", '|', ' ', true, 掩码);
+        断言区间数(裁剪, 1, "通配 删首尾空后命中");
+        断言区间(裁剪, 0, 3, 6, "通配 删首尾空区间");
+        断言(通配高亮片段("资料-报告.txt", "\xE3\x80\x80报告\xE3\x80\x80", '|', ' ', false,
+                         掩码).empty(),
+             "通配 关删首尾空时全角空格参与模式匹配不命中");
+        断言(通配高亮片段("", "report", '|', ' ', true, 掩码).empty(), "通配 空文本空");
+        断言(通配高亮片段("my report.txt", "", '|', ' ', true, 掩码).empty(), "通配 空表达式空");
+        断言(通配高亮片段("my report.txt", "zzz", '|', ' ', true, 掩码).empty(),
+             "通配 不命中返回空");
+    }
+    {
+        // UTF-8 多字节：区间仍按字节计，切片应能原样切出命中的中文
+        const std::string 中文文本 = "资料-报告.txt";
+        auto 中文 = 通配高亮片段(中文文本, "报告", '|', ' ', true, 掩码);
+        断言区间数(中文, 1, "通配 中文裸词命中 1 段");
+        断言区间(中文, 0, 7, 6, "通配 中文区间按 UTF-8 字节偏移");
+        断言(中文.size() == 1 && 中文文本.substr(中文[0].起点, 中文[0].长度) == "报告",
+             "通配 中文区间切片还原原文");
+        auto 中文通配 = 通配高亮片段(中文文本, "报*告", '|', ' ', true, 掩码);
+        断言区间数(中文通配, 2, "通配 中文词内星号拆两段");
+        断言区间(中文通配, 0, 7, 3, "通配 中文星号第 1 字面段");
+        断言区间(中文通配, 1, 10, 3, "通配 中文星号第 2 字面段");
+        auto 全角空 = 通配高亮片段(中文文本, "\xE3\x80\x80报告\xE3\x80\x80", '|', ' ', true, 掩码);
+        断言区间数(全角空, 1, "通配 全角空格首尾被裁掉后命中");
+        断言区间(全角空, 0, 7, 6, "通配 全角空格裁剪后区间");
+    }
+}
+
+}  // namespace
+
+int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    测正则高亮();
+    测SQL高亮();
+    测通配高亮();
+    std::printf("=== 文本高亮测试：%d 项断言，%d 项失败 ===\n", g_断言, g_失败);
+    return g_失败 == 0 ? 0 : 1;
+}

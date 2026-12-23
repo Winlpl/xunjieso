@@ -3,10 +3,14 @@
 //       :123-175 同音兜底 / :100-121 正则字面量转义 / 数据类型:129-264 搜索设置）
 // 本 target 随第 1 步各包（装配/正则分支/SQL端到端/多重链/内容谓词/动态排序/结果集）追加。
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <string>
 #include <variant>
+#include <vector>
 
 #include "../匹配/码表.h"
 #include "../匹配/匹配掩码.h"
@@ -32,6 +36,7 @@
 #include "../存储/数据库镜像.h"
 #include "../平台/线程池.h"
 #include "../平台/平台.h"
+#include "../筛选器/文件筛选器.h"
 
 using namespace 迅捷搜::查询;
 
@@ -2592,6 +2597,141 @@ int main() {
        池.销毁();
     }
 
+    // ---- 空词 + 类型筛选：分段并行（32768 条/段）与串行结果一致、保序、空洞、已放弃 ----
+    {
+        using 迅捷搜::筛选器::文件筛选器;
+        auto 建表 = [] {
+            存储::字段表 表;
+            表.添加("文件名索引", 存储::字段数据类型::整数, 4);
+            表.添加("文件类型", 存储::字段数据类型::字节, 1);
+            表.添加("父索引", 存储::字段数据类型::整数, 4);
+            表.添加("文件编号", 存储::字段数据类型::长整数, 8);
+            return 表;
+        };
+        constexpr std::int32_t k行数 = 200000;  // 200000 / 32768 = 7 段（跨多段并行）
+        存储::数据库内存 内存(建表());
+        存储::名字池 名字;
+        断言(名字.新建("并行筛选.txt") >= 0, "并行筛选：名字池建槽");
+        const std::uint8_t 类型周期[5] = {80, 99, 255, 96, 60};
+        std::vector<std::int32_t> 候选;
+        候选.reserve(k行数);
+        for (std::int32_t i = 0; i < k行数; ++i) {
+            const std::int32_t ID = 内存.分配ID();
+            内存.置文件名索引(ID, 0);
+            内存.写字段(ID, "文件类型", static_cast<std::int64_t>(类型周期[i % 5]));
+            候选.push_back(ID);
+        }
+        bool 类型直读一致 = 候选.size() == static_cast<std::size_t>(k行数);
+        for (const std::int32_t ID : 候选) {
+            const std::uint8_t *行 = 内存.取有效行地址(ID);
+            if (行 == nullptr || 内存.取行文件类型(行) != 内存.取文件类型(ID)) {
+                类型直读一致 = false;
+                break;
+            }
+        }
+        断言(类型直读一致, "并行筛选：20 万行 取行文件类型 == 取文件类型");
+
+        auto 算期望 = [&](const std::vector<std::uint8_t> &类型表) {
+            std::vector<std::int32_t> 期望;
+            期望.reserve(候选.size());
+            for (const std::int32_t ID : 候选) {
+                const std::uint8_t *行 = 内存.取有效行地址(ID);
+                if (行 == nullptr) continue;
+                const std::uint8_t 类型 = 内存.取行文件类型(行);
+                bool 命中 = false;
+                for (const std::uint8_t 选中 : 类型表) {
+                    if (类型 == 选中) {
+                        命中 = true;
+                        break;
+                    }
+                }
+                if (命中) 期望.push_back(ID);
+            }
+            return 期望;
+        };
+
+        平台::线程池 池;
+        平台::任务组 组;
+        池.启动();
+        搜索设置 设置;
+        文件筛选器 筛选器;
+
+        struct 场景结果 {
+            bool 调用成功 = false;
+            std::vector<std::int32_t> ID数组;
+            double 毫秒 = 0.0;
+        };
+        auto 跑空词筛选 = [&](结果::搜索结果集 &对象, const char *筛选JSON, bool 用池,
+                             搜索任务控制 *任务) {
+            对象.筛选配置 = &筛选器;
+            对象.m_搜索设置.搜索词为空时显示所有文件 = true;
+            bool 置成功 = 对象.置筛选标题(筛选JSON);
+            对象.m_等待查询ID = 候选;
+            对象.m_当前排序字段 = 0;
+            对象.m_排序_从小到大 = false;
+            const std::int32_t 指纹 = 对象.m_用户输入.写内容("", 搜索类型::通配符, "");
+            搜索环境 环境;
+            环境.库 = &内存;
+            环境.名字池 = &名字;
+            环境.池 = 用池 ? &池 : nullptr;
+            环境.组 = 用池 ? &组 : nullptr;
+            环境.结果 = &对象;
+            环境.设置 = &设置;
+            环境.任务 = 任务;
+            环境.线程数 = 2;
+            场景结果 结果;
+            const auto 起 = std::chrono::steady_clock::now();
+            结果.调用成功 = 置成功 && 搜索函数(环境, "", 指纹);
+            const auto 止 = std::chrono::steady_clock::now();
+            结果.毫秒 = std::chrono::duration<double, std::milli>(止 - 起).count();
+            结果.ID数组 = 对象.取ID数组();
+            return 结果;
+        };
+
+        结果::搜索结果集 文档并;
+        auto 文档并行 = 跑空词筛选(文档并, "文档", true, nullptr);
+        const auto 文档期望 = 算期望({80});
+        断言(文档并行.调用成功 && 文档并行.ID数组 == 文档期望 &&
+                 文档并行.ID数组.size() == 40000,
+             "并行筛选：空词+文档 7 段并行，顺序/命中与串行参考完全一致（4 万条）");
+        std::printf("  [并行筛选] 20 万行 7 段并行 空词+文档 = %.2f ms（%zu 条）\n",
+                    文档并行.毫秒, 文档并行.ID数组.size());
+        断言(文档并行.毫秒 < 2000.0, "并行筛选：20 万行空词+文档 < 2 秒（只拦退化级回归）");
+
+        结果::搜索结果集 文档复跑;
+        auto 文档并行二次 = 跑空词筛选(文档复跑, "文档", true, nullptr);
+        断言(文档并行二次.调用成功 && 文档并行二次.ID数组 == 文档期望 &&
+                 文档并行二次.ID数组 == 文档并行.ID数组,
+             "并行筛选：重复发起同一筛选输出稳定一致（分段并行次序确定）");
+
+        结果::搜索结果集 多选并;
+        auto 多选并行 = 跑空词筛选(多选并, "[\"文档\",\"程序\"]", true, nullptr);
+        断言(多选并行.调用成功 && 多选并行.ID数组 == 算期望({80, 99}) &&
+                 多选并行.ID数组.size() == 80000,
+             "并行筛选：多选[文档,程序]跨段命中 8 万条且保序");
+
+        // 结果建成后再释放数据库行（制造空洞 ID）：统计/筛选都必须跳过无效行，且不影响其余顺序。
+        const std::int32_t 空洞序[] = {123, 40000, 100000, 199999};
+        for (const std::int32_t 序 : 空洞序) {
+            断言(内存.释放ID(候选[static_cast<std::size_t>(序)]), "并行筛选：释放候选行制造空洞");
+        }
+        结果::搜索结果集 空洞并;
+        auto 空洞结果 = 跑空词筛选(空洞并, "文档", true, nullptr);
+        const auto 空洞期望 = 算期望({80});
+        断言(空洞结果.调用成功 && 空洞结果.ID数组 == 空洞期望 &&
+                 空洞结果.ID数组.size() == 39998,
+             "并行筛选：数据库空洞 ID 被跳过（文档 4 万 - 2 = 39998，顺序不变）");
+
+        结果::搜索结果集 取消对象;
+        搜索任务控制 控制;
+        控制.已放弃.store(true, std::memory_order_relaxed);
+        auto 取消结果 = 跑空词筛选(取消对象, "文档", true, &控制);
+        断言(取消结果.调用成功 && 取消结果.ID数组.empty(),
+             "并行筛选：任务已放弃时各段直接跳过，不产出结果行");
+
+        池.销毁();
+    }
+
     // ---- D-226：选中集位图（1bit/ID，替代 unordered_set<int32>）----
     {
         结果::搜索结果集 对象;
@@ -2628,6 +2768,207 @@ int main() {
             断言(对象.选中_是否选中(0), "D-232 全选后 0 号行选中");
             对象.选中_清空();
         }
+    }
+
+    // ---- 路径通配：容错锚目录枚举 + 锚子树尾部快速匹配（F2 / P1）----
+    {
+        auto 建表 = [] {
+            存储::字段表 表;
+            表.添加("文件名索引", 存储::字段数据类型::整数, 4);
+            表.添加("文件类型", 存储::字段数据类型::字节, 1);
+            表.添加("父索引", 存储::字段数据类型::整数, 4);
+            表.添加("文件编号", 存储::字段数据类型::长整数, 8);
+            return 表;
+        };
+        存储::数据库内存 内存(建表());
+        内存.预建区块(32);
+        存储::名字池 名字;
+        索引::根ID表 根表;
+        索引::父目录子链索引 子链;
+        子链.确保_容量(32);
+#if defined(_WIN32)
+        const char *根名 = "C:";
+#else
+        const char *根名 = "/";
+#endif
+        const char 分隔符 = 平台::路径分隔符();
+        auto 加行 = [&](const char *名, std::int32_t 父, bool 是目录) -> std::int32_t {
+            const std::int32_t ID = 内存.分配ID();
+            内存.置文件名索引(ID, 名字.新建(名));
+            内存.写字段(ID, "父索引", 父);
+            if (是目录) {
+                内存.写字段(ID, "文件类型", 255);
+                子链.置位目录(ID);
+            }
+            if (父 >= 0) 子链.添加子ID(父, ID);
+            return ID;
+        };
+        const std::int32_t 根ID = 加行(根名, -1, true);
+        根表.加入(根ID);
+        const std::int32_t 窗口目录 = 加行("Windows", 根ID, true);
+        const std::int32_t 直接文件 = 加行("direct.txt", 窗口目录, false);
+        const std::int32_t 直接Dll = 加行("direct.dll", 窗口目录, false);
+        const std::int32_t 大写Dll = 加行("direct.DLL", 窗口目录, false);
+        const std::int32_t 子目录 = 加行("sub", 窗口目录, true);
+        const std::int32_t 嵌套Dll = 加行("nested.dll", 子目录, false);
+        const std::int32_t 嵌套Txt = 加行("nested.txt", 子目录, false);
+        // 拼音首字母容错：w 可命中单字目录「文」；全半角容错：Windows 可命中全角目录。
+        const std::int32_t 文目录 = 加行("文", 根ID, true);
+        const std::int32_t 文Txt = 加行("a.txt", 文目录, false);
+        const std::int32_t 文Log = 加行("b.log", 文目录, false);
+        const std::int32_t 全角目录 = 加行("Ｗｉｎｄｏｗｓ", 根ID, true);
+        const std::int32_t 全角Dll = 加行("fw.dll", 全角目录, false);
+        const std::int32_t 全角Txt = 加行("fw.txt", 全角目录, false);
+        // 英文缩写掩码夹具：扩展名白名单内的 .zip 文件。
+        const std::int32_t 缩写正常包 = 加行("normal.zip", 窗口目录, false);
+        const std::int32_t 无关文件 = 加行("dummy.dat", 根ID, false);
+
+        auto 拼 = [&](std::initializer_list<const char *> 段) {
+            std::string 出 = 根名;
+            for (const char *文本 : 段) {
+                if (出.empty() || 出.back() != 分隔符) 出.push_back(分隔符);
+                出 += 文本;
+            }
+            return 出;
+        };
+        std::vector<std::int32_t> 真行{窗口目录, 直接文件, 直接Dll, 大写Dll, 子目录,
+                                        嵌套Dll, 嵌套Txt, 文目录,   文Txt,   文Log,
+                                        全角目录, 全角Dll,  全角Txt, 缩写正常包, 无关文件};
+        std::map<std::int32_t, std::string> 完整路径;
+        for (const std::int32_t ID : 真行) {
+            std::string 路径;
+            索引::取完整路径(内存, 名字, ID, 路径);
+            完整路径[ID] = 路径;
+        }
+
+        平台::线程池 池;
+        平台::任务组 组;
+        池.启动();
+        搜索设置 设置;
+
+        // 候选 ≥ 50 万才启用路径位图；无关 ID 重复占位，不会命中这些查询。
+        std::vector<std::int32_t> 大候选(500000, 无关文件);
+        大候选.insert(大候选.end(), 真行.begin(), 真行.end());
+
+        auto 跑查询用设置 = [&](const std::string &查询词, const 搜索设置 &用设置) {
+            // 逐行精判作为预期（与搜索函数独立路径），覆盖容错/目录项/嵌套项。
+            初始化输入 预期输入;
+            预期输入.搜索内容 = 查询词;
+            预期输入.设置 = &用设置;
+            预期输入.指定类型 = 搜索类型::通配符;
+            并行搜索参数 预期装配;
+            std::string 错误;
+            断言(预期装配.初始化(预期输入, 错误), "路径位图预期装配成功");
+            std::vector<std::int32_t> 预期;
+            for (const std::int32_t ID : 真行) {
+                if (预期装配.搜索(完整路径[ID], 0, 0)) 预期.push_back(ID);
+            }
+            std::sort(预期.begin(), 预期.end());
+
+            结果::搜索结果集 结果对象;
+            结果对象.m_搜索设置 = 用设置;
+            const std::int32_t 指纹 =
+                结果对象.m_用户输入.写内容(查询词, 搜索类型::通配符, "");
+            结果对象.m_等待查询ID = 大候选;
+            结果对象.更新回调快照([&](结果::事件回调快照 &快照) {
+                快照.失败回调 = [&](std::int32_t, std::string_view) {
+                    断言(false, "路径位图查询不应失败");
+                };
+            });
+            搜索环境 环境;
+            环境.库 = &内存;
+            环境.名字池 = &名字;
+            环境.池 = &池;
+            环境.组 = &组;
+            环境.结果 = &结果对象;
+            环境.设置 = &用设置;
+            环境.根表 = &根表;
+            环境.子链 = &子链;
+            环境.线程数 = 2;
+            断言(搜索函数(环境, 查询词, 指纹), "路径位图查询收口");
+            std::vector<std::int32_t> 实际 = 结果对象.取ID数组();
+            std::sort(实际.begin(), 实际.end());
+            return std::pair<std::vector<std::int32_t>, std::vector<std::int32_t>>(实际, 预期);
+        };
+        auto 跑查询 = [&](const std::string &查询词) { return 跑查询用设置(查询词, 设置); };
+
+        {
+            const auto [实际, 预期] = 跑查询(拼({"Windows"}) + 分隔符 + "**");
+            断言(实际 == 预期, "路径 **：锚下直接文件/子目录/全半角容错目录与精判一致");
+            断言(std::binary_search(实际.begin(), 实际.end(), 直接文件) &&
+                       std::binary_search(实际.begin(), 实际.end(), 直接Dll) &&
+                       std::binary_search(实际.begin(), 实际.end(), 全角Dll),
+                   "路径 **：直接文件与全角锚目录未被位图漏掉");
+        }
+        {
+            const auto [实际, 预期] = 跑查询(拼({"Windows"}) + 分隔符 + "*.dll");
+            断言(实际 == 预期, "路径 *.dll：ASCII 尾部快路径与容错精判一致（含大小写/嵌套）");
+            断言(std::binary_search(实际.begin(), 实际.end(), 直接Dll) &&
+                       std::binary_search(实际.begin(), 实际.end(), 大写Dll) &&
+                       std::binary_search(实际.begin(), 实际.end(), 嵌套Dll) &&
+                       std::binary_search(实际.begin(), 实际.end(), 全角Dll),
+                   "路径 *.dll：直接/大小写/嵌套/全半角锚目录均命中");
+        }
+        {
+            /* 关闭星号通配：'*' 必须按字面匹配；位图枚举/尾部后缀快路径不得把子树整片放行。 */
+            搜索设置 关星号 = 设置;
+            关星号.掩码 &= ~匹配::掩码_星号;
+            const auto [实际, 预期] = 跑查询用设置(拼({"Windows"}) + 分隔符 + "*", 关星号);
+            断言(实际 == 预期, "路径 *：关闭星号时按字面精判一致");
+            断言(实际.empty(), "路径 *：关闭星号时不得把 Windows 子树全部命中");
+            const auto [实际尾, 预期尾] = 跑查询用设置(拼({"Windows"}) + 分隔符 + "*.dll", 关星号);
+            断言(实际尾 == 预期尾, "路径 *.dll：关闭星号时按字面精判一致");
+            断言(实际尾.empty(), "路径 *.dll：关闭星号时不得按 .dll 后缀放行");
+        }
+        {
+            /* 英文缩写掩码：路径尾部快路径必须与全路径精判（含缩写白名单）一致。 */
+            搜索设置 开缩写 = 设置;
+            开缩写.掩码 |= 匹配::掩码_英文缩写;
+            const auto [实际, 预期] = 跑查询用设置(拼({"Windows"}) + 分隔符 + "*.zip", 开缩写);
+            断言(std::binary_search(预期.begin(), 预期.end(), 缩写正常包),
+                   "路径缩写夹具：全路径精判应命中 normal.zip");
+            断言(实际 == 预期, "路径 *.zip：英文缩写掩码下与全路径精判一致");
+        }
+        {
+            搜索设置 区分大小写设置 = 设置;
+            区分大小写设置.掩码 |= 匹配::掩码_区分大小写;
+            const auto [实际, 预期] = 跑查询用设置(拼({"Windows"}) + 分隔符 + "*.dll",
+                                                   区分大小写设置);
+            断言(实际 == 预期, "路径 *.dll：区分大小写掩码下与精判一致");
+            断言(std::binary_search(实际.begin(), 实际.end(), 直接Dll) &&
+                       !std::binary_search(实际.begin(), 实际.end(), 大写Dll),
+                   "路径 *.dll：区分大小写时不命中 .DLL");
+        }
+        {
+            // 其余组合掩码逐一对齐全路径精判。
+            const std::uint32_t 额外掩码[] = {
+                0u,
+                匹配::掩码_英文缩写 | 匹配::掩码_区分大小写,
+                匹配::掩码_简繁,
+                匹配::掩码_同音别字,
+                匹配::掩码_拼音完全匹配,
+                设置.掩码 & ~匹配::掩码_问号,
+            };
+            for (const std::uint32_t 位 : 额外掩码) {
+                搜索设置 组合 = 设置;
+                if (位 == (设置.掩码 & ~匹配::掩码_问号)) 组合.掩码 = 位;
+                else 组合.掩码 |= 位;
+                for (const std::string &词 : {拼({"Windows"}) + 分隔符 + "*.dll",
+                                              拼({"Windows"}) + 分隔符 + "?.dll",
+                                              拼({"Windows"}) + 分隔符 + "**"}) {
+                    const auto [实际, 预期] = 跑查询用设置(词, 组合);
+                    断言(实际 == 预期, "路径通配：组合掩码下与全路径精判一致");
+                }
+            }
+        }
+        {
+            const auto [实际, 预期] = 跑查询(拼({"w"}) + 分隔符 + "**");
+            断言(实际 == 预期, "路径 /w/**：拼音首字母锚『文』子树与精判一致");
+            断言(std::binary_search(实际.begin(), 实际.end(), 文Txt) &&
+                       std::binary_search(实际.begin(), 实际.end(), 文Log),
+                   "路径 /w/**：拼音容错目录内文件未被位图漏掉");
+        }
+        池.销毁();
     }
 
     std::printf("=== 搜索装配测试：%d 项断言，%d 项失败 ===\n", g_断言, g_失败);

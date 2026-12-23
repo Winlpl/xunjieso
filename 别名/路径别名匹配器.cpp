@@ -113,10 +113,15 @@ void 路径别名匹配器::建索引() {
     m_锚点表.reserve(m_条目.size() * 2);
     m_兜底条目.reserve(m_条目.size());
 
+    // 同键链：头保持最先插入的高优先级条目，后续低优先级条目追加到链尾。
+    // 用尾游标 map 记录每个键的尾节点，建索引复杂度从 O(n²) 降为 O(n)。
+    std::unordered_map<std::uint64_t, std::int32_t> 同键尾;
+    同键尾.reserve(m_锚点表.bucket_count());
     for (std::size_t i = 0; i < m_条目.size(); ++i) {
         条目& 项 = m_条目[i];
         const std::size_t 段数 = 项.段表.size();
         项.锚深度 = -1;
+        项.下一同键 = -1;
 
         // 从文件自身（段表尾）向父目录寻找第一个纯字面段。
         for (std::size_t 倒 = 0; 倒 < 段数; ++倒) {
@@ -135,9 +140,15 @@ void 路径别名匹配器::建索引() {
         const 路径段& 锚段 = 项.段表[段数 - 1 - static_cast<std::size_t>(项.锚深度)];
         const std::uint64_t 键 = 锚点键(项.模式.substr(锚段.起点, 锚段.长度), 项.锚深度);
         auto 插入 = m_锚点表.emplace(键, static_cast<std::int32_t>(i));
-        if (!插入.second) {
-            项.下一同键 = 插入.first->second;
-            插入.first->second = static_cast<std::int32_t>(i);
+        if (插入.second) {
+            同键尾.emplace(键, static_cast<std::int32_t>(i));
+        } else {
+            // m_条目 已按优先级从高到低排序：同键链头保持最先插入的高优先级条目，
+            // 后续低优先级条目追加到链尾，探测才按优先级从高到低尝试。
+            // 同键尾 与 锚点表 同步插入：命中重复键时尾节点必然已存在。
+            const std::int32_t 尾 = 同键尾.at(键);
+            m_条目[static_cast<std::size_t>(尾)].下一同键 = static_cast<std::int32_t>(i);
+            同键尾[键] = static_cast<std::int32_t>(i);
         }
 
         if (项.锚深度 == 0) {

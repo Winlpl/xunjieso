@@ -106,6 +106,14 @@ void SQL后处理排序(并行搜索参数 &参数, const SQL执行环境 &环�
             const auto 堆比较 = [&堆项序](const 堆项 &甲, const 堆项 &乙) {
                 return 堆项序(甲, 乙) < 0;  // 堆顶 = 当前最差（rank 最大）
             };
+            std::vector<std::uint8_t> 类别表;
+            类别表.reserve(排序.size());
+            std::size_t 拷贝键数 = 0;
+            for (const SQL::排序项 &键项 : 排序) {
+                const std::uint8_t 类别 = 排序项类别(键项);
+                类别表.push_back(类别);
+                if (类别 == 2) ++拷贝键数;
+            }
             const std::size_t 块数 = std::min<std::size_t>(16, 返回ID数组.size());
             const std::size_t 段长 = (返回ID数组.size() + 块数 - 1) / 块数;
             std::vector<std::vector<堆项>> 段堆们(块数);
@@ -116,34 +124,56 @@ void SQL后处理排序(并行搜索参数 &参数, const SQL执行环境 &环�
                 const std::size_t 首 = 块 * 段长;
                 const std::size_t 尾 = std::min(首 + 段长, 返回ID数组.size());
                 auto &堆 = 段堆们[块];
+                SQL::数据库行取值 &行 = 取SQL线程行(环境);
+                // 候选键缓冲跨行复用：6M 行逐行构造 5 个 vector 会产生上千万次堆分配/释放；
+                // 只有真正进堆的 K 项才转移所有权，淘汰项与候选交换缓冲实现零分配复用。
+                const auto 预留键容量 = [&排序](行排序键 &键) {
+                    键.类别.reserve(排序.size());
+                    键.整数.reserve(排序.size());
+                    键.浮点.reserve(排序.size());
+                    键.视图.reserve(排序.size());
+                    键.拷贝.reserve(排序.size());
+                };
+                堆项 候选;
+                预留键容量(候选.键);
+                候选.键.拷贝.resize(拷贝键数);
+                排序键值 键值;
                 for (std::size_t 序号 = 首; 序号 < 尾; ++序号) {
-                    堆项 项;
-                    项.ID = 返回ID数组[序号];
-                    项.序 = 序号;
-                    SQL::数据库行取值 &行 = 取SQL线程行(环境);
-                    行.置ID(项.ID);  // D-237：缺这一行 → 键恒为同一行的值，堆从不替换
-                    项.键.类别.reserve(排序.size());
-                    for (const SQL::排序项 &键项 : 排序) {
-                        const std::uint8_t 类别 = 排序项类别(键项);
-                        项.键.类别.push_back(类别);
-                        排序键值 键值;
-                        取排序项键(行, 环境, 参数, 项.ID, 键项, 类别, 键值);
+                    候选.ID = 返回ID数组[序号];
+                    候选.序 = 序号;
+                    候选.键.类别.clear();
+                    候选.键.整数.clear();
+                    候选.键.浮点.clear();
+                    候选.键.视图.clear();
+                    // 拷贝键槽不 clear/缩容：每行原地 assign 复用已有缓冲，6M 行不再逐行堆分配。
+                    std::size_t 拷位 = 0;
+                    行.置ID(候选.ID);  // D-237：缺这一行 → 键恒为同一行的值，堆从不替换
+                    for (std::size_t k = 0; k < 排序.size(); ++k) {
+                        const std::uint8_t 类别 = 类别表[k];
+                        候选.键.类别.push_back(类别);
+                        if (类别 == 2) {
+                            取排序项键(行, 环境, 参数, 候选.ID, 排序[k], 类别, 键值,
+                                       &候选.键.拷贝[拷位++]);
+                            continue;
+                        }
+                        取排序项键(行, 环境, 参数, 候选.ID, 排序[k], 类别, 键值);
                         if (类别 == 3) {
-                            项.键.浮点.push_back(键值.浮点);
+                            候选.键.浮点.push_back(键值.浮点);
                         } else if (类别 == 0) {
-                            项.键.整数.push_back(键值.整数);
-                        } else if (类别 == 1) {
-                            项.键.视图.push_back(键值.视图);
+                            候选.键.整数.push_back(键值.整数);
                         } else {
-                            项.键.拷贝.push_back(std::move(键值.拷贝));
+                            候选.键.视图.push_back(键值.视图);
                         }
                     }
                     if (堆.size() < 需要K) {
-                        堆.push_back(std::move(项));
+                        堆.push_back(std::move(候选));
                         std::push_heap(堆.begin(), 堆.end(), 堆比较);
-                    } else if (!堆.empty() && 堆项序(项, 堆.front()) < 0) {
+                        候选 = 堆项{};
+                        预留键容量(候选.键);
+                        候选.键.拷贝.resize(拷贝键数);
+                    } else if (!堆.empty() && 堆项序(候选, 堆.front()) < 0) {
                         std::pop_heap(堆.begin(), 堆.end(), 堆比较);
-                        堆.back() = std::move(项);
+                        std::swap(候选, 堆.back());  // 候选拿回淘汰项的容量，下一行零分配复用
                         std::push_heap(堆.begin(), 堆.end(), 堆比较);
                     }
                     if (报进度) {
@@ -367,8 +397,26 @@ void SQL后处理去重(并行搜索参数 &参数, const SQL执行环境 &环�
     // DISTINCT 在计划解析期并入聚合计划（D-068）；先按输出真实值去重，再分页。
     if (!参数.m_SQL聚合.是否DISTINCT) return;
 
+    // 去重在排序之后执行：分页只需要前 offset+limit 个不同值，超过这个数量的行
+    // 不可能影响输出。提前停止同时避免按 600 万行预分配去重容器。
+    const std::size_t 最多输入 = 返回ID数组.size();
+    std::size_t 需要去重数 = std::numeric_limits<std::size_t>::max();
+    if (计划.限制数量 >= 0) {
+        const std::size_t 偏移 =
+            static_cast<std::size_t>(std::max<std::int64_t>(计划.偏移数量, 0));
+        const std::size_t 限制 = static_cast<std::size_t>(计划.限制数量);
+        if (限制 == 0) {
+            返回ID数组.clear();
+            return;
+        }
+        if (限制 <= std::numeric_limits<std::size_t>::max() - 偏移) {
+            需要去重数 = 偏移 + 限制;
+        }
+    }
+    const std::size_t 预留数 = std::min(最多输入, 需要去重数);
+
     std::vector<std::int32_t> 去重;
-    去重.reserve(返回ID数组.size());
+    去重.reserve(预留数);
     if (!计划.目标列.empty()) {
         if (SQL投影含变换(计划)) {
             // 目标含 LOWER/UPPER/LENGTH/MD5/DATE_TRUNC/SUBSTRING/COALESCE/CASE 等：
@@ -377,11 +425,36 @@ void SQL后处理去重(并行搜索参数 &参数, const SQL执行环境 &环�
                                     环境.子链, 环境.筛选器, 环境.自定义字段);
             去重行.置取消([&]() { return 执行已放弃(环境, 参数); });
             std::unordered_set<std::string> 见过键;
-            见过键.reserve(返回ID数组.size());
+            见过键.reserve(预留数);
             for (std::int32_t ID : 返回ID数组) {
+                if (去重.size() >= 需要去重数) break;
                 去重行.置ID(ID);
                 std::string 键 = SQL投影去重键(计划, 环境, 参数, 去重行, ID);
                 if (见过键.insert(std::move(键)).second) 去重.push_back(ID);
+            }
+        } else if (计划.目标列.size() == 1 &&
+                   !SQL::是自定义列(计划.目标列[0]) &&
+                   (支持整数分组键(计划.目标列[0]) ||
+                    SQL::是否时间列(计划.目标列[0]) ||
+                    (!SQL::是否文本列(计划.目标列[0]) &&
+                     !SQL::是否浮点列(计划.目标列[0])))) {
+            // 单列整数/时间/分组槽键：直接存 64 位整数，不再把每行的数字转成
+            // 字符串后堆分配节点。语义与下方「类型标记 + 十进制值」逐键等价。
+            const SQL::列类型 列 = 计划.目标列[0];
+            const bool 是分组键 = 支持整数分组键(列);
+            const bool 是时间 = !是分组键 && SQL::是否时间列(列);
+            SQL::数据库行取值 去重行(*环境.库, *环境.名字池, 环境.读取限制, 环境.别名表,
+                                    环境.子链, 环境.筛选器, 环境.自定义字段);
+            去重行.置取消([&]() { return 执行已放弃(环境, 参数); });
+            std::unordered_set<std::int64_t> 见过整数键;
+            见过整数键.reserve(预留数);
+            for (std::int32_t ID : 返回ID数组) {
+                if (去重.size() >= 需要去重数) break;
+                去重行.置ID(ID);
+                const std::int64_t 键 = 是分组键
+                    ? 去重行.取整数分组键(列)
+                    : (是时间 ? 去重行.取时间毫秒(列) : 去重行.取整数(列));
+                if (见过整数键.insert(键).second) 去重.push_back(ID);
             }
         } else {
             // 纯裸列 DISTINCT 的快路径：逐列拼「类型标记 + 值」，不构造标量函数上下文。
@@ -389,10 +462,13 @@ void SQL后处理去重(并行搜索参数 &参数, const SQL执行环境 &环�
                                     环境.子链, 环境.筛选器, 环境.自定义字段);
             去重行.置取消([&]() { return 执行已放弃(环境, 参数); });
             std::unordered_set<std::string> 见过键;
+            见过键.reserve(预留数);
+            std::string 键;
+            键.reserve(64);
             for (std::int32_t ID : 返回ID数组) {
+                if (去重.size() >= 需要去重数) break;
                 去重行.置ID(ID);
-                std::string 键;
-                键.reserve(64);
+                键.clear();
                 for (SQL::列类型 列 : 计划.目标列) {
                     if (SQL::是自定义列(列) && 去重行.是空值(列)) {
                         键 += "N;";
@@ -430,8 +506,9 @@ void SQL后处理去重(并行搜索参数 &参数, const SQL执行环境 &环�
         // （查询计划_形态.cpp），UNION ALL 的重复行也共享同一 ID。因此按 ID 去重
         // 与全列键在可达 SQL 面上等价；不物化全列投影，避免百万级键的内存开销。
         std::unordered_set<std::int32_t> 见过的ID;
-        见过的ID.reserve(返回ID数组.size());
+        见过的ID.reserve(预留数);
         for (std::int32_t ID : 返回ID数组) {
+            if (去重.size() >= 需要去重数) break;
             if (见过的ID.insert(ID).second) 去重.push_back(ID);
         }
     }

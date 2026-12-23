@@ -164,6 +164,46 @@ std::int32_t 文件名行回调(const 存储::数据库内存 &内存, const 存
             if (参数.路径候选全命中) {
                 return 1;
             }
+            if (!参数.路径尾部模式.empty()) {
+                // 锚点目录前缀已由位图保证匹配；余下模式 "*<纯ASCII后缀>" 的匹配只取决于
+                // 文件名结尾（前导 * 可跨目录层，后缀不含路径分隔符/通配符）。直接匹配文件名，
+                // 免去子树内每行拼完整路径；容错掩码与原查询一致。
+                const std::int32_t 文件索引 = 内存.取文件名索引(ID);
+                if (文件索引 < 0 ||
+                    static_cast<std::size_t>(文件索引) >= 名字池.成员数() ||
+                    !名字池.是否有效(static_cast<std::size_t>(文件索引))) {
+                    return 0;
+                }
+                const std::string_view 名 =
+                    名字池.取文本(static_cast<std::size_t>(文件索引));
+                // 纯 ASCII 名字 + 纯 ASCII 字面后缀：通配内核走单字节字面比较，拼音/全半角
+                // 等容错不会介入；直接判后缀（区分大小写按掩码），避免每行进通配回溯器。
+                bool 名纯ASCII = true;
+                for (const char 字符 : 名) {
+                    if (static_cast<unsigned char>(字符) >= 0x80) {
+                        名纯ASCII = false;
+                        break;
+                    }
+                }
+                if (名纯ASCII && (参数.路径尾部掩码 & 匹配::掩码_英文缩写) == 0) {
+                    const std::string_view 后缀 = 参数.路径尾部后缀;
+                    if (名.size() < 后缀.size()) return 0;
+                    const std::size_t 起点 = 名.size() - 后缀.size();
+                    const bool 区分大小写 =
+                        (参数.路径尾部掩码 & 匹配::掩码_区分大小写) != 0;
+                    for (std::size_t i = 0; i < 后缀.size(); ++i) {
+                        char 甲 = 名[起点 + i];
+                        char 乙 = 后缀[i];
+                        if (!区分大小写) {
+                            if (甲 >= 'A' && 甲 <= 'Z') 甲 = static_cast<char>(甲 + 32);
+                            if (乙 >= 'A' && 乙 <= 'Z') 乙 = static_cast<char>(乙 + 32);
+                        }
+                        if (甲 != 乙) return 0;
+                    }
+                    return 1;
+                }
+                return 匹配::通配是否匹配(名, 参数.路径尾部模式, 参数.路径尾部掩码) ? 1 : 0;
+            }
         }
         // 旧源 路径预筛_是否拒绝（自底向上逐层特征比对）：只放行可能命中的行，
         // 免去为必不命中的行拼完整路径（D-085）。

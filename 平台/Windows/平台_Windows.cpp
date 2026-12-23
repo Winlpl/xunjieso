@@ -584,6 +584,81 @@ bool 取文件大小(const std::string& 路径, std::size_t& 字节数) {
     return true;
 }
 
+class Windows随机读文件 final : public 随机读文件 {
+public:
+    ~Windows随机读文件() override { 关闭(); }
+
+    bool 打开(const std::string& 路径, std::string* 错误) override {
+        关闭();
+        const std::wstring 宽路径 = UTF8转宽文本(路径);
+        m_句柄 = ::CreateFileW(宽路径.c_str(), GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                              OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (m_句柄 == INVALID_HANDLE_VALUE) {
+            if (错误 != nullptr) *错误 = "打开文件失败";
+            return false;
+        }
+        LARGE_INTEGER 大小{};
+        if (::GetFileSizeEx(m_句柄, &大小) == FALSE || 大小.QuadPart < 0) {
+            关闭();
+            if (错误 != nullptr) *错误 = "读取文件大小失败";
+            return false;
+        }
+        m_长度 = static_cast<std::uint64_t>(大小.QuadPart);
+        m_位置 = ~std::uint64_t{0};
+        return true;
+    }
+
+    std::uint64_t 长度() const override { return m_长度; }
+
+    bool 读取(std::uint64_t 偏移, void* 目标, std::size_t 字节数) override {
+        if (m_句柄 == INVALID_HANDLE_VALUE) return false;
+        if (字节数 == 0) return true;
+        if (目标 == nullptr || 偏移 > m_长度 || 字节数 > m_长度 - 偏移) return false;
+        if (m_位置 != 偏移) {
+            LARGE_INTEGER 位移{};
+            位移.QuadPart = static_cast<LONGLONG>(偏移);
+            if (::SetFilePointerEx(m_句柄, 位移, nullptr, FILE_BEGIN) == FALSE) {
+                m_位置 = ~std::uint64_t{0};
+                return false;
+            }
+            m_位置 = 偏移;
+        }
+        auto* 输出 = static_cast<std::uint8_t*>(目标);
+        std::size_t 已读 = 0;
+        while (已读 < 字节数) {
+            const std::size_t 剩余 = 字节数 - 已读;
+            const DWORD 本次请求 =
+                剩余 > (std::size_t{1} << 30) ? (DWORD{1} << 30) : static_cast<DWORD>(剩余);
+            DWORD 本次读到 = 0;
+            if (::ReadFile(m_句柄, 输出 + 已读, 本次请求, &本次读到, nullptr) == FALSE ||
+                本次读到 == 0) {
+                m_位置 = ~std::uint64_t{0};
+                return false;
+            }
+            已读 += static_cast<std::size_t>(本次读到);
+        }
+        m_位置 = 偏移 + 字节数;
+        return true;
+    }
+
+    void 关闭() override {
+        if (m_句柄 != INVALID_HANDLE_VALUE) {
+            ::CloseHandle(m_句柄);
+            m_句柄 = INVALID_HANDLE_VALUE;
+        }
+        m_长度 = 0;
+        m_位置 = ~std::uint64_t{0};
+    }
+
+private:
+    HANDLE m_句柄 = INVALID_HANDLE_VALUE;
+    std::uint64_t m_长度 = 0;
+    std::uint64_t m_位置 = 0;
+};
+
+std::unique_ptr<随机读文件> 创建随机读文件() { return std::make_unique<Windows随机读文件>(); }
+
 bool 读取文件内容(const std::string& 路径, std::size_t 最大字节, std::string& 目标,
                   const std::function<bool()>& 取消) {
     目标.clear();
@@ -665,10 +740,36 @@ bool 计算文件MD5(const std::string& 路径, std::string& 摘要大写,
 // 旧源头：Lua搜索 宿主_文本转换（LCMapStringW(LOCALE_INVARIANT) 口径），Lua_API手册 §4/§5。
 // ============================================================================
 bool 转换文本(std::string_view 源, int 模式, std::string &目标) {
-    目标.assign(源.begin(), 源.end());  // 其余模式：原样（避免上层再多一次分支拷贝）
     if (源.empty()) {
+        目标.clear();
         return true;
     }
+    if (模式 == 1 || 模式 == 2) {
+        bool 全ASCII = true;
+        for (const char 字符 : 源) {
+            if (static_cast<unsigned char>(字符) >= 0x80) {
+                全ASCII = false;
+                break;
+            }
+        }
+        if (全ASCII) {
+            // LOCALE_INVARIANT 对 ASCII 的大小写映射与单字节规则一致；纯 ASCII 名字
+            // 直接走快路径，避免每行做 UTF-8→UTF-16→LCMapStringW→UTF-8 往返。
+            const bool 到大写 = 模式 == 2;
+            目标.resize(源.size());
+            for (std::size_t i = 0; i < 源.size(); ++i) {
+                unsigned char 字符 = static_cast<unsigned char>(源[i]);
+                if (到大写) {
+                    if (字符 >= 'a' && 字符 <= 'z') 字符 = static_cast<unsigned char>(字符 - 32);
+                } else {
+                    if (字符 >= 'A' && 字符 <= 'Z') 字符 = static_cast<unsigned char>(字符 + 32);
+                }
+                目标[i] = static_cast<char>(字符);
+            }
+            return true;
+        }
+    }
+    目标.assign(源.begin(), 源.end());  // 其余模式：原样（避免上层再多一次分支拷贝）
     DWORD 映射 = 0;
     switch (模式) {
         case 1: 映射 = LCMAP_LOWERCASE; break;

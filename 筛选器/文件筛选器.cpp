@@ -101,6 +101,7 @@ bool 文件筛选器::从JSON(std::string_view JSON文本) {
             起点 = 逗号 + 1;
         }
     }
+    m_修订号.fetch_add(1, std::memory_order_release);
     return true;
 }
 
@@ -179,6 +180,18 @@ std::string 文件筛选器::取类型名称(std::uint8_t 类型) const {
         return 成员.名称;
     }
     return 类型 == 类型_目录 ? std::string("目录") : std::string("全部");
+}
+
+void 文件筛选器::复制类型名称表(std::array<std::string, 类型数>& 输出) const {
+    std::shared_lock<std::shared_mutex> 锁(m_锁);
+    for (std::size_t 类型 = 0; 类型 < 类型数; ++类型) {
+        const auto& 成员 = m_数组[类型];
+        if (!成员.名称.empty()) {
+            输出[类型] = 成员.名称;
+        } else {
+            输出[类型] = 类型 == 类型_目录 ? std::string("目录") : std::string("全部");
+        }
+    }
 }
 
 std::string_view 文件筛选器::默认JSON() {

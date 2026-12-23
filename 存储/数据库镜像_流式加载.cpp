@@ -5,6 +5,7 @@
 
 #include "数据库内存.h"
 #include "行编码.h"
+#include "../平台/平台.h"
 #include "../工具/字节序.h"
 #include "../工具/性能统计.h"
 
@@ -12,7 +13,6 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <new>
 #include <optional>
@@ -29,6 +29,11 @@ using 工具::字节序::读小端8;
 
 namespace {
 
+std::string 路径转UTF8(const std::filesystem::path& 路径) {
+    const std::u8string 文本 = 路径.u8string();
+    return std::string(reinterpret_cast<const char*>(文本.data()), 文本.size());
+}
+
 加载状态 流式加载实现(const std::filesystem::path& 文件路径, std::string_view 本机硬件码,
                     数据库镜像& 镜像, std::unique_ptr<数据库内存>& 数据库, std::string* 原因,
                     const 加载计时点& 计时) {
@@ -43,10 +48,17 @@ namespace {
         载入计时.emplace(*计时.表, 计时.文件载入, 计时.开启);
     }
 
-    std::ifstream 测长(文件路径, std::ios::binary | std::ios::ate);
-    if (!测长) return 失败(加载状态::文件不存在, "打开文件失败");
-    const std::streamoff 文件长 = 测长.tellg();
-    if (文件长 <= 0) return 失败(加载状态::行数据损坏, "数据库文件为空");
+    auto 读取器 = 迅捷搜::平台::创建随机读文件();
+    if (!读取器 || !读取器->打开(路径转UTF8(文件路径), nullptr)) {
+        return 失败(加载状态::文件不存在, "打开文件失败");
+    }
+    const std::uint64_t 文件长 = 读取器->长度();
+    if (文件长 == 0) {
+        return 失败(加载状态::行数据损坏, "数据库文件为空");
+    }
+    if (文件长 > static_cast<std::uint64_t>(static_cast<std::size_t>(-1))) {
+        return 失败(加载状态::行数据损坏, "数据库文件超出本机可寻址范围");
+    }
     const std::size_t 总文件字节 = static_cast<std::size_t>(文件长);
 
     // D-418：头部/附加数据/字段表都在文件最前面。正常库 8MB 足够；旧实现硬截 8MB，
@@ -57,9 +69,7 @@ namespace {
     const std::size_t 前缀上限 = 总文件字节 < 前缀上限字节 ? 总文件字节 : 前缀上限字节;
     std::size_t 前缀长 = 总文件字节 < 前缀初始字节 ? 总文件字节 : 前缀初始字节;
     std::vector<std::uint8_t> 前缀(前缀长);
-    测长.seekg(0, std::ios::beg);
-    测长.read(reinterpret_cast<char*>(前缀.data()), static_cast<std::streamsize>(前缀长));
-    if (测长.gcount() != static_cast<std::streamsize>(前缀长)) {
+    if (!读取器->读取(0, 前缀.data(), 前缀长)) {
         return 失败(加载状态::文件不存在, "读取数据库头部失败");
     }
 
@@ -106,10 +116,7 @@ namespace {
         const std::size_t 旧前缀长 = 前缀长;
         const std::size_t 新前缀长 = std::min(前缀上限, 前缀长 * 2);
         前缀.resize(新前缀长);
-        测长.seekg(static_cast<std::streamoff>(旧前缀长), std::ios::beg);
-        测长.read(reinterpret_cast<char*>(前缀.data() + 旧前缀长),
-                  static_cast<std::streamsize>(新前缀长 - 旧前缀长));
-        if (测长.gcount() != static_cast<std::streamsize>(新前缀长 - 旧前缀长)) {
+        if (!读取器->读取(旧前缀长, 前缀.data() + 旧前缀长, 新前缀长 - 旧前缀长)) {
             return 失败(加载状态::文件不存在, "读取数据库头部失败");
         }
         前缀长 = 新前缀长;
@@ -139,22 +146,23 @@ namespace {
     // v2.4 评分字典位于总槽数之后、行掩码列之前。
     std::vector<std::uint16_t> 评分字典;
     {
-        std::ifstream 字典输入(文件路径, std::ios::binary);
-        if (!字典输入) return 失败(加载状态::文件不存在, "打开评分字典失败");
-        字典输入.seekg(static_cast<std::streamoff>(行区起点), std::ios::beg);
         std::uint8_t 字典头[2] = {};
-        字典输入.read(reinterpret_cast<char*>(字典头), 2);
-        if (字典输入.gcount() != 2) return 失败(加载状态::行数据损坏, "评分字典损坏");
+        if (!读取器->读取(行区起点, 字典头, 2)) {
+            return 失败(加载状态::行数据损坏, "评分字典损坏");
+        }
         const std::uint32_t 字典数 = 读小端(字典头, 2);
         if (字典数 > 255 || 行区起点 + 2 + 2 * 字典数 > 总文件字节) {
             return 失败(加载状态::行数据损坏, "评分字典损坏");
         }
         评分字典.resize(字典数);
-        for (std::size_t i = 0; i < 字典数; ++i) {
-            std::uint8_t 项[2] = {};
-            字典输入.read(reinterpret_cast<char*>(项), 2);
-            if (字典输入.gcount() != 2) return 失败(加载状态::行数据损坏, "评分字典损坏");
-            评分字典[i] = static_cast<std::uint16_t>(读小端(项, 2));
+        if (字典数 != 0) {
+            std::vector<std::uint8_t> 字典字节(static_cast<std::size_t>(字典数) * 2);
+            if (!读取器->读取(行区起点 + 2, 字典字节.data(), 字典字节.size())) {
+                return 失败(加载状态::行数据损坏, "评分字典损坏");
+            }
+            for (std::size_t i = 0; i < 字典数; ++i) {
+                评分字典[i] = static_cast<std::uint16_t>(读小端(字典字节.data() + 2 * i, 2));
+            }
         }
         行区起点 += 2 + 2 * static_cast<std::size_t>(字典数);
     }
@@ -164,23 +172,21 @@ namespace {
     std::vector<std::uint8_t> 掩码流;
     std::size_t 掩码段长 = 0;
     {
-        std::ifstream 掩码输入(文件路径, std::ios::binary);
-        if (!掩码输入) return 失败(加载状态::文件不存在, "打开行掩码段失败");
-        掩码输入.seekg(static_cast<std::streamoff>(行区起点), std::ios::beg);
+        if (行区起点 + 8 > 总文件字节) {
+            return 失败(加载状态::行数据损坏, "行掩码段读取失败");
+        }
         std::uint8_t 掩码头[8] = {};
-        掩码输入.read(reinterpret_cast<char*>(掩码头), 8);
-        if (掩码输入.gcount() != 8) return 失败(加载状态::行数据损坏, "行掩码段读取失败");
+        if (!读取器->读取(行区起点, 掩码头, 8)) {
+            return 失败(加载状态::行数据损坏, "行掩码段读取失败");
+        }
         const std::uint64_t 掩码流长 = 读小端8(掩码头);
         if (掩码流长 > 总文件字节 - 行区起点 - 8) {
             return 失败(加载状态::行数据损坏, "行掩码段越界");
         }
         掩码流.resize(static_cast<std::size_t>(掩码流长));
-        if (!掩码流.empty()) {
-            掩码输入.read(reinterpret_cast<char*>(掩码流.data()),
-                       static_cast<std::streamsize>(掩码流.size()));
-            if (掩码输入.gcount() != static_cast<std::streamsize>(掩码流.size())) {
-                return 失败(加载状态::行数据损坏, "行掩码流读取不完整");
-            }
+        if (!掩码流.empty() &&
+            !读取器->读取(行区起点 + 8, 掩码流.data(), 掩码流.size())) {
+            return 失败(加载状态::行数据损坏, "行掩码流读取不完整");
         }
         掩码段长 = 8 + static_cast<std::size_t>(掩码流长);
         std::size_t 非空行数 = 0;
@@ -213,22 +219,21 @@ namespace {
     constexpr std::size_t 窗口字节 = 8u << 20;
     std::vector<std::uint8_t> 行缓冲(窗口字节 + 最大行字节);
 
-    std::ifstream 行输入(文件路径, std::ios::binary);
-    if (!行输入) return 失败(加载状态::文件不存在, "打开行区失败");
-
     // 预检已过，这里按 总槽数 展开掩码列（解析掩码流会按槽数预留两个向量）。
     std::vector<std::uint8_t> 掩码列;
     std::vector<std::uint8_t> 空列;
     if (!数据库镜像内部::解析掩码流(掩码流.data(), 掩码流.size(), 总槽数, 掩码列, 空列, 原因)) {
         return 失败(加载状态::行数据损坏, "行掩码流损坏");
     }
-    行输入.seekg(static_cast<std::streamoff>(行区起点 + 掩码段长), std::ios::beg);
+    std::uint64_t 文件读位 = 行区起点 + 掩码段长;
     std::size_t 缓冲有效 = 0;
     std::size_t 读取游标 = 0;
     std::size_t 行区已消费 = 掩码段长;
 
     // 只搬运未消费尾部；窗口不足时补读，EOF 后保留剩余不足一行前瞻的字节。
+    bool 预读失败 = false;
     auto 补足前瞻 = [&]() -> bool {
+        if (预读失败) return false;
         if (缓冲有效 - 读取游标 >= 最大行字节) return true;
         const std::size_t 剩余 = 缓冲有效 - 读取游标;
         if (剩余 != 0) {
@@ -237,12 +242,17 @@ namespace {
         缓冲有效 = 剩余;
         读取游标 = 0;
         while (缓冲有效 < 最大行字节) {
-            const std::size_t 可读 = 行缓冲.size() - 缓冲有效;
-            行输入.read(reinterpret_cast<char*>(行缓冲.data() + 缓冲有效),
-                       static_cast<std::streamsize>(可读));
-            const std::size_t 实读 = static_cast<std::size_t>(行输入.gcount());
-            缓冲有效 += 实读;
-            if (实读 == 0) break;
+            if (文件读位 >= 总文件字节) break;
+            const std::size_t 文件剩余 = 总文件字节 - static_cast<std::size_t>(文件读位);
+            const std::size_t 缓冲剩余 = 行缓冲.size() - 缓冲有效;
+            const std::size_t 可读 = 文件剩余 < 缓冲剩余 ? 文件剩余 : 缓冲剩余;
+            if (可读 == 0) break;
+            if (!读取器->读取(文件读位, 行缓冲.data() + 缓冲有效, 可读)) {
+                预读失败 = true;
+                return false;
+            }
+            缓冲有效 += 可读;
+            文件读位 += 可读;
         }
         return 缓冲有效 != 0;
     };
@@ -251,6 +261,7 @@ namespace {
         const std::uint8_t 掩码 = 掩码列[i];
         const bool 空 = 空列[i] != 0;
         if (!空 && !补足前瞻()) {
+            if (预读失败) return 失败(加载状态::行数据损坏, "行区读取失败");
             return 失败(加载状态::行数据损坏, "行区提前结束");
         }
         std::size_t 消费 = 0;
@@ -266,13 +277,18 @@ namespace {
         if (空) 数据库->释放ID(static_cast<std::int32_t>(i));
     }
 
-    行输入.close();
     const std::size_t 尾段起点 = 行区起点 + 行区已消费;
     if (尾段起点 > 总文件字节) return 失败(加载状态::行数据损坏, "尾段偏移越界");
 
-    // 行窗口已无用，先释放它再读尾段，避免两段临时缓冲叠加。
+    // 行窗口/掩码列/压缩掩码流已无用，先释放再读尾段，避免它们陪跑到文件名导入抬高加载峰值。
     行缓冲.clear();
     行缓冲.shrink_to_fit();
+    掩码列.clear();
+    掩码列.shrink_to_fit();
+    空列.clear();
+    空列.shrink_to_fit();
+    掩码流.clear();
+    掩码流.shrink_to_fit();
 
     const std::size_t 尾段长 = 总文件字节 - 尾段起点;
     if (尾段长 == 0) return 失败(加载状态::文件名段损坏, "文件名段损坏");
@@ -283,11 +299,7 @@ namespace {
     std::size_t 名字段长 = 0;
     {
         std::uint8_t 名字头[8] = {};
-        std::ifstream 头输入(文件路径, std::ios::binary);
-        if (!头输入) return 失败(加载状态::文件不存在, "打开名字段失败");
-        头输入.seekg(static_cast<std::streamoff>(尾段起点), std::ios::beg);
-        头输入.read(reinterpret_cast<char*>(名字头), static_cast<std::streamsize>(sizeof(名字头)));
-        if (头输入.gcount() != static_cast<std::streamsize>(sizeof(名字头))) {
+        if (!读取器->读取(尾段起点, 名字头, sizeof(名字头))) {
             return 失败(加载状态::文件名段损坏, "文件名段损坏");
         }
         const std::uint32_t 名字数据长 = 读小端(名字头, 4);
@@ -297,9 +309,7 @@ namespace {
             return 失败(加载状态::文件名段损坏, "文件名段损坏");
         }
         std::uint8_t 引用头[名字引用头字节] = {};
-        头输入.seekg(static_cast<std::streamoff>(尾段起点 + 名字数据长), std::ios::beg);
-        头输入.read(reinterpret_cast<char*>(引用头), static_cast<std::streamsize>(sizeof(引用头)));
-        if (头输入.gcount() != static_cast<std::streamsize>(sizeof(引用头)) ||
+        if (!读取器->读取(尾段起点 + 名字数据长, 引用头, sizeof(引用头)) ||
             读小端(引用头, 4) != 名字引用计数魔数 ||
             读小端(引用头 + 4, 4) != 名字成员数) {
             return 失败(加载状态::文件名段损坏, "文件名段损坏");
@@ -312,17 +322,10 @@ namespace {
                                             名字引用头字节 + 引用负载长);
     }
 
-    std::vector<std::uint8_t> 名字段(名字段长);
-    {
-        std::ifstream 名字输入(文件路径, std::ios::binary);
-        if (!名字输入) return 失败(加载状态::文件不存在, "打开名字段失败");
-        名字输入.seekg(static_cast<std::streamoff>(尾段起点), std::ios::beg);
-        名字输入.read(reinterpret_cast<char*>(名字段.data()), static_cast<std::streamsize>(名字段长));
-        if (名字输入.gcount() != static_cast<std::streamsize>(名字段长)) {
-            return 失败(加载状态::行数据损坏, "名字段读取不完整");
-        }
+    auto 名字段 = std::make_unique_for_overwrite<std::uint8_t[]>(名字段长);
+    if (!读取器->读取(尾段起点, 名字段.get(), 名字段长)) {
+        return 失败(加载状态::行数据损坏, "名字段读取不完整");
     }
-
     载入计时.reset();
     // 旧源 数据库 加载_导入文件名：名字池 blob 解析 + 排序映射建立。
     std::optional<迅捷搜::工具::性能统计::计时> 导入计时;
@@ -330,29 +333,27 @@ namespace {
         导入计时.emplace(*计时.表, 计时.导入文件名, 计时.开启);
     }
     const std::int64_t 名字消费 =
-        镜像.名字.导入(名字段.data(), 名字段.size());
+        镜像.名字.导入(名字段.get(), 名字段长);
     if (名字消费 < 0 || static_cast<std::size_t>(名字消费) != 名字段长) {
         return 失败(加载状态::文件名段损坏, "文件名段损坏");
     }
     导入计时.reset();
-    名字段.clear();
-    名字段.shrink_to_fit();
+    名字段.reset();
 
     const std::size_t 余段起点 = 尾段起点 + 名字段长;
     const std::size_t 余段长 = 尾段长 - 名字段长;
-    std::vector<std::uint8_t> 余段(余段长);
+    std::unique_ptr<std::uint8_t[]> 余段;
+    std::span<const std::uint8_t> 余段视图;
     if (余段长 != 0) {
-        std::ifstream 尾输入(文件路径, std::ios::binary);
-        if (!尾输入) return 失败(加载状态::文件不存在, "打开尾段失败");
-        尾输入.seekg(static_cast<std::streamoff>(余段起点), std::ios::beg);
-        尾输入.read(reinterpret_cast<char*>(余段.data()), static_cast<std::streamsize>(余段长));
-        if (尾输入.gcount() != static_cast<std::streamsize>(余段长)) {
+        余段 = std::make_unique_for_overwrite<std::uint8_t[]>(余段长);
+        if (!读取器->读取(余段起点, 余段.get(), 余段长)) {
             return 失败(加载状态::行数据损坏, "尾段读取不完整");
         }
+        余段视图 = std::span<const std::uint8_t>(余段.get(), 余段长);
     }
 
     const 加载状态 尾状态 =
-        数据库镜像内部::加载尾段(余段, 镜像, 数据库.get(), 总槽数, 原因);
+        数据库镜像内部::加载尾段(余段视图, 镜像, 数据库.get(), 总槽数, 原因);
     if (尾状态 != 加载状态::成功) {
         数据库.reset();
         return 尾状态;

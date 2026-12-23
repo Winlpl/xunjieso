@@ -62,6 +62,46 @@ public:
         }
         return m_池.取文本(static_cast<std::size_t>(槽));
     }
+    // 顺序扫行建立有效位图：6M 行连续读约 20~40ms，替代逐 ID 随机寻址（约 500ms）。
+    void 建立有效位图(std::vector<std::uint8_t> &位图) const override {
+        const std::size_t 数量 = m_库.槽数();
+        位图.assign((数量 + 7u) >> 3, 0);
+        for (std::size_t i = 0; i < 数量; ++i) {
+            if (m_库.取有效行地址(static_cast<std::int32_t>(i)) != nullptr) {
+                位图[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7u));
+            }
+        }
+    }
+    // 批量刷新默认序前建一次 名字槽→名次 表（约 12MB 临时，刷新结束即释放）；
+    // 逐行取键不再对 3M 名字二分（每行约 22 次随机文本比较）。
+    void 建立临时名次表(std::vector<std::int32_t> &表) const override {
+        const std::size_t 槽数 = m_池.成员数();
+        表.assign(槽数, -1);
+        if (槽数 > 0) {
+            m_池.构建名次表(表);
+        }
+    }
+    bool 取排序行信息(std::int32_t ID, const std::vector<std::int32_t> &表, bool &是目录,
+                       std::int64_t &排序序号, std::int32_t &评分, bool 需要评分) const override {
+        (void)需要评分;  // 目录位/名字槽/评分同在一次行定位里读出，无额外寻址
+        bool 目录本地 = false;
+        std::int32_t 槽 = -1;
+        std::int32_t 分 = 0;
+        if (!m_库.取默认序行信息(ID, 目录本地, 槽, 分)) {
+            return false;
+        }
+        是目录 = 目录本地;
+        评分 = 分;
+        if (槽 >= 0 && static_cast<std::size_t>(槽) < 表.size()) {
+            const std::int32_t 名次 = 表[static_cast<std::size_t>(槽)];
+            if (名次 >= 0) {
+                排序序号 = 名次;
+                return true;
+            }
+        }
+        排序序号 = (槽 >= 0) ? m_池.取名次(static_cast<std::size_t>(槽)) : 0;
+        return true;
+    }
 
 private:
     const 迅捷搜::存储::数据库内存& m_库;

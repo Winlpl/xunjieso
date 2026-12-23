@@ -82,6 +82,32 @@ int 取模式参数(lua_State *L, int 位置) {
 }
 
 int 压文本(lua_State *L, std::string_view 文本, int 模式) {
+    if ((模式 == 1 || 模式 == 2) && !文本.empty() && 文本.size() <= 512) {
+        bool 全ASCII = true;
+        for (const char 字符 : 文本) {
+            if (static_cast<unsigned char>(字符) >= 0x80) {
+                全ASCII = false;
+                break;
+            }
+        }
+        if (全ASCII) {
+            // 纯 ASCII 名字小写/大写直接在栈上折叠后压入 Lua，避免每行
+            // 构造/销毁临时 std::string（6M 行过滤可省数百万次堆分配）。
+            char 缓冲[512];
+            const bool 到大写 = 模式 == 2;
+            for (std::size_t i = 0; i < 文本.size(); ++i) {
+                unsigned char 字符 = static_cast<unsigned char>(文本[i]);
+                if (到大写) {
+                    if (字符 >= 'a' && 字符 <= 'z') 字符 = static_cast<unsigned char>(字符 - 32);
+                } else {
+                    if (字符 >= 'A' && 字符 <= 'Z') 字符 = static_cast<unsigned char>(字符 + 32);
+                }
+                缓冲[i] = static_cast<char>(字符);
+            }
+            lua_pushlstring(L, 缓冲, 文本.size());
+            return 1;
+        }
+    }
     if (模式 >= 1 && 模式 <= 4) {
         std::string 转换;
         if (平台::转换文本(文本, 模式, 转换)) {

@@ -122,12 +122,65 @@ void 跑场景(const char *名称, bool 全选) {
     }
 }
 
+// 类型统计并行回调依赖：外层持有引擎读锁时，工作线程再次以默认 优先进入=true
+// 调用 加读锁()，即使已有写者在排队也必须能进入，否则写者等待外层读锁、
+// 外层等待工作线程完成会互相等待。这里直接验证读写锁的优先读者豁免语义。
+void 跑等待写者时优先读者进入场景() {
+    迅捷搜::工具::读写锁 锁;
+    断言(锁.加读锁(0), "优先读者场景：主线程取得外层读锁");
+
+    std::atomic<bool> 写者尝试{false};
+    std::atomic<bool> 写者进入{false};
+    std::atomic<bool> 读者完成{false};
+    std::thread 写者([&] {
+        写者尝试.store(true, std::memory_order_release);
+        if (锁.加写锁(0)) {
+            写者进入.store(true, std::memory_order_release);
+            锁.解写锁();
+        }
+    });
+    const auto 等待者截止 = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!写者尝试.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < 等待者截止) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    // 给写者足够时间真正阻塞在写锁等待队列上。
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    断言(!写者进入.load(std::memory_order_acquire),
+         "优先读者场景：主线程持读锁时写者应处于等待状态");
+
+    std::thread 读者([&] {
+        if (锁.加读锁(0)) {  // 默认 优先进入=true
+            读者完成.store(true, std::memory_order_release);
+            锁.解读锁();
+        }
+    });
+    const auto 读者截止 = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!读者完成.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < 读者截止) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (!读者完成.load(std::memory_order_acquire)) {
+        std::printf("  [失败] 等待写者时默认优先读者被阻塞（3s 未进入）\n");
+        std::fflush(stdout);
+        std::_Exit(1);
+    }
+    断言(true, "等待写者时默认优先读者可直接进入（写者等待门豁免）");
+    锁.解读锁();
+
+    写者.join();
+    读者.join();
+    断言(写者进入.load(std::memory_order_acquire),
+         "优先读者释放后等待写者最终进入");
+}
+
 }  // namespace
 
 int main() {
     std::printf("并发锁序测试（D-223 结果集/引擎锁序）\n");
     跑场景("选中_复制ID × 批量移除文件ID", false);
     跑场景("选中_全选 × 批量移除文件ID", true);
+    跑等待写者时优先读者进入场景();
     std::printf("断言 %d 项，失败 %d 项\n", g_断言, g_失败);
     return g_失败 == 0 ? 0 : 1;
 }

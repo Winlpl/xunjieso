@@ -355,8 +355,8 @@ std::uint8_t 排序项类别(const SQL::排序项 &键) {
 
 // 取一个排序项对某行的键值。共用给 列向缓存提取 与 行向流式 top-K。
 void 取排序项键(SQL::数据库行取值 &行, const SQL执行环境 &环境, const 并行搜索参数 &参数,
-                std::int32_t ID, const SQL::排序项 &键项, std::uint8_t 类别, 排序键值 &出) {
-    (void)类别;
+                std::int32_t ID, const SQL::排序项 &键项, std::uint8_t 类别, 排序键值 &出,
+                std::string *拷贝出) {
     if (类别 == 3) {
         出.浮点 = 行.取浮点(键项.列);
         return;
@@ -379,45 +379,56 @@ void 取排序项键(SQL::数据库行取值 &行, const SQL执行环境 &环境
         出.视图 = 原始;
         return;
     }
+    std::string &目标拷贝 = 拷贝出 != nullptr ? *拷贝出 : 出.拷贝;
     switch (键项.函数) {
         case SQL::标量函数::日期截断:
             // 旧源 GeShiHuaJieDuanShiJian 吃原始 1601 秒（函数值在排序中本被丢弃，
             // 本分支仅残留路径防口径漂移）
-            出.拷贝 = SQL::截断时间文本(行.取时间原始秒(键项.列),
+            目标拷贝 = SQL::截断时间文本(行.取时间原始秒(键项.列),
                                         static_cast<SQL::时间截断单位>(键项.参数1));
             break;
         case SQL::标量函数::子串: {
             const std::string_view 子 = SQL::子串视图(原始, 键项.参数1, 键项.参数2);
-            出.拷贝.assign(子.data(), 子.size());
+            目标拷贝.assign(子.data(), 子.size());
             break;
         }
         case SQL::标量函数::合并空: {
             // 自定义字符串列的 NULL 与合法空串是两回事，只有真 NULL 才回退参数文本。
             const bool 原始空 = SQL::是自定义列(键项.列) ? 行.是空值(键项.列) : 原始.empty();
-            出.拷贝 = 原始空 ? 键项.参数文本
-                           : std::string{原始.data(), 原始.size()};
+            if (原始空) {
+                目标拷贝 = 键项.参数文本;
+            } else {
+                目标拷贝.assign(原始.data(), 原始.size());
+            }
             break;
         }
         case SQL::标量函数::空值如果相等: {
             const bool 原始空 = SQL::是自定义列(键项.列) && 行.是空值(键项.列);
-            出.拷贝 = (原始空 || 原始 == 键项.参数文本) ? std::string{}
-                                                    : std::string{原始.data(), 原始.size()};
+            if (原始空 || 原始 == 键项.参数文本) {
+                目标拷贝.clear();
+            } else {
+                目标拷贝.assign(原始.data(), 原始.size());
+            }
             break;
         }
         case SQL::标量函数::MD5:
-            出.拷贝 = (键项.列 == SQL::列类型::文件内容)
-                          ? 内容MD5(环境, 参数, ID)
-                          : (原始.empty() ? std::string{} : 工具::计算MD5大写(原始));
+            if (键项.列 == SQL::列类型::文件内容) {
+                目标拷贝 = 内容MD5(环境, 参数, ID);
+            } else if (原始.empty()) {
+                目标拷贝.clear();
+            } else {
+                目标拷贝 = 工具::计算MD5大写(原始);
+            }
             break;
         case SQL::标量函数::小写:
         case SQL::标量函数::大写:
-            平台::转换文本(原始, 键项.函数 == SQL::标量函数::小写 ? 1 : 2, 出.拷贝);
+            平台::转换文本(原始, 键项.函数 == SQL::标量函数::小写 ? 1 : 2, 目标拷贝);
             break;
         case SQL::标量函数::大写子串:
-            平台::转换文本(SQL::子串视图(原始, 键项.参数1, 键项.参数2), 2, 出.拷贝);
+            平台::转换文本(SQL::子串视图(原始, 键项.参数1, 键项.参数2), 2, 目标拷贝);
             break;
         default:
-            出.拷贝.assign(原始.data(), 原始.size());
+            目标拷贝.assign(原始.data(), 原始.size());
             break;
     }
 }

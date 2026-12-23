@@ -90,7 +90,8 @@ std::int64_t 文本列排序名次(SQL::数据库行取值 &行, const SQL执行
                             std::int32_t ID, SQL::列类型 列);
 std::uint8_t 排序项类别(const SQL::排序项 &键);
 void 取排序项键(SQL::数据库行取值 &行, const SQL执行环境 &环境, const 并行搜索参数 &参数,
-                std::int32_t ID, const SQL::排序项 &键项, std::uint8_t 类别, 排序键值 &出);
+                std::int32_t ID, const SQL::排序项 &键项, std::uint8_t 类别, 排序键值 &出,
+                std::string *拷贝出 = nullptr);
 bool 排序读文件内容(const std::vector<SQL::排序项> &排序);
 void 报告SQL执行进度(const SQL执行环境 &环境, const 并行搜索参数 &参数,
                      std::size_t 已扫描, std::size_t 候选总数, bool 读正文);

@@ -4,10 +4,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 
@@ -53,6 +55,65 @@ bool 内容读取跳过路径(const std::string& 路径) {
 #endif
     return false;
 }
+
+class POSIX随机读文件 final : public 随机读文件 {
+public:
+    ~POSIX随机读文件() override { 关闭(); }
+
+    bool 打开(const std::string& 路径, std::string* 错误) override {
+        关闭();
+        const int 句柄 = ::open(路径.c_str(), O_RDONLY);
+        if (句柄 < 0) {
+            if (错误 != nullptr) *错误 = "打开文件失败";
+            return false;
+        }
+        struct stat 状态{};
+        if (::fstat(句柄, &状态) != 0 || !S_ISREG(状态.st_mode) || 状态.st_size < 0) {
+            ::close(句柄);
+            if (错误 != nullptr) *错误 = "读取文件大小失败";
+            return false;
+        }
+        m_句柄 = 句柄;
+        m_长度 = static_cast<std::uint64_t>(状态.st_size);
+        return true;
+    }
+
+    std::uint64_t 长度() const override { return m_长度; }
+
+    bool 读取(std::uint64_t 偏移, void* 目标, std::size_t 字节数) override {
+        if (m_句柄 < 0) return false;
+        if (字节数 == 0) return true;
+        if (目标 == nullptr || 偏移 > m_长度 || 字节数 > m_长度 - 偏移) return false;
+        auto* 输出 = static_cast<std::uint8_t*>(目标);
+        std::size_t 已读 = 0;
+        while (已读 < 字节数) {
+            const ssize_t 本次读到 =
+                ::pread(m_句柄, 输出 + 已读, 字节数 - 已读,
+                        static_cast<off_t>(偏移 + 已读));
+            if (本次读到 < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (本次读到 == 0) return false;
+            已读 += static_cast<std::size_t>(本次读到);
+        }
+        return true;
+    }
+
+    void 关闭() override {
+        if (m_句柄 >= 0) {
+            ::close(m_句柄);
+            m_句柄 = -1;
+        }
+        m_长度 = 0;
+    }
+
+private:
+    int m_句柄 = -1;
+    std::uint64_t m_长度 = 0;
+};
+
+std::unique_ptr<随机读文件> 创建随机读文件() { return std::make_unique<POSIX随机读文件>(); }
 
 bool 读取文件内容(const std::string& 路径, std::size_t 最大字节, std::string& 目标,
                   const std::function<bool()>& 取消) {
@@ -239,6 +300,34 @@ const Unix::Unicode特殊大小写* 查找Unicode特殊大小写(std::uint32_t �
 }
 
 bool 转换文本(std::string_view 源, int 模式, std::string &目标) {
+    if (源.empty()) {
+        目标.clear();
+        return true;
+    }
+    if (模式 == 1 || 模式 == 2) {
+        bool 全ASCII = true;
+        for (const char 字符 : 源) {
+            if (static_cast<unsigned char>(字符) >= 0x80) {
+                全ASCII = false;
+                break;
+            }
+        }
+        if (全ASCII) {
+            // 与 Windows 快路径同口径：纯 ASCII 名字不逐码点解 UTF-8，结果一致。
+            const bool 到大写 = 模式 == 2;
+            目标.resize(源.size());
+            for (std::size_t i = 0; i < 源.size(); ++i) {
+                unsigned char 字符 = static_cast<unsigned char>(源[i]);
+                if (到大写) {
+                    if (字符 >= 'a' && 字符 <= 'z') 字符 = static_cast<unsigned char>(字符 - 32);
+                } else {
+                    if (字符 >= 'A' && 字符 <= 'Z') 字符 = static_cast<unsigned char>(字符 + 32);
+                }
+                目标[i] = static_cast<char>(字符);
+            }
+            return true;
+        }
+    }
     目标.clear();
     目标.reserve(源.size());
     if (模式 < 1 || 模式 > 4) {

@@ -119,6 +119,18 @@ std::int64_t 默认查询顺序::反序列化(const std::uint8_t *数据, std::s
     }
     m_ID.clear();
     m_ID.reserve(数量);
+    // 旧源 :4711-4732 校验落盘 ID 有效性：悬空 ID 剔除不拒载（保留原排序，置脏下次保存自愈）。
+    // 逐 ID 调 行有效 是 600 万次随机行寻址（实测约 500ms）；先顺序扫行建位图（<40ms），
+    // 解码时 O(1) 查位图，同时把重复检查折进同一次解码（重复不拒载，按行源刷新自愈）。
+    std::vector<std::uint8_t> 有效位图;
+    std::vector<std::uint64_t> 已见;
+    std::size_t 槽数 = 0;
+    if (m_源 != nullptr) {
+        槽数 = m_源->槽数();
+        m_源->建立有效位图(有效位图);
+        已见.assign((槽数 + 63u) >> 6, 0);
+    }
+    bool 需重建 = false;
     std::size_t 载荷已用 = 0;
     std::int64_t 前一ID = 0;
     for (std::uint32_t i = 0; i < 数量; ++i) {
@@ -135,39 +147,29 @@ std::int64_t 默认查询顺序::反序列化(const std::uint8_t *数据, std::s
             m_ID.clear();
             return -1;
         }
-        m_ID.push_back(static_cast<std::int32_t>(ID));
         前一ID = ID;
+        if (m_源 == nullptr) {
+            m_ID.push_back(static_cast<std::int32_t>(ID));
+            continue;
+        }
+        if (ID < 0 || static_cast<std::size_t>(ID) >= 槽数) {
+            continue;
+        }
+        const std::size_t 位 = static_cast<std::size_t>(ID);
+        if ((有效位图[位 >> 3] & static_cast<std::uint8_t>(1u << (位 & 7u))) == 0) {
+            continue;
+        }
+        const std::uint64_t 掩码 = std::uint64_t{1} << (位 & 63u);
+        if ((已见[位 >> 6] & 掩码) != 0) {
+            需重建 = true;
+            continue;
+        }
+        已见[位 >> 6] |= 掩码;
+        m_ID.push_back(static_cast<std::int32_t>(ID));
     }
     if (载荷已用 != 载荷长) {
         m_ID.clear();
         return -1;
-    }
-    // 旧源 :4711-4732 校验落盘 ID 有效性：悬空 ID 剔除不拒载（保留原排序，置脏下次保存自愈）。
-    // 重复 ID 同样不拒载，但不能只过滤：旧分段版丢失"准备归并失效校验"曾把槽位复用 ID
-    // 写成两份，旧键副本留在段内会污染顺序/统计；发现重复直接按当前行源刷新重建（自愈），
-    // 顺序与唯一性一次恢复，后续正常保存即写回干净 [7] 段。
-    bool 需重建 = false;
-    if (m_源 != nullptr) {
-        const std::size_t 槽数 = m_源->槽数();
-        m_ID.erase(std::remove_if(m_ID.begin(), m_ID.end(),
-                                  [this, 槽数](std::int32_t ID) {
-                                      return ID < 0 ||
-                                             static_cast<std::size_t>(ID) >= 槽数 ||
-                                             !m_源->行有效(ID);
-                                  }),
-                   m_ID.end());
-        if (槽数 > 0 && !m_ID.empty()) {
-            std::vector<std::uint64_t> 已见((槽数 + 63) / 64, 0);
-            for (const std::int32_t ID : m_ID) {
-                const std::size_t 位 = static_cast<std::size_t>(ID);
-                const std::uint64_t 掩码 = std::uint64_t{1} << (位 & 63u);
-                if ((已见[位 >> 6] & 掩码) != 0) {
-                    需重建 = true;
-                    break;
-                }
-                已见[位 >> 6] |= 掩码;
-            }
-        }
     }
     m_排序字段 = static_cast<std::int32_t>(字段);
     m_排序方式 = 方式;

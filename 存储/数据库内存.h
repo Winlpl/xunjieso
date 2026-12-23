@@ -275,6 +275,11 @@ public:
         if (行 == nullptr) return 0;
         return static_cast<std::int32_t>(行[m_文件类型偏移]);
     }
+    // 热路径直读：调用方已拿到有效行（取有效行地址 非空）时直接读类型字节，
+    // 免掉 取文件类型(ID) 内部的第二次行定位（空词类型筛选 620 万行每行省一次行寻址）。
+    XJS_FORCEINLINE std::uint8_t 取行文件类型(const std::uint8_t* 行) const noexcept {
+        return 行[m_文件类型偏移];
+    }
     // 父索引固定 4B（字段表 校验核心字段 强制），4B 有符号直读，-1 根哨兵自然成立。
     XJS_FORCEINLINE std::int32_t 取父索引(std::int32_t ID) const noexcept {
         const std::uint8_t* 行 = 取有效行地址(ID);
@@ -288,6 +293,19 @@ public:
         if (行 == nullptr) return false;
         父索引 = static_cast<std::int32_t>(读有符号字段值(行, m_父偏移, m_父长度));
         是目录 = (static_cast<std::int32_t>(行[m_文件类型偏移]) == 文件类型_目录);
+        return true;
+    }
+    // 默认序批量取键热路径：一次行定位取齐 目录位 / 文件名槽 / 评分（原先 3 次行定位）。
+    // 行无效返回 false；未建评分字段时评分为 0（与 取文件评分 口径一致）。
+    XJS_FORCEINLINE bool 取默认序行信息(std::int32_t ID, bool &是目录, std::int32_t &文件名槽,
+                                           std::int32_t &评分) const noexcept {
+        const std::uint8_t* 行 = 取有效行地址(ID);
+        if (行 == nullptr) return false;
+        是目录 = (static_cast<std::int32_t>(行[m_文件类型偏移]) == 文件类型_目录);
+        文件名槽 = static_cast<std::int32_t>(读有符号字段值(行, m_文件名偏移, m_文件名长度));
+        评分 = m_有文件评分
+                   ? static_cast<std::int32_t>(读有符号字段值(行, m_文件评分偏移, m_文件评分长度))
+                   : 0;
         return true;
     }
     XJS_FORCEINLINE std::int64_t 取文件编号(std::int32_t ID) const noexcept {

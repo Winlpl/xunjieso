@@ -9,8 +9,10 @@
 #include "../存储/名字池.h"
 #include "../存储/自定义字段.h"
 
+#include <array>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -131,10 +133,13 @@ private:
     // AnyParent：自身名 + 父链名（顺序同旧源 数据库_取路径数组，由近到远）。
     mutable std::vector<std::string_view> m_路径段;
     mutable std::int32_t m_路径段ID = -2;
-    // FileType 是文本列（用户可自定义类型名）；按 ID/类型缓存，避免每行分配。
-    mutable std::string m_文件类型名;
-    mutable std::int32_t m_文件类型名ID = -2;
-    mutable std::uint8_t m_文件类型名类型 = 255;
+    // FileType 是文本列（用户可自定义类型名）；首次使用时按类型缓存 256 个名称，
+// 配置修订号变化时刷新。惰性堆分配避免无筛选器的临时行对象背 8KB 成员。
+    struct 类型名称缓存 {
+        std::array<std::string, 256> 表;
+        std::uint64_t 修订号 = ~std::uint64_t{0};
+    };
+    mutable std::unique_ptr<类型名称缓存> m_文件类型名缓存;
 
     // P0-11 Fattr 文本列：旧源 数据库类型:74-160 复制属性文本（A/S/H/R/D/I/O/T/P/C/E/V/N/U/L/G
     // 依序拼接、无分隔符、UTF-8）；按 ID/属性值缓存，避免逐行分配。

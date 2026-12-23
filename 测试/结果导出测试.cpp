@@ -2599,6 +2599,64 @@ int main() {
              "Q-022 范围路径外不命中");
         xjs_result_Destroy(q范围结果);
 
+        // P1 小结果直接排序快路径：当前结果行数很少时表头排序直接按单文件评估器原地排序，
+        // 不扫全库构建 6M 级候选序；排序结果必须与全库候选序口径一致（含升/降序平局规则），
+        // 且下一次 Query 仍必须按当前排序字段输出（候选为空分支按需重建）。
+        {
+            xjs_result* q小结果 = xjs_result_Create(q引擎);
+            断言(q小结果 != nullptr, "P1 小结果 Create");
+            q小结果->对象.用户输入类型 = 迅捷搜::查询::搜索类型::通配符;
+            const std::int32_t 小指纹 = q小结果->对象.m_用户输入.写内容(
+                "*", 迅捷搜::查询::搜索类型::通配符, "{}");
+            q小结果->对象.m_用户输入.置搜索完成指纹(小指纹);
+            std::vector<std::int32_t> 小初始 = {q丙, q图, q甲, q乙};
+            迅捷搜::SQL::SQL输出列表 小空SQL;
+            q小结果->对象.事件_搜索完成(小初始, 小指纹, 小空SQL);
+            q环境.结果 = &q小结果->对象;
+            q环境.设置 = &q小结果->对象.m_搜索设置;
+            auto 小评估 = std::make_shared<迅捷搜::查询::单文件评估器>(
+                q环境, "*", 迅捷搜::查询::搜索类型::通配符, q全类型,
+                q小结果->对象.m_搜索设置, q筛选, 0, 小指纹);
+            q小结果->对象.置单文件评估器(小评估);
+            断言(q小结果->对象.有单文件评估器(), "P1 小结果已注入评估器");
+
+            xjs_result_SetSortField(q小结果, "文件大小", TRUE);
+            断言(q小结果->对象.取内存明细().查询顺序 == 0,
+                 "P1 小结果直接排序不驻留全库查询顺序");
+            断言(xjs_result_GetFileIdIndex(q小结果, q乙) == 0 &&
+                    xjs_result_GetFileIdIndex(q小结果, q图) == 1 &&
+                    xjs_result_GetFileIdIndex(q小结果, q丙) == 2 &&
+                    xjs_result_GetFileIdIndex(q小结果, q甲) == 3,
+                 "P1 小结果按文件大小升序：0 大小 b/p 在前，50 大小 d/e 在后");
+            xjs_result_SetSortField(q小结果, "文件大小", FALSE);
+            断言(xjs_result_GetFileIdIndex(q小结果, q甲) == 0 &&
+                    xjs_result_GetFileIdIndex(q小结果, q丙) == 1 &&
+                    xjs_result_GetFileIdIndex(q小结果, q图) == 2 &&
+                    xjs_result_GetFileIdIndex(q小结果, q乙) == 3,
+                 "P1 小结果按文件大小降序：50 大小 e/d 在前，0 大小 p/b 在后");
+            xjs_result_SetSortField(q小结果, "文件名", FALSE);
+            断言(xjs_result_GetFileIdIndex(q小结果, q图) == 0 &&
+                    xjs_result_GetFileIdIndex(q小结果, q甲) == 1 &&
+                    xjs_result_GetFileIdIndex(q小结果, q丙) == 2 &&
+                    xjs_result_GetFileIdIndex(q小结果, q乙) == 3,
+                 "P1 小结果按文件名降序 p/e/d/b");
+             // 下一次 Query：候选序为空 → 必须按当前“文件名降序”重建候选并输出有序结果。
+            int 小查询指纹 = 0;
+            std::thread 小查询线程([&] {
+                小查询指纹 = xjs_result_Query(q小结果, "*", 0, nullptr, TRUE);
+            });
+            小查询线程.join();
+            const int 小查询数 = xjs_result_GetCount(q小结果);
+            const int 小图位 = xjs_result_GetFileIdIndex(q小结果, q图);
+            const int 小甲位 = xjs_result_GetFileIdIndex(q小结果, q甲);
+            const int 小丙位 = xjs_result_GetFileIdIndex(q小结果, q丙);
+            const int 小乙位 = xjs_result_GetFileIdIndex(q小结果, q乙);
+            断言(小查询指纹 > 0 && 小查询数 >= 5 && 小图位 >= 0 &&
+                    小图位 < 小甲位 && 小甲位 < 小丙位 && 小丙位 < 小乙位,
+                 "P1 小结果排序后再次 Query 按当前排序字段输出（p/e/d/b 降序关系）");
+            xjs_result_Destroy(q小结果);
+        }
+
         // 评分动态序的线性查重兜底：后缀加分把 p.png 推到数组最前，按基础分二分
         // 找不到它；新增同一 ID 必须返回假而不是重复插入。
         q库->写字段(q甲, 迅捷搜::存储::字段_文件评分, 10);
