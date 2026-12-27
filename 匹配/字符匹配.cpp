@@ -138,10 +138,15 @@ std::uint32_t 解码UTF8(std::string_view 串, std::size_t 位置, std::size_t �
             if (文首 == 模首) {
                 return 命中(1);
             }
-            // P2-39 / 文本操作：单字符 ASCII 不区分大小写按 (a|0x20)==(b|0x20) 折叠。
-            if ((掩码 & 掩码_区分大小写) == 0 &&
-                (文首 | 0x20u) == (模首 | 0x20u)) {
-                return 命中(1);
+            // ASCII 不区分大小写只折叠 A-Z，和通配内核主循环的 ASCII 快路径保持同口径；
+            // 不能按 (a|0x20) 折叠，否则 '@'/`、'['/'{' 这类非字母标点会被误判为相等。
+            if ((掩码 & 掩码_区分大小写) == 0) {
+                const auto 折小写 = [](std::uint8_t 字节) noexcept {
+                    return static_cast<std::uint8_t>((字节 >= 'A' && 字节 <= 'Z') ? 字节 + 32u : 字节);
+                };
+                if (折小写(文首) == 折小写(模首)) {
+                    return 命中(1);
+                }
             }
             return {};
         }

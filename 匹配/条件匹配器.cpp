@@ -48,6 +48,9 @@ bool 是否启用英文缩写搜索_扩展名白名单(std::string_view 文本) 
 bool 选择区分大小写(bool 是否区分, std::uint64_t 表达式特征, std::uint64_t 文本特征) noexcept {
     if (是否区分) return true;
     if (特征空(文本特征)) return 是否区分;
+    // 全角字母不置 [英文]/[大写] 位：若任一侧含全角字符，不能按 ASCII 特征推断
+    // “两侧都无大写所以直接区分大小写”，否则如 a.txt 会漏掉 Ａ.txt。
+    if ((表达式特征 | 文本特征) & 特位_全角) return 是否区分;
     if (!特征含(文本特征, 特位_英文)) return true;
     if (!特征含(表达式特征, 特位_英文)) return true;
 
@@ -145,7 +148,14 @@ bool 字面包含(std::string_view 文本, std::string_view 模式, std::uint32_
         // 首字符是 ASCII 且文本起点也是 ASCII 时，同长分支只可能同字节或大小写折叠命中；
         // 直接跳过绝大多数候选起点（非 ASCII 仍交 匹配UTF8字符 处理全半角等容错）。
         if (首字ASCII && 文首 < 0x80u) {
-            const bool 首字命中 = 不区分 ? ((文首 | 0x20u) == (模首 | 0x20u)) : (文首 == 模首);
+            const bool 首字命中 = 不区分
+                ? ([](std::uint8_t 甲, std::uint8_t 乙) noexcept {
+                      const auto 折 = [](std::uint8_t 字节) noexcept {
+                          return static_cast<std::uint8_t>((字节 >= 'A' && 字节 <= 'Z') ? 字节 + 32u : 字节);
+                      };
+                      return 折(甲) == 折(乙);
+                  }(文首, 模首))
+                : (文首 == 模首);
             if (!首字命中) {
                 ++起;
                 continue;
