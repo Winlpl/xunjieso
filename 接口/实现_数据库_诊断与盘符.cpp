@@ -38,6 +38,7 @@
 
 
 #include "../引擎/引擎对象.h"
+#include "../引擎/根指纹记录.h"
 #include "../索引/路径拼接.h"
 #include "../索引/文件路径索引.h"
 #include "../同步/重扫根路径.h"  // D-412：扫描根与监听根共用同一份“去尾斜杠”规范化
@@ -116,6 +117,19 @@ XJS_API const char* XJS_CALL xjs_db_GetDrivesJson(xjs_engine* engine, int driveT
     }
     JSON.push_back(']');
     return 置文本(JSON);
+}
+
+XJS_API const char* XJS_CALL xjs_db_GetRootFingerprint(xjs_engine* engine, const char* rootPath) {
+    if (engine == nullptr || rootPath == nullptr || *rootPath == '\0') {
+        置错误码(XJS_ERROR_INVALID_ARG);
+        return 空文本;
+    }
+    const std::string 规范键 = 迅捷搜::引擎::根指纹规范键(rootPath);
+    if (规范键.empty()) {
+        置错误码(XJS_ERROR_INVALID_ARG);
+        return 空文本;
+    }
+    return 置文本(迅捷搜::引擎::根指纹_取(engine, 规范键));
 }
 
 XJS_API const char* XJS_CALL xjs_db_GetPerformanceText(xjs_engine* engine, int format) {

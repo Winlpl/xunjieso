@@ -5,6 +5,7 @@
 
 #include "../xunjieso.h"
 #include "../工具/线程错误码.h"
+#include "../工具/线程类型.h"
 #include "../引擎/引擎对象.h"
 #include "实现_数据库_内部.h"
 
@@ -18,10 +19,18 @@ namespace 迅捷搜::接口::数据库内部 {
 // 用 RAII 而不是手写配对：读锁内会回调宿主（TraverseChildrenIds 的 callback）与做
 // 字符串/JSON 构造，抛异常时手写的 解读锁() 会在栈展开中漏掉 → 引擎读锁永久泄漏，
 // 此后所有写者永久阻塞。
+// 线程类型快速路径：搜索线程（搜索线程本体 / 搜索并行工作线程 / xjs_result_ParallelForEach
+// 的工作线程，统一 TLS=XJS_THREAD_SEARCH）运行时，其控制线程已全程持引擎读锁，只读访问
+// 不会与写者冲突；若仍每次 getter 都 加读锁/解读锁，多线程并行取列会全挤在读写锁的
+// 单互斥上（每行 1~5 次锁操作），并行反而比串行慢。故该线程类型下直接放行、不加锁。
 class 行读守卫 {
 public:
     explicit 行读守卫(xjs_engine* 引擎) : m_引擎(引擎) {
         if (m_引擎 == nullptr || 拦截遍历中(m_引擎)) {
+            return;
+        }
+        if (迅捷搜::工具::线程类型::取当前线程类型() == XJS_THREAD_SEARCH) {
+            m_外层已持读锁 = true;
             return;
         }
         m_已加锁 = m_引擎->锁.加读锁(0);  // 0 = 拿不到就返回，不等待
@@ -37,12 +46,13 @@ public:
     行读守卫(const 行读守卫&) = delete;
     行读守卫& operator=(const 行读守卫&) = delete;
 
-    // 门禁全过：引擎非空 + 不在遍历中 + 已持读锁
-    [[nodiscard]] explicit operator bool() const noexcept { return m_已加锁; }
+    // 门禁全过：引擎非空 + 不在遍历中 + 已持读锁（或外层搜索/并行回调已持读锁）
+    [[nodiscard]] explicit operator bool() const noexcept { return m_已加锁 || m_外层已持读锁; }
 
 private:
     xjs_engine* m_引擎 = nullptr;
     bool m_已加锁 = false;
+    bool m_外层已持读锁 = false;
 };
 
 }  // namespace 迅捷搜::接口::数据库内部

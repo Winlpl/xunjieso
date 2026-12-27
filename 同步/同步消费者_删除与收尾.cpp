@@ -3,6 +3,7 @@
 #include "同步消费者.h"
 #include "同步消费者内部.h"
 
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
@@ -113,6 +114,12 @@ bool 同步消费者::删除行(std::int32_t 目标ID, std::int32_t 大小父ID,
         // 旧源 ___同步删除（文件同步更新:1119-1168）：目录删除 = 子树全部 ID（含目录自身）；
         // 单文件删除走 数据库_删除文件，被删除的ID数组保持为空 → "被删除子ID数量":0。
         载荷->被删除子ID数量 = 是目录行 ? static_cast<std::int64_t>(被删除ID.size()) : 0;
+        // 精确子项 ID：小目录/单文件直接回传（含目录自身），大目录超过上限只给截断标记，
+        // 避免把几十万 ID 塞进同步线程回调 JSON；下游按目录路径前缀做子树失效。
+        constexpr std::size_t 回传上限 = 256;
+        const std::size_t 回传数 = std::min(被删除ID.size(), 回传上限);
+        载荷->被删除ID.assign(被删除ID.begin(), 被删除ID.begin() + 回传数);
+        载荷->被删除ID截断 = 被删除ID.size() > 回传上限;
     }
     return true;
 }
@@ -160,7 +167,7 @@ void 同步消费者::触发同步后(const 同步后载荷& 载荷) {
     // 旧源 开始读 (0, ...)：拿不到读锁即跳过本条通知（不等待、不阻塞）。
     // 用 RAII 守卫收锁：下面的 m_同步后通知 是宿主回调，抛异常时手写配对的 解读锁()
     // 会在栈展开中漏掉 → 引擎读锁永久泄漏，此后所有写者永久阻塞（全局死锁）。
-    读锁守卫 读守卫{m_引擎锁, 0};
+    读锁守卫 读守卫{m_引擎锁, 5};
     等读计时.reset();  // 守卫构造即完成加锁，等锁计时到此为止
     if (m_引擎锁 != nullptr && !读守卫.已加锁) {
         return;
@@ -170,12 +177,20 @@ void 同步消费者::触发同步后(const 同步后载荷& 载荷) {
     if (JSON.capacity() < 512) {
         JSON.reserve(512);  // 复用缓冲：逐事件只改内容，不再每条分配 300~500B 堆串
     }
-    JSON += "{\"变化类型\":";
+    const std::uint64_t 修订号 =
+        m_同步后修订号.fetch_add(1, std::memory_order_relaxed) + 1;
+    JSON += "{\"修订号\":";
+    追加整数(JSON, static_cast<std::int64_t>(修订号));
+    JSON += ",\"变化类型\":";
     追加整数(JSON, 载荷.类型);
     JSON += ",\"ID\":";
     追加整数(JSON, 载荷.ID);
     JSON += ",\"是否目录\":";
     JSON += 载荷.目录 ? "true" : "false";
+    if (载荷.目录 && (载荷.类型 == XJS_SYNC_CHANGE_DELETE ||
+                     载荷.类型 == XJS_SYNC_CHANGE_RENAME)) {
+        JSON += ",\"子树\":true";
+    }
     if (!载荷.路径.empty()) {
         JSON += ",\"路径\":";
         追加JSON字符串(JSON, 载荷.路径);
@@ -187,6 +202,17 @@ void 同步消费者::触发同步后(const 同步后载荷& 载荷) {
     if (载荷.类型 == XJS_SYNC_CHANGE_DELETE) {
         JSON += ",\"被删除子ID数量\":";
         追加整数(JSON, 载荷.被删除子ID数量);
+        if (!载荷.被删除ID.empty()) {
+            JSON += ",\"被删除ID\":[";
+            for (std::size_t i = 0; i < 载荷.被删除ID.size(); ++i) {
+                if (i != 0) JSON.push_back(',');
+                追加整数(JSON, 载荷.被删除ID[i]);
+            }
+            JSON.push_back(']');
+        }
+        if (载荷.被删除ID截断) {
+            JSON += ",\"被删除ID已截断\":true";
+        }
     }
     // 新值（磁盘属性）：仅属性获取成功且字段开启时输出；时间为 13 位毫秒时间戳
     if (载荷.属性获取成功) {

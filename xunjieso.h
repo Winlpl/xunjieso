@@ -622,10 +622,13 @@ XJS_API BOOL XJS_CALL xjs_SetCallback(
                             XJS_EVENT_SYNC_AFTER (16):
                                 typedef INT (*SyncAfterCallback)(void* userData, xjs_engine* engine, const char* json);
                                 // 触发线程(单线程): 文件同步线程, 引擎读锁内, 回调内禁止写库/等待锁, 返回值忽略
-                                // json: {"变化类型":XJS_SYNC_CHANGE_CREATE(新建)/XJS_SYNC_CHANGE_DELETE(删除)/XJS_SYNC_CHANGE_MODIFY(修改)/XJS_SYNC_CHANGE_RENAME(重命名),"ID":..,"路径":"..","是否目录":bool,
-                                //        "旧路径":".."(重命名),"被删除子ID数量":n(删除目录),
+                                // json: {"修订号":N,"变化类型":XJS_SYNC_CHANGE_CREATE(新建)/XJS_SYNC_CHANGE_DELETE(删除)/XJS_SYNC_CHANGE_MODIFY(修改)/XJS_SYNC_CHANGE_RENAME(重命名),"ID":..,"路径":"..","是否目录":bool,
+                                //        "旧路径":".."(重命名),"子树":true(目录删除/重命名：代表整棵子树),
+                                //        "被删除子ID数量":n(删除),"被删除ID":[..](删除，含目录自身/单文件自身，最多回传 256 条),
+                                //        "被删除ID已截断":true(目录子树超过 256 条时省略其余 ID，下游按路径前缀整棵子树失效),
                                 //        "大小前"/"大小后","修改时间前"/"修改时间后","创建时间前"/"创建时间后",
                                 //        "访问时间前"/"访问时间后","文件属性前"/"文件属性后"} (UTF-8)
+                                //        "修订号"逐条递增；宿主可据此发现漏通知（跳号 = 有变化未送达，按整代失效处理）
                                 //        仅包含已开启的数据库字段; 时间为13位毫秒时间戳(自1970-01-01); 修改时"前"为同步前数据库旧值,"后"为磁盘新值
                             XJS_EVENT_SYNC_PARTITION_REMOVED (17):
                                 typedef INT (*SyncPartitionRemovedCallback)(void* userData, xjs_engine* engine, const char* driveLetter);
@@ -1127,6 +1130,13 @@ XJS_API int XJS_CALL xjs_db_GetDriveRootId(xjs_engine* engine, int fileId);
 // 条目字段: 盘符("C:") + 盘类型(整数); 盘符表登记的盘(USN监视中的固定盘)额外带 USN会话/USN编号, 未登记的物理盘(U盘等)只有前两个字段
 // 返回UTF-8文本指针, 例如: [{"盘符":"C:","盘类型":3,"USN会话":134099682460551943,"USN编号":0},{"盘符":"F:","盘类型":2}]
 XJS_API const char* XJS_CALL xjs_db_GetDrivesJson(xjs_engine* engine, int driveType);
+
+// 获取根目录遍历指纹: 卷根接受 "C:"/"C:\\"/"c:" 或 POSIX "/", 也接受已扫描的文件夹根; 路径规范化后查表.
+// 每次 ScanPath 遍历/重扫该根后指纹更新为新 GUID(带连字符 36 位小写 UUID); 全量重建未扫的根旧指纹清除.
+// 日常 USN 增量同步与监听丢事件对账不改指纹; 指纹随数据库 Save/Load 持久化, xjs_db_Clear 清空.
+// 返回: 36 位 GUID 字符串(无需释放, 指针指向当前线程缓冲); 未遍历过/旧库尚无指纹返回 "", 不置错误码;
+//       engine/rootPath 为空或 rootPath 非法返回 "" 并置 XJS_ERROR_INVALID_ARG. 遍历中也可读取(只取附加数据锁).
+XJS_API const char* XJS_CALL xjs_db_GetRootFingerprint(xjs_engine* engine, const char* rootPath);
 
 // 判断文件ID是否存在断层 (沿父链向上查找, 遇到无效ID/空槽视为断层)
 // 返回 TRUE=有断层, FALSE=正常
@@ -1812,6 +1822,42 @@ XJS_API int XJS_CALL xjs_result_CopyFileIdsByRange(
     int startIndex,     // 从第几个开始取 (比如下拉框滚到第 500 条，就传 500)
     int* buffer,        // 接收数据的缓冲区 (只需要分配 50 * 4 = 200 字节即可)
     int bufferCount     // 要读取多少个，就写多少个
+);
+
+// 搜索结果并行行回调 (xjs_result_ParallelForEach 的 callback 参数)
+// 触发线程: 引擎并行工作线程 (由 threadCount 决定的多个物理线程并发调用, 不切换回调用线程);
+//   回调内可调用只读导出 (xjs_db_Get* / xjs_result_Get* / xjs_result_CopyFileIdsByRange 等),
+//   禁止写库/改搜索结果/改引擎状态/加解锁/销毁引擎或结果/嵌套调用 xjs_result_ParallelForEach.
+// 参数: engine/result 为原样回传的引擎与结果对象; index=结果行号(0 起); fileId=该行文件ID;
+//       userData=调用 xjs_result_ParallelForEach 时传入的回调参数.
+// 返回值: 0 = 继续; 非 0 = 请求提前停止 (其余工作线程在各自下一行检查点退出).
+// 注意: index 顺序不保证 (多线程并行处理); 需要按行写输出时请用 index 定位到各自槽位.
+typedef int (XJS_CALL* xjs_result_ParallelRowCallback)(
+    xjs_engine* engine, xjs_result* result, int index, int fileId, void* userData);
+
+// 对已有搜索结果按范围逐行并行触发回调 (通用并行遍历/聚合原语; 结果须已完成搜索).
+// 参数:
+//   engine: 引擎对象 (必须与 result 所属引擎一致, 可传 xjs_result_GetXjsEngine(result))
+//   result: 搜索结果对象
+//   threadCount: 工作线程数; <=0 自动取 CPU 硬件并发数; 内部钳制到 [1, 64]
+//   callback: 每行回调 (见 xjs_result_ParallelRowCallback)
+//   userData: 原样回传给回调
+//   startIndex: 起始结果行号 (0 起, 与 xjs_result_GetFileId 的行号一致)
+//   rowCount: 要处理的行数; 0 = 从 startIndex 到结果末尾; <0 视为参数错误
+// 返回: 实际调用回调的次数 (提前停止时含仍在并发内的少量已进入行).
+//       参数错误或命中门禁时返回 0 并写线程错误码 (xjs_GetLastError 可查);
+//       空结果或 startIndex 超出结果末尾正常返回 0, 不写错误码 (沿用 ABI 成功不清零错误码约定).
+// 执行: 复用引擎常驻搜索线程池 (并发回调数不超过钳制后的 threadCount), 不每次新建/销毁临时线程池.
+// 门禁: 引擎内部线程/持有引擎读或写锁/正在遍历或加载/结果正在搜索 时拒绝调用 (置错误码); 调用期间禁止销毁或修改 result/engine.
+// 线程数=1 或本范围行数很小时仍走同一语义 (不保证性能); 多线程不改变 engine/result 内部状态.
+XJS_API int XJS_CALL xjs_result_ParallelForEach(
+    xjs_engine* engine,
+    xjs_result* result,
+    int threadCount,
+    xjs_result_ParallelRowCallback callback,
+    void* userData,
+    int startIndex,
+    int rowCount
 );
 
 // 搜索结果排序: 立即重排内部排序数组, 但当前结果不变, 也不触发任何事件, 需重新搜索后才按新顺序返回结果

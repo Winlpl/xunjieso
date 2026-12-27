@@ -21,6 +21,7 @@
 #include "../工具/时间戳.h"
 #include "../引擎/引擎对象.h"
 #include "../引擎/别名维护.h"
+#include "../引擎/根指纹记录.h"
 #include "实现_数据库_内部.h"
 
 namespace 迅捷搜::接口::数据库内部 {
@@ -401,6 +402,18 @@ bool 扫描路径_执行(xjs_engine* engine, const std::vector<std::filesystem::
         std::lock_guard<std::mutex> 锁(engine->附加数据锁);
         engine->附加数据.置文本("索引来源", 来源);
         engine->附加数据.置整数("索引管理员", 索引管理员 ? 1 : 0);
+    }
+    // 根目录遍历指纹：本次 ScanPath 涉及的每个根重新生成 GUID（全量重建先清旧指纹表）。
+    // 仍在写锁内收口：各根旧子树已删并按本次快照重建，外部缓存凭此作废旧代数据；
+    // 扫描中止/部分失败的根其旧子树同样已删，换指纹同样正确。USN 增量同步与监听溢出对账不改指纹。
+    {
+        std::vector<std::string> 本次指纹根键;
+        本次指纹根键.reserve(根列表.size());
+        for (const auto& 根 : 根列表) {
+            本次指纹根键.push_back(
+                迅捷搜::引擎::根指纹规范键(路径转UTF8(根.lexically_normal())));
+        }
+        迅捷搜::引擎::根指纹_遍历重写(engine, 本次指纹根键, 清空原有数据);
     }
     engine->数据库状态 = XJS_DB_STATE_IDLE;
     // 同步消费者/路径查询依赖根ID表+子链；扫描结束后若仍为空，API 新建事件

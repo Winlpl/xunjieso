@@ -286,6 +286,14 @@ public:
         if (行 == nullptr) return 0;
         return static_cast<std::int32_t>(读有符号字段值(行, m_父偏移, m_父长度));
     }
+    // 有效性 + 字段一次读齐的导出热路径：导出层无法直接读私有偏移，借这两个方法
+    // 把「无效 ID 哨兵」和「缓存偏移直读」合并成单次行寻址（原先 行有效 + 读字段(名)）。
+    XJS_FORCEINLINE bool 取父索引有效(std::int32_t ID, std::int32_t &值) const noexcept {
+        const std::uint8_t* 行 = 取有效行地址(ID);
+        if (行 == nullptr) return false;
+        值 = static_cast<std::int32_t>(读有符号字段值(行, m_父偏移, m_父长度));
+        return true;
+    }
     // 目录树遍历热路径：一次取有效行地址，同时返回父索引与是否目录（原先三处访问
     // 各自取地址+查空行哨兵，2M 节点子树白做两遍相同的行定位与哨兵判定）。无效行返回 false。
     XJS_FORCEINLINE bool 取遍历行信息(std::int32_t ID, std::int32_t &父索引, bool &是目录) const noexcept {
@@ -330,6 +338,12 @@ public:
         写窄字段值(行, m_文件评分偏移, m_文件评分长度, 值);
     }
     std::int64_t 取文件大小(std::int32_t ID) const noexcept;
+    XJS_FORCEINLINE bool 取文件大小有效(std::int32_t ID, std::int64_t &值) const noexcept {
+        const std::uint8_t* 行 = 取有效行地址(ID);
+        if (行 == nullptr) return false;
+        值 = m_有文件大小 ? 读有符号字段值(行, m_文件大小偏移, m_文件大小长度) : 0;
+        return true;
+    }
     void 置文件大小(std::int32_t ID, std::int64_t 值) noexcept;
     std::int64_t 取修改时间(std::int32_t ID) const noexcept;
     std::int64_t 取创建时间(std::int32_t ID) const noexcept;

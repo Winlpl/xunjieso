@@ -119,6 +119,7 @@ inline constexpr const char* 导出名单[] = {
     "xjs_db_GetDriveLetter",
     "xjs_db_GetDriveRootId",
     "xjs_db_GetDrivesJson",
+    "xjs_db_GetRootFingerprint",
     "xjs_db_IsFileIdBroken",
     "xjs_db_GetDatabaseVersion",
     "xjs_sync_AddPath",
@@ -199,6 +200,7 @@ inline constexpr const char* 导出名单[] = {
     "xjs_result_GetFileIdIndex",
     "xjs_result_CopyAllFileId",
     "xjs_result_CopyFileIdsByRange",
+    "xjs_result_ParallelForEach",
     "xjs_result_SetSortField",
     "xjs_result_GetSortField",
     "xjs_result_GetSortway",
@@ -277,5 +279,5 @@ inline constexpr const char* 导出名单[] = {
     "xjs_result_GetSQLErrorLength",
     "xjs_result_GetSQLJson",
 };
-inline constexpr int 导出名单数量 = 272;
+inline constexpr int 导出名单数量 = 274;
 }  // namespace 迅捷搜测试

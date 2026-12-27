@@ -5,6 +5,7 @@
 #include "../结果/结果对象.h"
 #include "../结果/结果对象.h"
 #include "../引擎/引擎对象.h"
+#include "../引擎/根指纹记录.h"
 #include "../匹配/匹配掩码.h"
 #include "../结果/排序类型.h"
 #include "../存储/文件属性压缩.h"
@@ -2155,6 +2156,258 @@ int main() {
         断言(甲名次 >= 0 && 乙名次 >= 0 && 甲名次 < 乙名次,
              "路径加分 +5 / 后缀 -2 重排后 a.txt 名次压过 b.log");
         xjs_result_Destroy(增强结果);
+
+        // xjs_result_ParallelForEach：范围/全量并行逐行回调、只读导出并发读、提前停止、门禁与参数错误码。
+        {
+            struct 行回调上下文 {
+                int 起始 = 0;
+                int 行数 = 0;
+                std::vector<int> 每行次数;
+                std::vector<int> 槽位ID;
+                std::vector<long long> 槽位大小;
+                std::atomic<int> 回调GetFileId一致{1};
+                int 提前停止相对位 = -1;
+            };
+            auto 普通回调 = [](xjs_engine* 引擎, xjs_result* 结果, int 行号, int 文件ID,
+                               void* 用户) -> int {
+                auto* c = static_cast<行回调上下文*>(用户);
+                const int 槽 = 行号 - c->起始;
+                if (槽 < 0 || 槽 >= c->行数) return 0;
+                // 每个行号槽位按契约只对应一个回调线程，并发写各自独立内存位置安全。
+                c->每行次数[size_t(槽)] += 1;
+                c->槽位ID[size_t(槽)] = 文件ID;
+                c->槽位大小[size_t(槽)] = static_cast<long long>(xjs_db_GetFileSize(引擎, 文件ID));
+                if (xjs_result_GetFileId(结果, 行号) != 文件ID) {
+                    c->回调GetFileId一致.store(0, std::memory_order_relaxed);
+                }
+                if (c->提前停止相对位 >= 0 && 槽 == c->提前停止相对位) return 1;
+                return 0;
+            };
+            auto 跑范围并核对 = [&](xjs_result* 结果, int 起始, int 请求行数, int 预期行数,
+                                    int 线程数, int 提前停止位, bool 校验数值, const char* 标签) {
+                行回调上下文 c;
+                c.起始 = 起始;
+                const int 容量 = 请求行数 > 预期行数 ? 请求行数 : 预期行数;
+                c.行数 = 容量 > 1 ? 容量 : 1;
+                c.每行次数.assign(static_cast<size_t>(c.行数), 0);
+                c.槽位ID.assign(static_cast<size_t>(c.行数), -2);
+                c.槽位大小.assign(static_cast<size_t>(c.行数), -2);
+                c.提前停止相对位 = 提前停止位;
+                const int 实返 = xjs_result_ParallelForEach(扫描引擎, 结果, 线程数, 普通回调, &c,
+                                                            起始, 请求行数);
+                bool 对 = 实返 == 预期行数 && 提前停止位 < 0 &&
+                          c.回调GetFileId一致.load(std::memory_order_relaxed) == 1;
+                if (提前停止位 >= 0) {
+                    // 单线程提前停止：只触发前 提前停止位+1 行。
+                    对 = 实返 == 提前停止位 + 1;
+                    for (int j = 0; j < 提前停止位 + 1 && 对; ++j) {
+                        对 = c.每行次数[size_t(j)] == 1;
+                    }
+                    对 = 对 && c.每行次数[size_t(提前停止位 + 1)] == 0;
+                } else {
+                    for (int j = 0; j < c.行数 && 对; ++j) {
+                        const int 次数 = c.每行次数[size_t(j)];
+                        if (j < 预期行数) {
+                            const int 期望ID = xjs_result_GetFileId(结果, 起始 + j);
+                            对 = 次数 == 1 && c.槽位ID[size_t(j)] == 期望ID;
+                            if (校验数值) {
+                                对 = 对 && c.槽位大小[size_t(j)] ==
+                                              static_cast<long long>(xjs_db_GetFileSize(扫描引擎, 期望ID));
+                            }
+                        } else {
+                            对 = 次数 == 0;
+                        }
+                    }
+                }
+                std::string 说明 = std::string("ParallelForEach ") + 标签;
+                断言(对, 说明.c_str());
+            };
+            auto 等待完成 = [](xjs_result* 结果, int 指纹) {
+                for (int 等待 = 0; 等待 < 2000 && !xjs_result_IsCompleted(结果, 指纹); ++等待) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                return xjs_result_IsCompleted(结果, 指纹) == TRUE;
+            };
+
+            // 0) 先准备直读默认结果（空词显示全部），同时取其真实 fileId 构造 >=2048 行的非直读夹具
+            xjs_result* 直读结果 = xjs_result_Create(扫描引擎);
+            断言(xjs_result_SetSearchSettings(直读结果, "{\"搜索词为空时显示所有文件\":true}") == TRUE,
+                 "ParallelForEach 直读结果设置");
+            const int d指纹 = xjs_result_Query(直读结果, "", 0, nullptr, FALSE);
+            断言(等待完成(直读结果, d指纹) && 直读结果->对象.结果直读默认 == true &&
+                     xjs_result_GetCount(直读结果) >= 1,
+                 "ParallelForEach 直读默认夹具就绪且 结果直读默认=真");
+            const int 直读行 = xjs_result_GetCount(直读结果);
+            std::vector<int> 库内ID(static_cast<size_t>(直读行));
+            for (int j = 0; j < 直读行; ++j) 库内ID[size_t(j)] = xjs_result_GetFileId(直读结果, j);
+
+            // 1) 非直读（自有 m_数组）5000 行夹具：行数 > 2048 才会走 TBB 多工作线程分支
+            xjs_result* 并行结果 = xjs_result_Create(扫描引擎);
+            std::vector<std::int32_t> 夹具ID(5000);
+            for (int i = 0; i < 5000; ++i) 夹具ID[size_t(i)] = 库内ID[size_t(i) % 库内ID.size()];
+            迅捷搜::SQL::SQL输出列表 空SQL;
+            并行结果->对象.事件_搜索完成(夹具ID, 并行结果->对象.m_用户输入.取本次搜索指纹(), 空SQL);
+            断言(并行结果->对象.结果直读默认 == false && xjs_result_GetCount(并行结果) == 5000,
+                 "ParallelForEach 非直读 5000 行夹具就绪（强制多线程分支）");
+            const int 总行 = xjs_result_GetCount(并行结果);
+            跑范围并核对(并行结果, 0, 0, 总行, 4, -1, true, "非直读全量多线程(rowCount=0)");
+            跑范围并核对(并行结果, 1, 2, 2, 3, -1, true, "非直读范围[startIndex=1,rowCount=2)");
+            跑范围并核对(并行结果, 0, 总行, 总行, 1, -1, true, "非直读单线程全量");
+            跑范围并核对(并行结果, 总行 - 1, 100000, 1, 4, -1, true, "rowCount 超末尾自动截断");
+            跑范围并核对(并行结果, 0, 3, 3, -5, -1, true, "threadCount<=0 自动取并发线程数");
+            跑范围并核对(并行结果, 总行, 5, 0, 2, -1, false, "startIndex>=末尾返回0且不进入回调");
+            跑范围并核对(并行结果, 0, 总行, 0, 1, 0, false, "单线程首行提前停止返回1");
+
+            // 参数错误码
+            行回调上下文 参数ctx;
+            参数ctx.起始 = 0; 参数ctx.行数 = 1;
+            参数ctx.每行次数.assign(1, 0); 参数ctx.槽位ID.assign(1, -2); 参数ctx.槽位大小.assign(1, -2);
+            xjs_ClearLastError(扫描引擎);
+            断言(xjs_result_ParallelForEach(nullptr, 并行结果, 1, 普通回调, &参数ctx, 0, 1) == 0 &&
+                     xjs_GetLastError(扫描引擎) == XJS_ERROR_INVALID_ARG,
+                 "ParallelForEach engine=null 返回0并置 INVALID_ARG");
+            xjs_ClearLastError(扫描引擎);
+            断言(xjs_result_ParallelForEach(扫描引擎, 并行结果, 1, nullptr, &参数ctx, 0, 1) == 0 &&
+                     xjs_GetLastError(扫描引擎) == XJS_ERROR_INVALID_ARG,
+                 "ParallelForEach callback=null 返回0并置 INVALID_ARG");
+            xjs_ClearLastError(扫描引擎);
+            断言(xjs_result_ParallelForEach(扫描引擎, 并行结果, 1, 普通回调, &参数ctx, -1, 1) == 0 &&
+                     xjs_GetLastError(扫描引擎) == XJS_ERROR_INVALID_ARG,
+                 "ParallelForEach startIndex<0 返回0并置 INVALID_ARG");
+            xjs_ClearLastError(扫描引擎);
+            断言(xjs_result_ParallelForEach(扫描引擎, 并行结果, 1, 普通回调, &参数ctx, 0, -1) == 0 &&
+                     xjs_GetLastError(扫描引擎) == XJS_ERROR_INVALID_ARG,
+                 "ParallelForEach rowCount<0 返回0并置 INVALID_ARG");
+
+            // 门禁：持引擎读锁的外部线程调用 → 拒绝 THREAD_FORBIDDEN；回调内嵌套调用 → 拒绝 THREAD_FORBIDDEN。
+            xjs_ClearLastError(扫描引擎);
+            const BOOL 加锁成 = xjs_Lock(扫描引擎, TRUE);
+            const int 持锁返回 = 加锁成 ? xjs_result_ParallelForEach(扫描引擎, 并行结果, 2, 普通回调, &参数ctx, 0, 1) : -1;
+            const int 持锁错误 = xjs_GetLastError(扫描引擎);
+            if (加锁成) xjs_Unlock(扫描引擎, TRUE);
+            断言(加锁成 && 持锁返回 == 0 && 持锁错误 == XJS_ERROR_THREAD_FORBIDDEN,
+                 "ParallelForEach 调用线程持引擎读锁时拒绝并置 THREAD_FORBIDDEN");
+
+            auto 嵌套测试回调 = [](xjs_engine* 引擎, xjs_result* 结果, int, int, void* 用户) -> int {
+                auto* 数据 = static_cast<std::pair<int, int>*>(用户);
+                xjs_ClearLastError(引擎);
+                const int r = xjs_result_ParallelForEach(
+                    引擎, 结果, 1, [](xjs_engine*, xjs_result*, int, int, void*) -> int { return 0; },
+                    nullptr, 0, 1);
+                数据->second = xjs_GetLastError(引擎);
+                数据->first = r;
+                return 1;
+            };
+            std::pair<int, int> 嵌套结果{-1, 0};
+            const int 外层返 = xjs_result_ParallelForEach(扫描引擎, 并行结果, 2, 嵌套测试回调, &嵌套结果, 0, 1);
+            断言(外层返 == 1 && 嵌套结果.first == 0 && 嵌套结果.second == XJS_ERROR_THREAD_FORBIDDEN,
+                 "ParallelForEach 回调内(XJS_THREAD_SEARCH)嵌套调用被拒绝并置 THREAD_FORBIDDEN");
+
+            // 2) 直读默认视图补充并行范围
+            跑范围并核对(直读结果, 0, 0, 直读行, 4, -1, true, "直读默认视图全量");
+            跑范围并核对(直读结果, 1, 2, 2, 2, -1, true, "直读默认视图子范围并行");
+
+            // 3) 空结果：正常返回 0 且不写错误码
+            xjs_result* 空结果 = xjs_result_Create(扫描引擎);
+            const int e指纹 = xjs_result_Query(空结果, "__no_such_file_zzz__.qqq", 0, nullptr, FALSE);
+            断言(等待完成(空结果, e指纹) && xjs_result_GetCount(空结果) == 0, "ParallelForEach 空结果夹具为0");
+            xjs_ClearLastError(扫描引擎);
+            断言(xjs_result_ParallelForEach(扫描引擎, 空结果, 4, 普通回调, nullptr, 0, 0) == 0 &&
+                     xjs_GetLastError(扫描引擎) == XJS_ERROR_OK,
+                 "ParallelForEach 空结果返回0且不写错误码");
+            xjs_result_Destroy(空结果);
+            xjs_result_Destroy(直读结果);
+            xjs_result_Destroy(并行结果);
+        }
+
+        // 根目录遍历指纹：xjs_db_GetRootFingerprint 规范化读取、ScanPath 换 GUID、增量互不干扰、
+        // Save/Load 持久化与 xjs_db_Clear 清空。卷根与文件夹根共用扫描执行同一收口，这里用轻量文件夹根验证。
+        {
+            using 迅捷搜::引擎::根指纹规范键;
+            if (迅捷搜::平台::平台有盘符()) {
+                断言(根指纹规范键("c:") == "C:" && 根指纹规范键("c:/") == "C:" &&
+                         根指纹规范键("C:\\") == "C:" && 根指纹规范键("d:\\Folder\\") == "D:\\Folder",
+                     "根指纹规范键 Windows 盘符大写与卷根去尾斜杠");
+            } else {
+                断言(根指纹规范键("/") == "/" && 根指纹规范键("/tmp/fp/") == "/tmp/fp",
+                     "根指纹规范键 POSIX 根与去尾斜杠");
+            }
+
+            const auto 根A = std::filesystem::temp_directory_path() / "xjs_fp_fixture_a";
+            const auto 根B = std::filesystem::temp_directory_path() / "xjs_fp_fixture_b";
+            std::error_code 清理错;
+            std::filesystem::remove_all(根A, 清理错);
+            std::filesystem::remove_all(根B, 清理错);
+            std::filesystem::create_directories(根A / "sub_fp", 清理错);
+            std::filesystem::create_directories(根B, 清理错);
+            std::ofstream(根A / "a.txt") << "alpha";
+            std::ofstream(根B / "b.txt") << "beta";
+            const auto 转JSON = [](const std::filesystem::path& p) {
+                std::string 转义;
+                for (const char c : p.string()) {
+                    if (c == '\\' || c == '"') 转义.push_back('\\');
+                    转义.push_back(c);
+                }
+                return std::string("[\"") + 转义 + "\"]";
+            };
+            const std::string A文本 = 根A.string();
+            const std::string B文本 = 根B.string();
+
+            xjs_engine* 指纹引擎 = xjs_Create();
+            xjs_ClearLastError(指纹引擎);
+            断言(std::strlen(xjs_db_GetRootFingerprint(指纹引擎, A文本.c_str())) == 0 &&
+                     xjs_GetLastError(指纹引擎) == XJS_ERROR_OK,
+                 "未遍历根指纹返回空串且不置错误码");
+            xjs_ClearLastError(指纹引擎);
+            断言(xjs_db_GetRootFingerprint(nullptr, A文本.c_str())[0] == '\0' &&
+                     xjs_db_GetRootFingerprint(指纹引擎, nullptr)[0] == '\0' &&
+                     xjs_GetLastError(指纹引擎) == XJS_ERROR_INVALID_ARG,
+                 "GetRootFingerprint 空引擎/空路径参数拒绝并置 INVALID_ARG");
+            xjs_ClearLastError(指纹引擎);
+
+            断言(xjs_db_ScanPath(指纹引擎, 转JSON(根A).c_str(), FALSE) == TRUE, "指纹夹具扫描根A");
+            const std::string 指纹A1 = xjs_db_GetRootFingerprint(指纹引擎, A文本.c_str());
+            断言(指纹A1.size() == 36 &&
+                     xjs_db_GetRootFingerprint(指纹引擎, (A文本 + "/").c_str()) == 指纹A1,
+                 "遍历后根A生成 36 位 GUID 且尾斜杠变体同键命中");
+            断言(std::string(xjs_db_GetRootFingerprint(指纹引擎, B文本.c_str())).empty(),
+                 "未扫描的根B无指纹");
+
+            std::ofstream(根A / "a2.txt") << "gamma";
+            断言(xjs_db_ScanPath(指纹引擎, 转JSON(根A).c_str(), FALSE) == TRUE, "增量重扫根A");
+            const std::string 指纹A2 = xjs_db_GetRootFingerprint(指纹引擎, A文本.c_str());
+            断言(!指纹A2.empty() && 指纹A2 != 指纹A1, "增量重扫根A后指纹变更");
+
+            断言(xjs_db_ScanPath(指纹引擎, 转JSON(根B).c_str(), FALSE) == TRUE, "补扫根B");
+            const std::string 指纹B1 = xjs_db_GetRootFingerprint(指纹引擎, B文本.c_str());
+            std::ofstream(根A / "a3.txt") << "delta";
+            断言(!指纹B1.empty() &&
+                     xjs_db_ScanPath(指纹引擎, 转JSON(根A).c_str(), FALSE) == TRUE,
+                 "重扫根A前根B指纹就绪");
+            const std::string 指纹A3 = xjs_db_GetRootFingerprint(指纹引擎, A文本.c_str());
+            断言(!指纹A3.empty() && 指纹A3 != 指纹A2 &&
+                     xjs_db_GetRootFingerprint(指纹引擎, B文本.c_str()) == 指纹B1,
+                 "重扫根A只换根A指纹，根B指纹保持不变");
+
+            const auto 指纹库文件 = std::filesystem::temp_directory_path() / "xjs_fp_fixture.dat";
+            std::filesystem::remove(指纹库文件, 清理错);
+            xjs_engine* 载指纹引擎 = xjs_Create();
+            const BOOL 指纹存成 = xjs_db_Save(指纹引擎, 指纹库文件.string().c_str());
+            const int 指纹载码 = 指纹存成 ? xjs_db_Load(载指纹引擎, 指纹库文件.string().c_str(), FALSE) : -1;
+            断言(指纹存成 == TRUE && 指纹载码 == XJS_LOAD_OK &&
+                     xjs_db_GetRootFingerprint(载指纹引擎, A文本.c_str()) == 指纹A3 &&
+                     xjs_db_GetRootFingerprint(载指纹引擎, (B文本 + "/").c_str()) == 指纹B1,
+                 "根指纹随 Save/Load 落盘恢复且键规范化一致");
+            断言(xjs_db_Clear(载指纹引擎) == TRUE &&
+                     std::string(xjs_db_GetRootFingerprint(载指纹引擎, A文本.c_str())).empty(),
+                 "xjs_db_Clear 同时清空根目录指纹");
+            xjs_Destroy(载指纹引擎);
+            std::filesystem::remove(指纹库文件, 清理错);
+
+            xjs_Destroy(指纹引擎);
+            std::filesystem::remove_all(根A, 清理错);
+            std::filesystem::remove_all(根B, 清理错);
+        }
 
         // 8-A XJS_RESULT_EVENT_WAIT：waitComplete 真时调用线程触发等待回调；返回 CONTINUE 等搜索完成。
         {

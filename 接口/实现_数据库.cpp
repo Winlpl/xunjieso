@@ -141,22 +141,23 @@ XJS_API int XJS_CALL xjs_db_GetFileCountEX(xjs_engine* engine) {
 // 旧源 API:2152-2195：目录判定（ID 必须有效）。
 XJS_API BOOL XJS_CALL xjs_db_IsDir(xjs_engine* engine, int fileId) {
     行读守卫 守卫(engine);
-    if (!守卫) {
+    if (!守卫 || engine->数据库 == nullptr) {
         return FALSE;
     }
-    const bool 目录 = 行有效(engine, fileId) && engine->数据库->取文件类型(fileId) == 255;
-    return 目录 ? TRUE : FALSE;
+    return engine->数据库->是否目录(fileId) ? TRUE : FALSE;
 }
 
 // 旧源 API:2504-2535：无效 ID 返回 -1，字段不存在返回 0。
 XJS_API long long XJS_CALL xjs_db_GetFileSize(xjs_engine* engine, int fileId) {
     行读守卫 守卫(engine);
-    if (!守卫) {
+    if (!守卫 || engine->数据库 == nullptr) {
         return -1;
     }
-    return 行有效(engine, fileId)
-               ? static_cast<long long>(读行字段(engine, fileId, 迅捷搜::存储::字段_文件大小))
-               : -1;
+    std::int64_t 值 = 0;
+    if (!engine->数据库->取文件大小有效(fileId, 值)) {
+        return -1;
+    }
+    return static_cast<long long>(值);
 }
 
 // 旧源 API 时间三连：无效 ID/字段未开启返回 0。
@@ -206,12 +207,10 @@ XJS_API int XJS_CALL xjs_db_GetFileAttributes(xjs_engine* engine, int fileId) {
 
 XJS_API unsigned char XJS_CALL xjs_db_GetFileType(xjs_engine* engine, int fileId) {
     行读守卫 守卫(engine);
-    if (!守卫) {
+    if (!守卫 || engine->数据库 == nullptr) {
         return 0;
     }
-    return 行有效(engine, fileId)
-               ? static_cast<unsigned char>(读行字段(engine, fileId, 迅捷搜::存储::字段_文件类型))
-               : 0;
+    return static_cast<unsigned char>(engine->数据库->取文件类型(fileId));
 }
 
 XJS_API uint64_t XJS_CALL xjs_db_GetFileNumber(xjs_engine* engine, int fileId) {
@@ -226,12 +225,14 @@ XJS_API uint64_t XJS_CALL xjs_db_GetFileNumber(xjs_engine* engine, int fileId) {
 
 XJS_API int XJS_CALL xjs_db_GetParentDirectoryId(xjs_engine* engine, int fileId) {
     行读守卫 守卫(engine);
-    if (!守卫) {
+    if (!守卫 || engine->数据库 == nullptr) {
         return -1;
     }
-    return 行有效(engine, fileId)
-               ? static_cast<int>(读行字段(engine, fileId, 迅捷搜::存储::字段_父索引))
-               : -1;
+    std::int32_t 值 = -1;
+    if (!engine->数据库->取父索引有效(fileId, 值)) {
+        return -1;
+    }
+    return static_cast<int>(值);
 }
 
 XJS_API int XJS_CALL xjs_db_GetParentDirectoryIds(xjs_engine* engine, const int* fileIds,
@@ -255,25 +256,11 @@ XJS_API int XJS_CALL xjs_db_GetParentDirectoryIds(xjs_engine* engine, const int*
 
 XJS_API short XJS_CALL xjs_db_GetRating(xjs_engine* engine, int fileId) {
     行读守卫 守卫(engine);
-    if (!守卫) {
+    if (!守卫 || engine->数据库 == nullptr) {
         return 0;
     }
-    return 行有效(engine, fileId)
-               ? static_cast<short>(读行字段(engine, fileId, 迅捷搜::存储::字段_文件评分))
-               : 0;
+    return static_cast<short>(engine->数据库->取文件评分(fileId));
 }
-
-namespace {
-
-std::string 取扩展名(std::string_view 名) {
-    const std::size_t 点 = 名.rfind('.');
-    if (点 == std::string_view::npos || 点 == 0 || 点 + 1 >= 名.size()) {
-        return {};
-    }
-    return std::string(名.substr(点 + 1));
-}
-
-}  // namespace
 
 // 旧源 API:2746-2792：取文件名（TLS 拷贝，名字池裸指针不外泄）。
 XJS_API const char* XJS_CALL xjs_db_GetName(xjs_engine* engine, int fileId) {
@@ -333,14 +320,19 @@ XJS_API const char* XJS_CALL xjs_db_GetPath(xjs_engine* engine, int fileId) {
 // 旧源 API:2314-2342 / 数据库:6895-6930：目录无扩展名；返回最后一个点之后（不含点）。
 XJS_API const char* XJS_CALL xjs_db_GetFileExt(xjs_engine* engine, int fileId) {
     行读守卫 守卫(engine);
-    if (!守卫) {
+    if (!守卫 || engine->数据库 == nullptr) {
         return 空文本;
     }
-    std::string 扩展名;
-    if (行有效(engine, fileId) && !是目录行(engine, fileId)) {
-        扩展名 = 取扩展名(取行名(engine, fileId));
+    if (engine->数据库->取文件类型(fileId) == 255) {
+        return 空文本;
     }
-    return 置文本(扩展名);
+    const std::string_view 名 = 取行名(engine, fileId);
+    const std::size_t 点 = 名.rfind('.');
+    if (点 == std::string_view::npos || 点 == 0 || 点 + 1 >= 名.size()) {
+        return 空文本;
+    }
+    /* 直接从文件名池切片写入 TLS 槽，不再构造临时 std::string。 */
+    return 置文本(名.substr(点 + 1));
 }
 
 // 旧源 API:2193-2230：目录/未知类型走筛选器类型名称表。

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 #include "同步队列.h"
 #include "同步更新器.h"
@@ -187,6 +188,10 @@ private:
         bool 目录 = false;
         std::string 旧路径;                // 仅重命名输出
         std::int64_t 被删除子ID数量 = 0;   // 仅删除输出（单文件删除 = 0）
+        // 仅删除输出：被删子树 ID（含目录自身，单文件 = 自身 1 条）。只回传前若干条，
+        // 超过上限时置 截断=true，下游按 路径前缀 整棵子树失效。
+        std::vector<std::int32_t> 被删除ID;
+        bool 被删除ID截断 = false;
         bool 属性获取成功 = false;         // 假 = 不输出"后"字段（旧源 m_查询文件属性=假 同口径）
         std::int64_t 大小后 = 0;
         std::int64_t 修改时间后 = 0;       // 1601 起秒（JSON 时转 13 位毫秒）
@@ -284,6 +289,9 @@ private:
     }
     // 同步后 JSON 复用缓冲：逐事件只改内容不重新分配（路径转义直接 append，免临时串）。
     std::string m_同步后JSON;
+    // 同步后通知修订号：每次组装/触发 SYNC_AFTER JSON 自增，写入 "修订号"。
+    // 宿主据此发现漏通知（读锁竞争跳过等），跳号时整代失效重拉。
+    std::atomic<std::uint64_t> m_同步后修订号{0};
     // 旧源 文件属性查询类：USN 事件按 FRN 直查属性；空=单测/无查询路径。
     迅捷搜::平台::文件属性查询* m_属性查询 = nullptr;
     std::function<bool(char, std::uint64_t, 迅捷搜::平台::基础文件信息&)> m_属性查询桩;

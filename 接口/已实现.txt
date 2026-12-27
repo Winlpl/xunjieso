@@ -270,3 +270,5 @@ xjs_result_GetSQLBoolValue
 xjs_result_GetSQLDoubleValue
 xjs_SetValue
 xjs_GetValue
+xjs_result_ParallelForEach
+xjs_db_GetRootFingerprint
