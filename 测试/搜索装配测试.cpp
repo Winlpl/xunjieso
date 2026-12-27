@@ -1968,6 +1968,147 @@ int main() {
                      "全库窄化 ID IN 不返回空槽哨兵行");
             }
         }
+        {
+            // SQL LIKE 兼容通配内核的 * / ?：未转义的 *、? 是通配符，不是字面路径字符。
+            // 若把 `C:\Users\*\` 形态里的 * 当字面量解析到名为 "*" 的文件，窄化会只剩该行，
+            // 丢掉其余匹配 `*`/`?` 的兄弟行（POSIX 实际文件名可含 *、?，Windows 合成库也可复现）。
+            存储::字段表 表;
+            表.添加("文件名索引", 存储::字段数据类型::整数, 4);
+            表.添加("文件类型", 存储::字段数据类型::字节, 1);
+            表.添加("父索引", 存储::字段数据类型::整数, 4);
+            表.添加("文件编号", 存储::字段数据类型::长整数, 8);
+            存储::数据库内存 库(表);
+            库.预建区块(16);
+            存储::名字池 名池;
+            索引::根ID表 根;
+            索引::父目录子链索引 链;
+            链.确保_容量(16);
+            auto 加行 = [&](const char *名, std::int32_t 父, bool 是目录) -> std::int32_t {
+                const std::int32_t ID = 库.分配ID();
+                库.置文件名索引(ID, 名池.新建(名));
+                库.写字段(ID, "父索引", 父);
+                if (是目录) 库.写字段(ID, "文件类型", 255);
+                return ID;
+            };
+            const std::int32_t 根ID = 加行("C:", -1, true);
+            根.加入(根ID);
+            链.置位目录(根ID);
+            const std::int32_t 用户ID = 加行("Users", 根ID, true);
+            链.置位目录(用户ID);
+            链.添加子ID(根ID, 用户ID);
+            const std::int32_t 普通ID = 加行("a.txt", 用户ID, false);
+            链.添加子ID(用户ID, 普通ID);
+            const std::int32_t 星ID = 加行("*", 用户ID, false);
+            链.添加子ID(用户ID, 星ID);
+            const std::int32_t 问ID = 加行("?", 用户ID, false);
+            链.添加子ID(用户ID, 问ID);
+            const std::int32_t 小写目录ID = 加行("lowerdir", 根ID, true);
+            链.置位目录(小写目录ID);
+            链.添加子ID(根ID, 小写目录ID);
+            const std::int32_t 小写文件ID = 加行("z.txt", 小写目录ID, false);
+            链.添加子ID(小写目录ID, 小写文件ID);
+            搜索设置 设置;
+            SQL执行环境 环境;
+            环境.库 = &库;
+            环境.名字池 = &名池;
+            环境.根表 = &根;
+            环境.子链 = &链;
+            auto SQL串 = [](const std::string &原文) {
+                std::string 出 = "'";
+                for (const char 字符 : 原文) {
+                    if (字符 == '\'') 出 += "''";
+                    else 出.push_back(字符);
+                }
+                出.push_back('\'');
+                return 出;
+            };
+            const char 分隔符 = 迅捷搜::平台::路径分隔符();
+            std::string 前缀 = "C:";
+            前缀.push_back(分隔符);
+            前缀 += "Users";
+            前缀.push_back(分隔符);
+            auto LIKE路径 = [](const std::string &原文) {
+                std::string 出;
+                for (const char 字符 : 原文) {
+                    if (字符 == '\\') 出 += "\\\\";
+                    else 出.push_back(字符);
+                }
+                return 出;
+            };
+            auto 跑 = [&](const std::string &SQL文本, std::vector<std::int32_t> &返回) {
+                并行搜索参数 参数;
+                std::string 装配错误;
+                初始化输入 装配输入;
+                装配输入.搜索内容 = SQL文本;
+                装配输入.设置 = &设置;
+                装配输入.指定类型 = 搜索类型::SQL语句;
+                if (!参数.初始化(装配输入, 装配错误)) return false;
+                SQL::SQL输出列表 输出;
+                std::string 执行错误;
+                return 查询SQL语句(参数, 环境, {}, 返回, 输出, 执行错误);
+            };
+            {
+                std::vector<std::int32_t> 返回;
+                const std::string SQL文本 = "SELECT id FROM alltable WHERE path LIKE " +
+                                           SQL串(LIKE路径(前缀) + "*");
+                断言(跑(SQL文本, 返回) && 返回.size() == 3 &&
+                        返回[0] == 普通ID && 返回[1] == 星ID && 返回[2] == 问ID,
+                     "SQL 路径 LIKE 未转义 * 是通配符，窄化不得漏掉兄弟行");
+            }
+            {
+                std::vector<std::int32_t> 返回;
+                const std::string SQL文本 = "SELECT id FROM alltable WHERE path LIKE " +
+                                           SQL串(LIKE路径(前缀) + "?");
+                断言(跑(SQL文本, 返回) && 返回.size() == 2 &&
+                        返回[0] == 星ID && 返回[1] == 问ID,
+                     "SQL 路径 LIKE 未转义 ? 是单字符通配符，窄化不得漏掉同名兄弟行");
+            }
+            {
+                std::vector<std::int32_t> 返回;
+                const std::string SQL文本 = "SELECT id FROM alltable WHERE path LIKE " +
+                                           SQL串(LIKE路径(前缀) + "\\*");
+                断言(跑(SQL文本, 返回) && 返回.size() == 1 && 返回[0] == 星ID,
+                     "SQL 路径 LIKE 转义反斜杠后的 * 仍是字面星号");
+            }
+            {
+                // 字面段跨路径分隔符：POSIX 上 `%Users/a.txt%` 的中段含 '/'，逐段预筛会漏行；
+                // Windows 路径分隔符必须按 LIKE 规则写成 '\\'，转义路径已由组件预筛拒绝。
+                std::vector<std::int32_t> 返回;
+                std::string 跨段模式 = "%Users";
+                跨段模式 += (分隔符 == '\\') ? "\\\\" : "/";
+                跨段模式 += "a.txt%";
+                const std::string SQL文本 = "SELECT id FROM alltable WHERE path LIKE " +
+                                           SQL串(跨段模式);
+                断言(跑(SQL文本, 返回) && 返回.size() == 1 && 返回[0] == 普通ID,
+                     "SQL 路径 LIKE 字面段跨路径分隔符不得被组件预筛误杀");
+            }
+            {
+                // 组件预筛缓存必须以 (父ID, 模式, 掩码) 为键：LIKE 区分大小写先判父段失败后，
+                // 同模式 ILIKE 不能误用缓存的 false 而漏掉父目录名大小写不同的行。
+                std::vector<std::int32_t> 返回;
+                const std::string SQL文本 =
+                    "SELECT id FROM alltable WHERE path LIKE '%LOWERDIR%' OR path ILIKE '%LOWERDIR%'";
+                断言(跑(SQL文本, 返回) && 返回.size() == 2 &&
+                        返回[0] == 小写目录ID && 返回[1] == 小写文件ID,
+                     "SQL 路径 LIKE/ILIKE 同模式组件预筛缓存不得跨掩码串用");
+            }
+            {
+                // 显式 LIKE ESCAPE 转义出的字面 *、? 不能在归一化时丢掉反斜杠，
+                // 否则通配层（兼容支持 * / ?）会把它们当通配符扩大命中。
+                std::vector<std::int32_t> 返回;
+                断言(跑("SELECT id FROM alltable WHERE fname LIKE '\\*' ESCAPE '\\'", 返回) &&
+                        返回.size() == 1 && 返回[0] == 星ID,
+                     "SQL LIKE ESCAPE 反斜杠转义 * 仍是字面星号");
+                返回.clear();
+                断言(跑("SELECT id FROM alltable WHERE fname LIKE '\\?' ESCAPE '\\'", 返回) &&
+                        返回.size() == 1 && 返回[0] == 问ID,
+                     "SQL LIKE ESCAPE 反斜杠转义 ? 仍是字面问号");
+                返回.clear();
+                断言(跑("SELECT id FROM alltable WHERE fname LIKE '!*' ESCAPE '!'", 返回) &&
+                        返回.size() == 1 && 返回[0] == 星ID,
+                     "SQL LIKE ESCAPE 自定义转义符转义 * 仍是字面星号");
+            }
+        }
     }
 
     // ---- 多重搜索链执行（旧源 文件搜索:2586-2717）----

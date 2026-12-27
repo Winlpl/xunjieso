@@ -182,6 +182,7 @@ private:
     mutable std::int32_t m_缓存组件父ID = -2;
     mutable bool m_有组件缓存 = false;
     mutable bool m_缓存组件父命中 = false;
+    mutable std::uint32_t m_缓存组件掩码 = 0;
     mutable std::string m_缓存组件模式;
 };
 

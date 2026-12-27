@@ -467,7 +467,10 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
                 bool 可分段 = true;
                 for (std::size_t i = 1; i + 1 < 模式文本.size(); ++i) {
                     const char c = 模式文本[i];
-                    if (c == '%' || c == '_' || c == '\\' || c == '*' || c == '?') {
+                    // '/' 与 '\\' 都是路径分隔/转义相关字符：内层含分隔符时字面段可跨多个
+                    // 路径段（POSIX 的 `%Users/name%` 会命中整条路径），逐段匹配会漏行，
+                    // 必须退回完整路径精判。
+                    if (c == '%' || c == '_' || c == '\\' || c == '/' || c == '*' || c == '?') {
                         可分段 = false;
                         break;
                     }
