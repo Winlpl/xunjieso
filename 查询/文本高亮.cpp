@@ -249,6 +249,108 @@ std::vector<迅捷搜::匹配::匹配区间> 正则高亮片段(
     return 片段;
 }
 
+int 十六进制数字值(char 字符) {
+    if (字符 >= '0' && 字符 <= '9') return 字符 - '0';
+    if (字符 >= 'a' && 字符 <= 'f') return 字符 - 'a' + 10;
+    if (字符 >= 'A' && 字符 <= 'F') return 字符 - 'A' + 10;
+    return -1;
+}
+
+void 追加UTF8码点(std::string& 出, std::uint32_t 码点) {
+    if (码点 <= 0x7Fu) {
+        出.push_back(static_cast<char>(码点));
+    } else if (码点 <= 0x7FFu) {
+        出.push_back(static_cast<char>(0xC0u | (码点 >> 6)));
+        出.push_back(static_cast<char>(0x80u | (码点 & 0x3Fu)));
+    } else if (码点 <= 0xFFFFu) {
+        出.push_back(static_cast<char>(0xE0u | (码点 >> 12)));
+        出.push_back(static_cast<char>(0x80u | ((码点 >> 6) & 0x3Fu)));
+        出.push_back(static_cast<char>(0x80u | (码点 & 0x3Fu)));
+    } else {
+        出.push_back(static_cast<char>(0xF0u | (码点 >> 18)));
+        出.push_back(static_cast<char>(0x80u | ((码点 >> 12) & 0x3Fu)));
+        出.push_back(static_cast<char>(0x80u | ((码点 >> 6) & 0x3Fu)));
+        出.push_back(static_cast<char>(0x80u | (码点 & 0x3Fu)));
+    }
+}
+
+// PostgreSQL E'...' 转义字符串：按 PG 口径解码， 位指向反斜杠，解码后推进到转义序列之后。
+void 处理E串转义(std::string_view SQL, std::size_t& 位, std::string& 出) {
+    if (位 + 1 >= SQL.size()) {
+        出.push_back('\\');
+        ++位;
+        return;
+    }
+    const char 类型 = SQL[位 + 1];
+    switch (类型) {
+        case 'b': 出.push_back('\b'); 位 += 2; return;
+        case 'f': 出.push_back('\f'); 位 += 2; return;
+        case 'n': 出.push_back('\n'); 位 += 2; return;
+        case 'r': 出.push_back('\r'); 位 += 2; return;
+        case 't': 出.push_back('\t'); 位 += 2; return;
+        case '\\': 出.push_back('\\'); 位 += 2; return;
+        case '\'': 出.push_back('\''); 位 += 2; return;
+        default: break;
+    }
+    if (类型 == 'x') {
+        std::size_t 读 = 位 + 2;
+        int 数值 = 0;
+        int 位数 = 0;
+        while (读 < SQL.size() && 位数 < 2) {
+            const int 十六 = 十六进制数字值(SQL[读]);
+            if (十六 < 0) break;
+            数值 = 数值 * 16 + 十六;
+            ++读;
+            ++位数;
+        }
+        if (位数 > 0) {
+            出.push_back(static_cast<char>(数值));
+            位 = 读;
+            return;
+        }
+        出.push_back('x');
+        位 += 2;
+        return;
+    }
+    if (类型 >= '0' && 类型 <= '7') {
+        std::size_t 读 = 位 + 1;
+        int 数值 = 0;
+        int 位数 = 0;
+        while (读 < SQL.size() && 位数 < 3 && SQL[读] >= '0' && SQL[读] <= '7') {
+            数值 = 数值 * 8 + (SQL[读] - '0');
+            ++读;
+            ++位数;
+        }
+        出.push_back(static_cast<char>(数值 & 0xFF));
+        位 = 读;
+        return;
+    }
+    if (类型 == 'u' || 类型 == 'U') {
+        const int 期望位数 = (类型 == 'u') ? 4 : 8;
+        std::size_t 读 = 位 + 2;
+        std::uint32_t 码点 = 0;
+        int 位数 = 0;
+        while (读 < SQL.size() && 位数 < 期望位数) {
+            const int 十六 = 十六进制数字值(SQL[读]);
+            if (十六 < 0) break;
+            码点 = 码点 * 16u + static_cast<std::uint32_t>(十六);
+            ++读;
+            ++位数;
+        }
+        const bool 越界 = 码点 > 0x10FFFFu || (码点 >= 0xD800u && 码点 <= 0xDFFFu);
+        if (位数 == 期望位数 && !越界) {
+            追加UTF8码点(出, 码点);
+            位 = 读;
+            return;
+        }
+        出.push_back(类型);
+        位 += 2;
+        return;
+    }
+    出.push_back(类型);
+    位 += 2;
+}
+
 // 跳过 SQL 空白/注释，返回是否还有可读字符。
 bool 跳过SQL空白和注释(std::string_view SQL, std::size_t& 位) {
     while (位 < SQL.size()) {
@@ -273,29 +375,69 @@ bool 跳过SQL空白和注释(std::string_view SQL, std::size_t& 位) {
     return 位 < SQL.size();
 }
 
-// 读取单引号字符串字面量（'' 转义）；位指向起始单引号，成功后停在结束单引号之后。
-bool 读SQL单引号字面量(std::string_view SQL, std::size_t& 位, std::string& 值) {
-    if (位 >= SQL.size() || SQL[位] != '\'') return false;
-    ++位;
+bool SQL美元标签首字节(char 字符) {
+    if (字符 >= '0' && 字符 <= '9') return false;
+    return SQL标识符字节(字符) || static_cast<unsigned char>(字符) >= 0x80;
+}
+
+bool SQL美元标签字节(char 字符) {
+    return SQL标识符字节(字符) || static_cast<unsigned char>(字符) >= 0x80;
+}
+
+// 读取一个 SQL 字符串常量值：'...'、E'...'、$tag$...$tag$；位指向起始字符，成功后停在字面量之后。
+bool 读SQL字符串常量(std::string_view SQL, std::size_t& 位, std::string& 值) {
     值.clear();
-    while (位 < SQL.size()) {
-        if (SQL[位] != '\'') {
-            值.push_back(SQL[位]);
-            ++位;
-            continue;
-        }
-        if (位 + 1 < SQL.size() && SQL[位 + 1] == '\'') {
-            值.push_back('\'');
-            位 += 2;
-            continue;
-        }
+    if (位 >= SQL.size()) return false;
+    bool 是E串 = false;
+    if ((SQL[位] == 'E' || SQL[位] == 'e') && 位 + 1 < SQL.size() && SQL[位 + 1] == '\'') {
+        是E串 = true;
         ++位;
+    }
+    if (SQL[位] == '\'') {
+        ++位;
+        while (位 < SQL.size()) {
+            if (是E串 && SQL[位] == '\\') {
+                处理E串转义(SQL, 位, 值);
+                continue;
+            }
+            if (SQL[位] != '\'') {
+                值.push_back(SQL[位]);
+                ++位;
+                continue;
+            }
+            if (位 + 1 < SQL.size() && SQL[位 + 1] == '\'') {
+                值.push_back('\'');
+                位 += 2;
+                continue;
+            }
+            ++位;
+            return true;
+        }
+        return false;
+    }
+    if (SQL[位] == '$') {
+        std::size_t 标签尾 = 位 + 1;
+        bool 是标签 = false;
+        if (标签尾 < SQL.size() && SQL[标签尾] == '$') {
+            是标签 = true;
+        } else if (标签尾 < SQL.size() && SQL美元标签首字节(SQL[标签尾])) {
+            ++标签尾;
+            while (标签尾 < SQL.size() && SQL美元标签字节(SQL[标签尾])) ++标签尾;
+            if (标签尾 < SQL.size() && SQL[标签尾] == '$') 是标签 = true;
+        }
+        if (!是标签) return false;
+        const std::string_view 定界符 = SQL.substr(位, 标签尾 - 位 + 1);
+        const std::size_t 内容起 = 标签尾 + 1;
+        const std::size_t 结束 = SQL.find(定界符, 内容起);
+        if (结束 == std::string_view::npos) return false;
+        值.assign(SQL.substr(内容起, 结束 - 内容起));
+        位 = 结束 + 定界符.size();
         return true;
     }
     return false;
 }
 
-// LIKE 'pat' 后可选 ESCAPE 'x'：只前瞻识别，子句尾位用于跳过转义符字面量（它本身不是查询值）。
+// LIKE 'pat' 后可选 ESCAPE 'x' / E'x' / $tag$x$tag$：只前瞻识别，子句尾位用于跳过转义符字面量（它本身不是查询值）。
 bool 取LIKE显式ESCAPE(std::string_view SQL, std::size_t 起始位, std::string& 转义串,
                        std::size_t& 子句尾位) {
     std::size_t 位 = 起始位;
@@ -305,7 +447,7 @@ bool 取LIKE显式ESCAPE(std::string_view SQL, std::size_t 起始位, std::strin
     if (!SQL词相等(SQL.substr(词起, 位 - 词起), "ESCAPE")) return false;
     if (!跳过SQL空白和注释(SQL, 位)) return false;
     std::string 值;
-    if (!读SQL单引号字面量(SQL, 位, 值)) return false;
+    if (!读SQL字符串常量(SQL, 位, 值)) return false;
     转义串 = std::move(值);
     子句尾位 = 位;
     return true;
@@ -352,11 +494,11 @@ std::string 归一LIKE高亮模式(std::string_view 源, const std::string& 显�
     return 结果;
 }
 
-// 旧源 搜索查询:2093-2304 高亮_SQL 的 1:1 复刻：
-//   只认单引号字符串字面量（'' 转义）；-- 行注释、/* */ 块注释按空白跳过；
-//   字面量紧邻的前一个「词」判定模式：LIKE/ILIKE/~~/~~* → 按 % _ 当通配片段，
-//   ~/~* → 正则，其余（= / IN / 函数参数等）→ 字面量按出现即高亮。
-//   **SQL 里没有字面量 → 空高亮**；旧实现这里兜底「整串文本一个区间」，
+// 旧源 搜索查询:2093-2304 高亮_SQL 的扩展：
+//   支持单引号字面量（'' 转义）、PostgreSQL E'...' 转义串、$tag$...$tag$ 美元引号串；
+//   -- 行注释、/* */ 块注释按空白跳过；字面量紧邻的前一个「词」判定模式：
+//   LIKE/ILIKE/~~/~~* → 按 % _ 当通配片段，~/~* → 正则，其余（= / IN / 函数参数等）
+//   → 字面量按出现即高亮。**SQL 里没有字面量 → 空高亮**；旧实现这里兜底「整串文本一个区间」，
 //   导致 ModTime 这类无字面量命中的 SQL 把每一行整列点亮（GetMatchKeywords 误报的根因）。
 std::vector<迅捷搜::匹配::匹配区间> 提取SQL高亮(std::string_view 文本, std::string_view SQL) {
     std::vector<迅捷搜::匹配::匹配区间> 片段;
@@ -365,6 +507,56 @@ std::vector<迅捷搜::匹配::匹配区间> 提取SQL高亮(std::string_view �
     bool 正在累积单词 = false;       // 区分 LIKE 与 ABCLIKE 这类连写
     const std::size_t 长度 = SQL.size();
     std::size_t i = 0;
+
+    auto 收集字面量片段 = [&](const std::string& 字面量, const std::string& 前词,
+                              std::size_t& 阅读位) {
+        int 模式类型 = 0;  // 0=普通字面量，1=LIKE/ILIKE，2=正则
+        bool 是ILIKE = false;
+        if (SQL词相等(前词, "~") || SQL词相等(前词, "~*")) {
+            模式类型 = 2;
+        } else if (SQL词相等(前词, "~~") || SQL词相等(前词, "~~*") ||
+                   SQL词相等(前词, "LIKE") || SQL词相等(前词, "ILIKE")) {
+            模式类型 = 1;
+            是ILIKE = SQL词相等(前词, "ILIKE") || SQL词相等(前词, "~~*");
+        }
+        if (模式类型 == 2 && !字面量.empty()) {
+            // 与 SQL 编译端同源：~ 恒区分大小写、~* 恒忽略大小写（不跟随全局设置）
+            const bool 忽略大小写 = SQL词相等(前词, "~*");
+            const auto 命中 = 正则高亮片段(文本, 字面量, 忽略大小写);
+            for (const auto& 项 : 命中) 片段.push_back(项);
+        } else if (模式类型 == 1) {
+            std::string 显式转义串;
+            std::size_t 子句尾 = 阅读位;
+            const bool 有显式转义 = 取LIKE显式ESCAPE(SQL, 阅读位, 显式转义串, 子句尾);
+            if (有显式转义) 阅读位 = 子句尾;  // 无论模式是否为空都要跳过 ESCAPE 的转义符字面量
+            if (!字面量.empty()) {
+                const std::string 归一模式 =
+                    归一LIKE高亮模式(字面量, 显式转义串, 有显式转义);
+                const auto 命中 = 迅捷搜::SQL::模式高亮片段(
+                    文本, 归一模式,
+                    是ILIKE ? 迅捷搜::SQL::ILIKE转义掩码 : 迅捷搜::SQL::LIKE转义掩码);
+                for (const auto& 项 : 命中) 片段.push_back(项);
+            }
+        } else if (模式类型 == 0 && !字面量.empty()) {
+            // 普通字面量：旧源 匹配高亮文本 对无通配片段即「出现即高亮」，
+            // 与通配高亮的裸词口径一致（前后加星取命中区间）。
+            // 字面量里的 * ? \ 不是通配符，先转义再交给带反斜杠转义的匹配内核。
+            std::string 模式文本;
+            模式文本.reserve(字面量.size() * 2 + 2);
+            模式文本.push_back('*');
+            for (const char 字面字符 : 字面量) {
+                if (字面字符 == '\\' || 字面字符 == '*' || 字面字符 == '?') {
+                    模式文本.push_back('\\');
+                }
+                模式文本.push_back(字面字符);
+            }
+            模式文本.push_back('*');
+            const auto 命中 = 迅捷搜::匹配::通配匹配(
+                文本, 模式文本, 迅捷搜::SQL::LIKE转义掩码);
+            for (const auto& 项 : 命中.片段) 片段.push_back(项);
+        }
+    };
+
     while (i < 长度) {
         const char 字符 = SQL[i];
         if (字符 == '-' && i + 1 < 长度 && SQL[i + 1] == '-') {  // 行注释：视同空白
@@ -380,20 +572,67 @@ std::vector<迅捷搜::匹配::匹配区间> 提取SQL高亮(std::string_view �
             正在累积单词 = false;
             continue;
         }
-        if (字符 == '\'') {  // 字符串字面量：依据前面的关键字/操作符决定高亮方式
-            int 模式类型 = 0;  // 0=普通字面量，1=LIKE/ILIKE，2=正则
-            bool 是ILIKE = false;
-            if (SQL词相等(当前词, "~") || SQL词相等(当前词, "~*")) {
-                模式类型 = 2;
-            } else if (SQL词相等(当前词, "~~") || SQL词相等(当前词, "~~*") ||
-                       SQL词相等(当前词, "LIKE") || SQL词相等(当前词, "ILIKE")) {
-                模式类型 = 1;
-                是ILIKE = SQL词相等(当前词, "ILIKE") || SQL词相等(当前词, "~~*");
+        if (字符 == '"') {  // 双引号标识符：整体跳过，内部关键字/引号不参与字面量解析
+            ++i;
+            while (i < 长度) {
+                if (SQL[i] != '"') {
+                    ++i;
+                    continue;
+                }
+                if (i + 1 < 长度 && SQL[i + 1] == '"') {  // "" 表示标识符内的一个双引号
+                    i += 2;
+                    continue;
+                }
+                ++i;
+                break;
             }
+            当前词.clear();
+            正在累积单词 = false;
+            continue;
+        }
+        if (字符 == '$') {  // PostgreSQL 美元引号字符串：$tag$...$tag$
+            std::size_t 标签尾 = i + 1;
+            bool 是标签 = false;
+            if (标签尾 < 长度 && SQL[标签尾] == '$') {
+                是标签 = true;
+            } else if (标签尾 < 长度 && SQL美元标签首字节(SQL[标签尾])) {
+                ++标签尾;
+                while (标签尾 < 长度 && SQL美元标签字节(SQL[标签尾])) ++标签尾;
+                if (标签尾 < 长度 && SQL[标签尾] == '$') 是标签 = true;
+            }
+            if (是标签) {
+                const std::string_view 定界符 = SQL.substr(i, 标签尾 - i + 1);
+                const std::size_t 内容起 = 标签尾 + 1;
+                const std::size_t 结束 = SQL.find(定界符, 内容起);
+                if (结束 != std::string_view::npos) {
+                    std::string 字面量(SQL.substr(内容起, 结束 - 内容起));
+                    i = 结束 + 定界符.size();
+                    收集字面量片段(字面量, 当前词, i);
+                    当前词.clear();
+                    正在累积单词 = false;
+                    continue;
+                }
+            }
+            当前词.clear();
+            正在累积单词 = false;
+            ++i;
+            continue;
+        }
+        bool 是E串 = false;
+        if (!正在累积单词 && (字符 == 'E' || 字符 == 'e') && i + 1 < 长度 &&
+            SQL[i + 1] == '\'') {
+            是E串 = true;
+            ++i;  // 越过 E/e 前缀，保留其前面的关键字（LIKE/ILIKE 等）
+        }
+        if (SQL[i] == '\'') {  // 字符串字面量：依据前面的关键字/操作符决定高亮方式
             ++i;
             std::string 字面量;
             字面量.reserve(64);
             while (i < 长度) {
+                if (是E串 && SQL[i] == '\\') {
+                    处理E串转义(SQL, i, 字面量);
+                    continue;
+                }
                 if (SQL[i] != '\'') {
                     字面量.push_back(SQL[i]);
                     ++i;
@@ -407,42 +646,7 @@ std::vector<迅捷搜::匹配::匹配区间> 提取SQL高亮(std::string_view �
                 ++i;  // 越过结束引号
                 break;
             }
-            if (模式类型 == 2 && !字面量.empty()) {
-                // 与 SQL 编译端同源：~ 恒区分大小写、~* 恒忽略大小写（不跟随全局设置）
-                const bool 忽略大小写 = SQL词相等(当前词, "~*");
-                const auto 命中 = 正则高亮片段(文本, 字面量, 忽略大小写);
-                for (const auto& 项 : 命中) 片段.push_back(项);
-            } else if (模式类型 == 1) {
-                std::string 显式转义串;
-                std::size_t 子句尾 = i;
-                const bool 有显式转义 = 取LIKE显式ESCAPE(SQL, i, 显式转义串, 子句尾);
-                if (有显式转义) i = 子句尾;  // 无论模式是否为空都要跳过 ESCAPE 的转义符字面量
-                if (!字面量.empty()) {
-                    const std::string 归一模式 =
-                        归一LIKE高亮模式(字面量, 显式转义串, 有显式转义);
-                    const auto 命中 = 迅捷搜::SQL::模式高亮片段(
-                        文本, 归一模式,
-                        是ILIKE ? 迅捷搜::SQL::ILIKE转义掩码 : 迅捷搜::SQL::LIKE转义掩码);
-                    for (const auto& 项 : 命中) 片段.push_back(项);
-                }
-            } else if (模式类型 == 0 && !字面量.empty()) {
-                // 普通字面量：旧源 匹配高亮文本 对无通配片段即「出现即高亮」，
-                // 与通配高亮的裸词口径一致（前后加星取命中区间）。
-                // 字面量里的 * ? \ 不是通配符，先转义再交给带反斜杠转义的匹配内核。
-                std::string 模式文本;
-                模式文本.reserve(字面量.size() * 2 + 2);
-                模式文本.push_back('*');
-                for (const char 字面字符 : 字面量) {
-                    if (字面字符 == '\\' || 字面字符 == '*' || 字面字符 == '?') {
-                        模式文本.push_back('\\');
-                    }
-                    模式文本.push_back(字面字符);
-                }
-                模式文本.push_back('*');
-                const auto 命中 = 迅捷搜::匹配::通配匹配(
-                    文本, 模式文本, 迅捷搜::SQL::LIKE转义掩码);
-                for (const auto& 项 : 命中.片段) 片段.push_back(项);
-            }
+            收集字面量片段(字面量, 当前词, i);
             当前词.clear();
             正在累积单词 = false;
             continue;

@@ -371,8 +371,10 @@ bool 解析文件名槽(const 存储::名字池 &名字池, const std::vector<st
             // ParentPath LIKE '目录\%' 只收父路径以 目录\ 开头的项：深度 >= 2，
             // 因此把根的直接子项从位图里剔掉（旧源 子树最小深度 = 2）。
             if (路径约束.子树列 == SQL::列类型::父路径) {
+                const std::size_t 走链上限 = 子链->走链上限();
+                std::size_t 步数 = 0;
                 std::int32_t 子ID = 子链->取首子ID(子树根ID);
-                while (子ID != -1) {
+                while (子ID != -1 && 步数++ < 走链上限) {
                     if (子ID >= 0 && static_cast<std::size_t>(子ID) < 库.槽数()) {
                         准备.子树位图.置位(static_cast<std::size_t>(子ID), false);
                     }

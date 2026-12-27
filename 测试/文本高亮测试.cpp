@@ -171,6 +171,46 @@ void 测SQL高亮() {
         auto 空转义 = 提取SQL高亮("a\\b", "WHERE Name LIKE 'a\\b' ESCAPE ''");
         断言区间数(空转义, 1, "SQL LIKE ESCAPE 空串关闭转义后字面反斜杠命中");
         断言区间(空转义, 0, 0, 3, "SQL LIKE ESCAPE 空串字面反斜杠区间");
+
+        auto E显式转义 = 提取SQL高亮("a%b", "WHERE Name LIKE 'a!%b' ESCAPE E'!'");
+        断言区间数(E显式转义, 1, "SQL LIKE E 字符串 ESCAPE 字面 % 命中");
+        断言区间(E显式转义, 0, 0, 3, "SQL LIKE E 字符串 ESCAPE 字面 % 区间");
+        断言(提取SQL高亮("a!XXb", "WHERE Name LIKE 'a!%b' ESCAPE E'!'").empty(),
+             "SQL LIKE E 字符串 ESCAPE 转义后的 % 不再当通配符");
+        断言(提取SQL高亮("hello!", "WHERE Name LIKE 'a!%b' ESCAPE E'!'").empty(),
+             "SQL LIKE E 字符串 ESCAPE 子句的转义符不参与普通高亮");
+
+        auto E解码转义 = 提取SQL高亮("a%b", "WHERE Name LIKE 'a!%b' ESCAPE E'\\x21'");
+        断言区间数(E解码转义, 1, "SQL LIKE E 字符串解码后的 ESCAPE 生效");
+        断言区间(E解码转义, 0, 0, 3, "SQL LIKE E 字符串解码 ESCAPE 区间");
+
+        auto 美元显式转义 = 提取SQL高亮("a%b", "WHERE Name LIKE 'a!%b' ESCAPE $$!$$");
+        断言区间数(美元显式转义, 1, "SQL LIKE 美元引号 ESCAPE 字面 % 命中");
+        断言区间(美元显式转义, 0, 0, 3, "SQL LIKE 美元引号 ESCAPE 字面 % 区间");
+        auto 标签转义 = 提取SQL高亮("a%b", "WHERE Name LIKE 'a!%b' ESCAPE $e$!$e$");
+        断言区间数(标签转义, 1, "SQL LIKE 标签美元引号 ESCAPE 生效");
+        断言区间(标签转义, 0, 0, 3, "SQL LIKE 标签美元引号 ESCAPE 区间");
+        断言(提取SQL高亮("hello!", "WHERE Name LIKE 'a!%b' ESCAPE $$!$$").empty(),
+             "SQL LIKE 美元引号 ESCAPE 子句的转义符不参与普通高亮");
+    }
+    {
+        auto E模式 = 提取SQL高亮("report.txt", "WHERE Name LIKE E'rep\\x6frt%'");
+        断言区间数(E模式, 1, "SQL E 字符串 LIKE 模式命中");
+        断言区间(E模式, 0, 0, 6, "SQL E 字符串 LIKE 模式区间");
+        auto E普通 = 提取SQL高亮("my report.txt", "WHERE Name = E'\\x6d\\x79 report'");
+        断言区间数(E普通, 1, "SQL E 字符串普通字面量命中");
+        断言区间(E普通, 0, 0, 9, "SQL E 字符串普通字面量区间");
+    }
+    {
+        auto 美元普通 = 提取SQL高亮("my report.txt", "WHERE Name = $$my report$$");
+        断言区间数(美元普通, 1, "SQL 美元引号普通字面量命中");
+        断言区间(美元普通, 0, 0, 9, "SQL 美元引号普通字面量区间");
+        auto 美元LIKE = 提取SQL高亮("report.txt", "WHERE Name LIKE $tag$report%$tag$");
+        断言区间数(美元LIKE, 1, "SQL 美元引号 LIKE 模式命中");
+        断言区间(美元LIKE, 0, 0, 6, "SQL 美元引号 LIKE 模式区间");
+        auto 美元原样 = 提取SQL高亮("a'b\\c", "WHERE Name = $$a'b\\c$$");
+        断言区间数(美元原样, 1, "SQL 美元引号内引号与反斜杠原样命中");
+        断言区间(美元原样, 0, 0, 5, "SQL 美元引号原样字面量区间");
     }
     {
         auto 区 = 提取SQL高亮("my report", "WHERE Name ~ 'rep.*t'");
@@ -191,6 +231,8 @@ void 测SQL高亮() {
                                 "SELECT /* 'report' */ Name FROM T WHERE Name = 'my'");
         断言区间数(块注释, 1, "SQL 块注释里的字面量不参与");
         断言区间(块注释, 0, 0, 2, "SQL 块注释后普通字面量命中");
+        断言(提取SQL高亮("my report", "SELECT \"Name = 'report'\" FROM T").empty(),
+             "SQL 双引号标识符内部不参与高亮");
     }
     {
         auto 转义 = 提取SQL高亮("it's ok", "WHERE Name = 'it''s'");
