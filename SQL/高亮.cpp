@@ -22,7 +22,7 @@ void 收集片段(const 谓词 &节点, std::string_view 文本, std::vector<匹
             if (节点.运算 == 比较运算::模糊匹配 ||
                 节点.运算 == 比较运算::模糊匹配不区分大小写) {
                 const std::uint32_t 掩码 =
-                    (节点.运算 == 比较运算::模糊匹配) ? LIKE掩码 : ILIKE掩码;
+                    (节点.运算 == 比较运算::模糊匹配) ? LIKE转义掩码 : ILIKE转义掩码;
                 auto 片段 = 模式高亮片段(文本, 节点.常量.文本, 掩码);
                 出.insert(出.end(), 片段.begin(), 片段.end());
             }
@@ -43,8 +43,14 @@ std::vector<匹配::匹配区间> 模式高亮片段(std::string_view 文本UTF8
     std::string 转换;
     转换.reserve(模式UTF8.size());
     bool 有换 = false;
-    for (const char 字符 : 模式UTF8) {
-        if (字符 == '%') {
+    const bool 支持转义 = (掩码 & 匹配::掩码_反斜杠转义) != 0;
+    for (std::size_t i = 0; i < 模式UTF8.size(); ++i) {
+        const char 字符 = 模式UTF8[i];
+        if (支持转义 && 字符 == '\\' && i + 1 < 模式UTF8.size()) {
+            // 反斜杠转义后一个字符：保留 `\x` 原样（不能把转义后的 % / _ 再变成通配符）。
+            转换.push_back('\\');
+            转换.push_back(模式UTF8[++i]);
+        } else if (字符 == '%') {
             转换.push_back('*');
             有换 = true;
         } else if (字符 == '_') {
@@ -54,7 +60,8 @@ std::vector<匹配::匹配区间> 模式高亮片段(std::string_view 文本UTF8
             转换.push_back(字符);
         }
     }
-    return 匹配::通配匹配(文本UTF8, 有换 ? std::string_view{转换} : 模式UTF8, 掩码).片段;
+    const std::uint32_t 实际掩码 = 支持转义 ? (掩码 | 匹配::掩码_反斜杠转义) : 掩码;
+    return 匹配::通配匹配(文本UTF8, 有换 ? std::string_view{转换} : 模式UTF8, 实际掩码).片段;
 }
 
 std::vector<匹配::匹配区间> 条件高亮片段(const 谓词 &条件, std::string_view 文本UTF8) {

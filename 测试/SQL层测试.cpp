@@ -1866,6 +1866,57 @@ int main() {
         断言(迅捷搜::SQL::模式高亮片段("abc", "", 7).empty(), "空模式无片段");
         断言(!迅捷搜::SQL::模式高亮片段("abc", "*.txt", 7).empty() == false, "不匹配的模式无片段");
     }
+    {
+        // LIKE 反斜杠转义/显式 ESCAPE 的字面通配符：搜索端按字面匹配，高亮片段也必须同口径，
+        // 不能被 `%`→`*` 的朴素替换或未识别转义而整段丢失。
+        const auto 转义百分号 =
+            迅捷搜::SQL::模式高亮片段("a%b", "a\\%b", 迅捷搜::SQL::LIKE转义掩码);
+        断言(!转义百分号.empty(), "SQL LIKE 高亮：\\% 字面百分号有片段");
+        if (!转义百分号.empty()) {
+            std::size_t 覆盖 = 0;
+            for (const auto &段 : 转义百分号) 覆盖 += 段.长度;
+            断言(覆盖 == 3, "SQL LIKE 高亮：\\% 字面百分号片段覆盖整串 a%b");
+        }
+        const auto 转义星号 =
+            迅捷搜::SQL::模式高亮片段("a*b", "a\\*b", 迅捷搜::SQL::LIKE转义掩码);
+        断言(!转义星号.empty(), "SQL LIKE 高亮：\\* 字面星号有片段");
+        const auto 转义反斜杠 =
+            迅捷搜::SQL::模式高亮片段("a\\xyz", "a\\\\%", 迅捷搜::SQL::LIKE转义掩码);
+        断言(!转义反斜杠.empty() && 转义反斜杠[0].起点 == 0 && 转义反斜杠[0].长度 == 2,
+             "SQL LIKE 高亮：\\\\ 字面反斜杠后接通配符");
+        断言(迅捷搜::匹配::通配是否匹配("中文", "\\中文", 迅捷搜::SQL::LIKE转义掩码),
+             "SQL LIKE 匹配：反斜杠转义多字节字符按完整 UTF-8 字面量匹配");
+        const auto 转义中文 =
+            迅捷搜::SQL::模式高亮片段("中文", "\\中文", 迅捷搜::SQL::LIKE转义掩码);
+        std::size_t 中文覆盖 = 0;
+        for (const auto &段 : 转义中文) 中文覆盖 += 段.长度;
+        断言(中文覆盖 == 6, "SQL LIKE 高亮：反斜杠转义多字节字符片段覆盖整串");
+
+        auto 编译 = [](const char *sql, std::string &错误, int &位置) {
+            const auto 解析 = 迅捷搜::SQL::解析SQL(sql);
+            if (!解析.成功) {
+                错误 = 解析.错误.消息;
+                位置 = -1;
+                return std::unique_ptr<迅捷搜::SQL::谓词>{};
+            }
+            return 迅捷搜::SQL::编译WHERE(解析.解析树JSON, 错误, 位置);
+        };
+        std::string 错误;
+        int 位置 = 0;
+        auto 谓词 = 编译("SELECT * FROM alltable WHERE Fname LIKE 'a\\%b'", 错误, 位置);
+        断言(谓词 != nullptr, "SQL LIKE 转义百分号编译成功");
+        if (谓词) {
+            const auto 片段 = 迅捷搜::SQL::条件高亮片段(*谓词, "a%b");
+            断言(!片段.empty(), "SQL LIKE 条件高亮：转义百分号命中文本有片段");
+        }
+        auto 显式谓词 = 编译(
+            "SELECT * FROM alltable WHERE Fname LIKE 'a!%b' ESCAPE '!'", 错误, 位置);
+        断言(显式谓词 != nullptr, "SQL LIKE 显式 ESCAPE 编译成功");
+        if (显式谓词) {
+            const auto 片段 = 迅捷搜::SQL::条件高亮片段(*显式谓词, "a%b");
+            断言(!片段.empty(), "SQL LIKE 条件高亮：显式 ESCAPE 字面百分号有片段");
+        }
+    }
 
     // ---- 时间常量解析（旧源 rg_QuShiJianChuo_ShuJuKu：civilian 按本地时区折 UTC——
     //      naive 秒 + Bias*60，Bias=取时区偏移分钟，东八区 -480 → -28800）----

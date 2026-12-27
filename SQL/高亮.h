@@ -7,6 +7,7 @@
 
 #include "谓词.h"
 
+#include "../匹配/匹配掩码.h"
 #include "../匹配/通配内核.h"
 
 #include <cstddef>
@@ -17,9 +18,12 @@
 
 namespace 迅捷搜::SQL {
 
-// LIKE 与 ILIKE 的掩码（与 谓词.cpp 编译时一致：LIKE = 区分大小写|问号|星号 = 7，ILIKE = 1|2 = 3）
+// LIKE 与 ILIKE 的基础掩码（与 谓词.cpp 编译时口径：LIKE = 区分大小写|问号|星号 = 7，ILIKE = 1|2 = 3）
 constexpr std::uint32_t LIKE掩码 = 7u;
 constexpr std::uint32_t ILIKE掩码 = 3u;
+// SQL LIKE/ILIKE 默认反斜杠转义：编译后的模式文本保留 `\%`/`\*` 等转义，匹配时需同类掩码。
+constexpr std::uint32_t LIKE转义掩码 = LIKE掩码 | 匹配::掩码_反斜杠转义;
+constexpr std::uint32_t ILIKE转义掩码 = ILIKE掩码 | 匹配::掩码_反斜杠转义;
 
 // 单条模式：文本中命中片段（PG 的 % / _ 会换成 * / ?，两种写法都接受）
 std::vector<匹配::匹配区间> 模式高亮片段(std::string_view 文本UTF8, std::string_view 模式UTF8,

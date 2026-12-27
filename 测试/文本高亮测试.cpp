@@ -134,6 +134,33 @@ void 测SQL高亮() {
              "SQL LIKE _ 模式整串锚定不命中多字符");
     }
     {
+        auto 默认转义 = 提取SQL高亮("a%b", "WHERE Name LIKE 'a\\%b'");
+        断言区间数(默认转义, 1, "SQL LIKE 默认反斜杠转义字面 % 命中");
+        断言区间(默认转义, 0, 0, 3, "SQL LIKE 默认反斜杠转义字面 % 区间");
+
+        auto 显式转义 = 提取SQL高亮("a%b", "WHERE Name LIKE 'a!%b' ESCAPE '!'");
+        断言区间数(显式转义, 1, "SQL LIKE 显式 ESCAPE 字面 % 命中");
+        断言区间(显式转义, 0, 0, 3, "SQL LIKE 显式 ESCAPE 字面 % 区间");
+        断言(提取SQL高亮("a!XXb", "WHERE Name LIKE 'a!%b' ESCAPE '!'").empty(),
+             "SQL LIKE 显式 ESCAPE 转义后的 % 不再当通配符");
+        断言(提取SQL高亮("hello!", "WHERE Name LIKE 'a!%b' ESCAPE '!'").empty(),
+             "SQL LIKE ESCAPE 子句里的转义符字面量不参与普通高亮");
+        断言(提取SQL高亮("hello!", "WHERE Name LIKE '' ESCAPE '!'").empty(),
+             "SQL LIKE 空模式 ESCAPE 子句的转义符字面量不参与普通高亮");
+
+        auto 显式星号 = 提取SQL高亮("a*b", "WHERE Name LIKE 'a!*b' ESCAPE '!'");
+        断言区间数(显式星号, 1, "SQL LIKE 显式 ESCAPE 字面 * 命中");
+        断言区间(显式星号, 0, 0, 3, "SQL LIKE 显式 ESCAPE 字面 * 区间");
+
+        auto 显式反斜杠 = 提取SQL高亮("a\\b", "WHERE Name LIKE 'a\\b' ESCAPE '!'");
+        断言区间数(显式反斜杠, 1, "SQL LIKE 显式 ESCAPE 下的字面反斜杠命中");
+        断言区间(显式反斜杠, 0, 0, 3, "SQL LIKE 显式 ESCAPE 下字面反斜杠区间");
+
+        auto 空转义 = 提取SQL高亮("a\\b", "WHERE Name LIKE 'a\\b' ESCAPE ''");
+        断言区间数(空转义, 1, "SQL LIKE ESCAPE 空串关闭转义后字面反斜杠命中");
+        断言区间(空转义, 0, 0, 3, "SQL LIKE ESCAPE 空串字面反斜杠区间");
+    }
+    {
         auto 区 = 提取SQL高亮("my report", "WHERE Name ~ 'rep.*t'");
         断言区间数(区, 1, "SQL ~ 正则命中");
         断言区间(区, 0, 3, 6, "SQL ~ 正则区间");

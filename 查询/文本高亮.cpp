@@ -249,6 +249,109 @@ std::vector<迅捷搜::匹配::匹配区间> 正则高亮片段(
     return 片段;
 }
 
+// 跳过 SQL 空白/注释，返回是否还有可读字符。
+bool 跳过SQL空白和注释(std::string_view SQL, std::size_t& 位) {
+    while (位 < SQL.size()) {
+        const char 字符 = SQL[位];
+        if (字符 == ' ' || 字符 == '\t' || 字符 == '\r' || 字符 == '\n') {
+            ++位;
+            continue;
+        }
+        if (字符 == '-' && 位 + 1 < SQL.size() && SQL[位 + 1] == '-') {
+            位 += 2;
+            while (位 < SQL.size() && SQL[位] != '\n' && SQL[位] != '\r') ++位;
+            continue;
+        }
+        if (字符 == '/' && 位 + 1 < SQL.size() && SQL[位 + 1] == '*') {
+            位 += 2;
+            while (位 + 1 < SQL.size() && !(SQL[位] == '*' && SQL[位 + 1] == '/')) ++位;
+            位 = (位 + 1 < SQL.size()) ? 位 + 2 : SQL.size();
+            continue;
+        }
+        break;
+    }
+    return 位 < SQL.size();
+}
+
+// 读取单引号字符串字面量（'' 转义）；位指向起始单引号，成功后停在结束单引号之后。
+bool 读SQL单引号字面量(std::string_view SQL, std::size_t& 位, std::string& 值) {
+    if (位 >= SQL.size() || SQL[位] != '\'') return false;
+    ++位;
+    值.clear();
+    while (位 < SQL.size()) {
+        if (SQL[位] != '\'') {
+            值.push_back(SQL[位]);
+            ++位;
+            continue;
+        }
+        if (位 + 1 < SQL.size() && SQL[位 + 1] == '\'') {
+            值.push_back('\'');
+            位 += 2;
+            continue;
+        }
+        ++位;
+        return true;
+    }
+    return false;
+}
+
+// LIKE 'pat' 后可选 ESCAPE 'x'：只前瞻识别，子句尾位用于跳过转义符字面量（它本身不是查询值）。
+bool 取LIKE显式ESCAPE(std::string_view SQL, std::size_t 起始位, std::string& 转义串,
+                       std::size_t& 子句尾位) {
+    std::size_t 位 = 起始位;
+    if (!跳过SQL空白和注释(SQL, 位) || !SQL标识符字节(SQL[位])) return false;
+    const std::size_t 词起 = 位;
+    while (位 < SQL.size() && SQL标识符字节(SQL[位])) ++位;
+    if (!SQL词相等(SQL.substr(词起, 位 - 词起), "ESCAPE")) return false;
+    if (!跳过SQL空白和注释(SQL, 位)) return false;
+    std::string 值;
+    if (!读SQL单引号字面量(SQL, 位, 值)) return false;
+    转义串 = std::move(值);
+    子句尾位 = 位;
+    return true;
+}
+
+// 把 LIKE ESCAPE 口径归一成内核统一的反斜杠转义模式（与 SQL 谓词编译 取LIKE转义模式同口径）。
+std::string 归一LIKE高亮模式(std::string_view 源, const std::string& 显式转义串, bool 有显式) {
+    if (!有显式) return std::string(源);
+    if (显式转义串.size() > 1) return std::string(源);  // 非法 ESCAPE 由 SQL 编译报错；高亮不扩大解释
+    std::string 结果;
+    结果.reserve(源.size() * 2);
+    if (显式转义串.empty()) {
+        for (const char 字符 : 源) {
+            结果.push_back(字符);
+            if (字符 == '\\') 结果.push_back('\\');
+        }
+        return 结果;
+    }
+    const char 转义符 = 显式转义串[0];
+    for (std::size_t i = 0; i < 源.size();) {
+        const char 字符 = 源[i];
+        if (字符 == 转义符) {
+            if (i + 1 >= 源.size()) {  // 悬空转义符：编译端会拒绝，这里原样保留供高亮文本使用
+                结果.push_back(字符);
+                break;
+            }
+            ++i;
+            const char 实际 = 源[i];
+            if (实际 == '%' || 实际 == '_' || 实际 == '\\' || 实际 == '*' || 实际 == '?') {
+                结果.push_back('\\');
+            }
+            结果.push_back(实际);
+            ++i;
+            continue;
+        }
+        if (字符 == '\\') {
+            结果.push_back('\\');
+            结果.push_back('\\');
+        } else {
+            结果.push_back(字符);
+        }
+        ++i;
+    }
+    return 结果;
+}
+
 // 旧源 搜索查询:2093-2304 高亮_SQL 的 1:1 复刻：
 //   只认单引号字符串字面量（'' 转义）；-- 行注释、/* */ 块注释按空白跳过；
 //   字面量紧邻的前一个「词」判定模式：LIKE/ILIKE/~~/~~* → 按 % _ 当通配片段，
@@ -309,10 +412,19 @@ std::vector<迅捷搜::匹配::匹配区间> 提取SQL高亮(std::string_view �
                 const bool 忽略大小写 = SQL词相等(当前词, "~*");
                 const auto 命中 = 正则高亮片段(文本, 字面量, 忽略大小写);
                 for (const auto& 项 : 命中) 片段.push_back(项);
-            } else if (模式类型 == 1 && !字面量.empty()) {
-                const auto 命中 = 迅捷搜::SQL::模式高亮片段(
-                    文本, 字面量, 是ILIKE ? 迅捷搜::SQL::ILIKE掩码 : 迅捷搜::SQL::LIKE掩码);
-                for (const auto& 项 : 命中) 片段.push_back(项);
+            } else if (模式类型 == 1) {
+                std::string 显式转义串;
+                std::size_t 子句尾 = i;
+                const bool 有显式转义 = 取LIKE显式ESCAPE(SQL, i, 显式转义串, 子句尾);
+                if (有显式转义) i = 子句尾;  // 无论模式是否为空都要跳过 ESCAPE 的转义符字面量
+                if (!字面量.empty()) {
+                    const std::string 归一模式 =
+                        归一LIKE高亮模式(字面量, 显式转义串, 有显式转义);
+                    const auto 命中 = 迅捷搜::SQL::模式高亮片段(
+                        文本, 归一模式,
+                        是ILIKE ? 迅捷搜::SQL::ILIKE转义掩码 : 迅捷搜::SQL::LIKE转义掩码);
+                    for (const auto& 项 : 命中) 片段.push_back(项);
+                }
             } else if (模式类型 == 0 && !字面量.empty()) {
                 // 普通字面量：旧源 匹配高亮文本 对无通配片段即「出现即高亮」，
                 // 与通配高亮的裸词口径一致（前后加星取命中区间）。
