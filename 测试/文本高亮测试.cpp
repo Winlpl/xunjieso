@@ -115,6 +115,18 @@ void 测SQL高亮() {
         断言区间(片段, 0, 3, 6, "SQL 普通字面量区间");
         断言(提取SQL高亮("my report.txt", "WHERE Name = 'REPORT'").empty(),
              "SQL 普通字面量区分大小写");
+        断言(提取SQL高亮("axxb", "WHERE Name = 'a*b'").empty(),
+             "SQL 普通字面量里的 * 不是通配符");
+        断言(提取SQL高亮("axxb", "WHERE Name = 'a?b'").empty(),
+             "SQL 普通字面量里的 ? 不是通配符");
+        断言(提取SQL高亮("axb", "WHERE Name = 'a?b'").empty(),
+             "SQL 普通字面量里的 ? 不按单字符通配匹配");
+        auto 星号字面量 = 提取SQL高亮("a*b", "WHERE Name = 'a*b'");
+        断言区间数(星号字面量, 1, "SQL 普通字面量 * 命中 1 段");
+        断言区间(星号字面量, 0, 0, 3, "SQL 普通字面量 * 整段高亮");
+        auto 问号字面量 = 提取SQL高亮("a?b", "WHERE Name = 'a?b'");
+        断言区间数(问号字面量, 1, "SQL 普通字面量 ? 命中 1 段");
+        断言区间(问号字面量, 0, 0, 3, "SQL 普通字面量 ? 整段高亮");
     }
     {
         断言(提取SQL高亮("my report.txt", "WHERE Name LIKE '%REPORT%'").empty(),
