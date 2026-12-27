@@ -28,6 +28,82 @@ std::string &线程组合名缓冲() {
     return 缓冲;
 }
 
+// 行级字符集预筛：调用方显式填了 参数.模式特征 优先；否则用装配参数在通配符初始化时
+// 从条件匹配器公共必需位算出的 m_模式特征（正则/SQL 阶段为 0，不会误筛）。
+std::uint64_t 有效模式特征(const 文件名搜索参数 &参数) noexcept {
+    if (参数.模式特征 != 0) return 参数.模式特征;
+    return 参数.装配 != nullptr ? 参数.装配->m_模式特征 : 0;
+}
+
+// `*<ASCII后缀>` 名字位图快筛：按名字记录头里的长度字段直接定位文本末尾 4 字节，
+// 纯指针+长度计算，不增加常驻派生数组，也不额外维护。
+// 安全性：完整行匹配仍由行回调精判；这里仅对已能精确断定的两类结果做快判：
+//   - 末 4 字节全 ASCII 且与后缀不符 → 在星号/拼音/全半角等默认容错下都不可能命中（保守跳过）；
+//   - 后缀 ≤4 字节且末 4 字节（按掩码折叠大小写）相等 → 字面后缀必然命中（直接置名位图）。
+// 末 4 字节含非 ASCII（可能是全角等容错）或后缀 >4 字节时，回退原 匹配单个名字 精判，绝不误杀。
+struct 纯后缀快筛 {
+    bool 可用 = false;
+    bool 区分大小写 = false;
+    bool 仅末4预筛 = false;  // 后缀 >4 字节：末 4 字节只作否定预筛，命中候选仍精判
+    std::uint32_t 尾4 = 0;   // 后缀末 4 字节打包（低位存末字节），区分大小写按原样、否则折小写
+    std::uint32_t 掩码 = 0;  // 仅比较后缀字节对应的低位
+};
+
+inline std::uint32_t 折ASCII小写4(std::uint32_t 值) noexcept {
+    const auto 小写 = [](std::uint32_t 字节) noexcept {
+        return (字节 >= 'A' && 字节 <= 'Z') ? 字节 + 32u : 字节;
+    };
+    return 小写(值 & 0xFFu) | (小写((值 >> 8) & 0xFFu) << 8) |
+           (小写((值 >> 16) & 0xFFu) << 16) | (小写((值 >> 24) & 0xFFu) << 24);
+}
+
+纯后缀快筛 取纯后缀快筛(const 文件名搜索参数 &参数) noexcept {
+    纯后缀快筛 筛;
+    if (参数.目标 != 匹配目标类型::完整文件名 && 参数.目标 != 匹配目标类型::自动) {
+        return 筛;
+    }
+    std::string_view 后缀;
+    std::uint32_t 掩码 = 参数.掩码;
+    if (参数.装配 != nullptr) {
+        const 并行搜索参数 &装配 = *参数.装配;
+        if (装配.m_搜索类型 != 搜索类型::通配符) return 筛;
+        if (!装配.m_通配符匹配器.取唯一ASCII后缀(后缀)) return 筛;
+        掩码 = 装配.m_设置快照.通配符设置();
+        掩码 = 装配.m_同音容错启用 ? (掩码 | 匹配::掩码_同音别字)
+                                  : (掩码 & ~匹配::掩码_同音别字);
+    } else {
+        const std::string_view 模式 = 参数.模式;
+        if (模式.size() < 2 || 模式.front() != '*' ||
+            模式.find('*', 1) != std::string_view::npos ||
+            模式.find('?') != std::string_view::npos) {
+            return 筛;
+        }
+        后缀 = 模式.substr(1);
+    }
+    if (后缀.empty()) return 筛;
+    for (const char 字符 : 后缀) {
+        const unsigned char 字节 = static_cast<unsigned char>(字符);
+        if (字节 == 0 || 字节 >= 0x80) return 筛;
+    }
+    if ((掩码 & 匹配::掩码_星号) == 0) return 筛;
+    if ((掩码 & (匹配::掩码_同音别字 | 匹配::掩码_英文缩写 | 匹配::掩码_反斜杠转义)) != 0) {
+        return 筛;
+    }
+    const std::size_t 取数 = 后缀.size() < 4 ? 后缀.size() : 4;
+    筛.区分大小写 = (掩码 & 匹配::掩码_区分大小写) != 0;
+    筛.仅末4预筛 = 后缀.size() > 4;
+    std::uint32_t 值 = 0;
+    for (std::size_t i = 0; i < 取数; ++i) {
+        std::uint32_t 字节 = static_cast<unsigned char>(后缀[后缀.size() - 1 - i]);
+        if (!筛.区分大小写 && 字节 >= 'A' && 字节 <= 'Z') 字节 += 32u;
+        值 |= 字节 << (8 * i);
+    }
+    筛.尾4 = 值;
+    筛.掩码 = 取数 == 4 ? 0xFFFFFFFFu : ((1u << (8 * 取数)) - 1u);
+    筛.可用 = true;
+    return 筛;
+}
+
 // 旧源 数据库:863-938「阶段1：按段并行扫文件名建命中位图」。
 // 名字池按槽分段，每段独占一段位图字，段间无锁；最后按段 OR 合并成一张只读位图。
 // 位图只表示“这个名字本身能过匹配器”，行层面仍会复验（含别名回退/类型筛选），
@@ -49,6 +125,8 @@ std::optional<算法::位图> 建名命中位图(const 存储::名字池 &名字
         ((槽数 + 段数 - 1) / 段数 + 算法::位图字位数 - 1) / 算法::位图字位数 * 算法::位图字位数;
     算法::位图 结果(槽数);
     std::atomic<bool> 已取消{false};
+    const std::uint64_t 模式特征 = 有效模式特征(参数);
+    const 纯后缀快筛 后缀筛 = 取纯后缀快筛(参数);
 
     平台::并行循环(池, 组, 0, 段数, [&](std::size_t 段号) {
         const std::size_t 起 = 段号 * 段宽;
@@ -60,11 +138,28 @@ std::optional<算法::位图> 建名命中位图(const 存储::名字池 &名字
                 已取消 = true;
                 return;
             }
-            if (!名字池.是否有效(槽)) {
+            // 取特征快筛只读并行特征数组（不随机读记录验有效）：死槽残留特征命中只会多判一次
+            // 死槽，行扫描不会引用死槽；有效名的特征恒非 0，一次顺序读即可筛掉绝大多数槽。
+            const std::uint64_t 特征 = 名字池.取特征快筛(槽);
+            if (模式特征 != 0 && !算法::是否需要匹配(模式特征, 特征)) {
                 continue;
             }
-            const std::uint64_t 特征 = 名字池.取特征(槽);
-            if (参数.模式特征 != 0 && !算法::是否需要匹配(参数.模式特征, 特征)) {
+            if (后缀筛.可用) {
+                const std::uint32_t 尾4 = 名字池.取尾4快筛(槽);
+                if ((尾4 & 0x80808080u) == 0) {
+                    const std::uint32_t 比较 = 后缀筛.区分大小写 ? 尾4 : 折ASCII小写4(尾4);
+                    if ((比较 & 后缀筛.掩码) != 后缀筛.尾4) {
+                        continue;  // 纯 ASCII 末尾且后缀不符：星号通配下必不命中
+                    }
+                    if (!后缀筛.仅末4预筛) {
+                        结果.置位(槽);  // 后缀 ≤4 且末字节相等：字面后缀必然命中
+                        continue;
+                    }
+                }
+                // 末尾含非 ASCII（全角等容错待精判）或后缀 >4：仍走原精判
+                if (匹配单个名字(名字池.取文本(槽), 参数, 特征, 线程序号)) {
+                    结果.置位(槽);
+                }
                 continue;
             }
             if (匹配单个名字(名字池.取文本(槽), 参数, 特征, 线程序号)) {
@@ -218,7 +313,9 @@ std::int32_t 文件名行回调(const 存储::数据库内存 &内存, const 存
         if (参数.装配 != nullptr) {
             // 线程索引必须透传（同 :116/:239）：正则装配按线程槽复用 PCRE2 结果，
             // 硬编码 0 会让 TBB 并行扫描的多线程并发写同一槽（搜索执行.cpp:138 同警告）。
-            return 参数.装配->搜索(缓冲, 0, static_cast<std::size_t>(线程序号)) ? 1 : 0;
+            // 文本特征按完整路径现算（旧源 搜索函数 传 拷贝完整路径 的 名称特征）：
+            // 传 0 会落进 条件数组_是否匹配 的“无特征”分支，绕过 后缀/前缀/包含 快路径与组级预筛。
+            return 参数.装配->搜索(缓冲, 算法::从文本创建(缓冲), static_cast<std::size_t>(线程序号)) ? 1 : 0;
         }
         return 匹配::通配是否匹配(缓冲, 参数.模式, 参数.掩码) ? 1 : 0;
     }
@@ -229,14 +326,22 @@ std::int32_t 文件名行回调(const 存储::数据库内存 &内存, const 存
     }
 
     // 阶段1 名命中位图：位为 0 表示同一参数下这个名字必定不过匹配器，
-    // 直接跳过整串匹配，只保留别名回退。位图覆盖不到（越界/NULL）时照旧现场匹配。
+    // 直接跳过整串匹配，只保留别名回退。位为 1 时名字本身已确认命中
+    //（建名位图只在 匹配单个名字 为真或纯 ASCII 后缀精确相等时置位），
+    // 类型筛选已在上面做完，此处可直接返回，省掉每个命中行重复取文本/精判。
+    if (名命中预筛 != nullptr &&
+        static_cast<std::size_t>(文件索引) < 名命中预筛->成员数() &&
+        名命中预筛->取位(static_cast<std::size_t>(文件索引))) {
+        return 1;
+    }
     const bool 名字可跳过 = 名命中预筛 != nullptr &&
                             static_cast<std::size_t>(文件索引) < 名命中预筛->成员数() &&
                             !名命中预筛->取位(static_cast<std::size_t>(文件索引));
     if (!名字可跳过) {
         // 特征预筛（旧源 搜索函数 内 名称特征 的用途）：模式字符集 ⊄ 名字字符集 → 必不命中
-        if (参数.模式特征 != 0 &&
-            !算法::是否需要匹配(参数.模式特征,
+        const std::uint64_t 模式特征 = 有效模式特征(参数);
+        if (模式特征 != 0 &&
+            !算法::是否需要匹配(模式特征,
                                 名字池.取特征(static_cast<std::size_t>(文件索引)))) {
             // 特征不命中时仍可能命中别名；不直接返回。
         } else {
@@ -288,6 +393,175 @@ std::int32_t 文件名行回调(const 存储::数据库内存 &内存, const 存
     return 0;
 }
 
+// 完整默认查询序快扫：候选恰为全库全部有效行时，直接按区块顺序读行首「文件名索引」，
+// 位图命中才进入行回调（省掉成员位图建设 + 回填两趟全量遍历 + 逐行间接回调）。
+// 仅做加速、不改语义：命中集与旧位图路径一致；别名条目与进度检查点照旧补判，
+// 结束时沿默认查询序精确还原输出顺序。任何条件不满足（有未归并变更/有空闲行）
+// 都返回 false 回落旧路径。
+bool 可快扫完整默认序(const 存储::数据库内存 &内存, const 文件名搜索参数 &参数,
+                      const 存储::别名表 *, std::size_t 候选数) noexcept {
+    const 存储::默认查询顺序 *默认序 = 参数.完整默认查询序;
+    if (默认序 == nullptr) {
+        return false;
+    }
+    if (默认序->待提交数() != 0 || 默认序->条目总数() != 候选数) {
+        return false;
+    }
+    const std::size_t 槽数 = 内存.槽数();
+    const std::size_t 空闲数 = 内存.空闲ID数();
+    return 槽数 >= 空闲数 && 槽数 - 空闲数 == 候选数;
+}
+
+std::size_t 快扫完整默认序(const 存储::数据库内存 &内存, 平台::线程池 &池, 平台::任务组 &组,
+                           const 算法::位图 &名命中, const 文件名搜索参数 &参数,
+                           const 存储::别名表 *别名, const 行查询函数 &行查询,
+                           const 存储::默认查询顺序 &默认序, std::vector<std::int32_t> &返回ID数组) {
+    返回ID数组.clear();
+    const std::size_t 槽数 = 内存.槽数();
+    const std::uint32_t 行宽 = 内存.行宽();
+    if (槽数 == 0 || 行宽 == 0) {
+        return 0;
+    }
+    const std::size_t 区块数 = (槽数 + 存储::区块行数 - 1) / 存储::区块行数;
+    std::vector<std::vector<std::int32_t>> 块命中(区块数);
+    const std::size_t 名字成员数 = 名命中.成员数();
+    平台::并行循环(池, 组, 0, 区块数, [&](std::size_t 块号) {
+        const std::uint8_t *基址 = 内存.取区块基址(块号);
+        if (基址 == nullptr) {
+            return;
+        }
+        const std::size_t 起 = 块号 * 存储::区块行数;
+        const std::size_t 行数 = std::min<std::size_t>(存储::区块行数, 槽数 - 起);
+        auto &命中 = 块命中[块号];
+        const int 线程序号 = tbb::this_task_arena::current_thread_index();
+        const bool 块含归还页 = 内存.区块含归还页(块号);
+        for (std::size_t 内 = 0; 内 < 行数; ++内) {
+            const std::size_t 当前ID = 起 + 内;
+            const std::uint8_t *行 = 基址 + 内 * 行宽;
+            std::int32_t 名字槽;
+            if (块含归还页) {
+                // 含归还页的块逐行走安全寻址；已归还页返回 nullptr，按空行跳过。
+                行 = 内存.取有效行地址(static_cast<std::int32_t>(当前ID));
+                if (行 == nullptr) {
+                    continue;
+                }
+                名字槽 = 内存.取行文件名索引(行);
+            } else {
+                名字槽 = 内存.取行文件名索引(行);
+            }
+            if (名字槽 < 0) {
+                continue;
+            }
+            const bool 名位命中 =
+                static_cast<std::size_t>(名字槽) < 名字成员数 &&
+                名命中.取位(static_cast<std::size_t>(名字槽));
+            // 位图未命中的行在旧路径里也会被回调（用于别名回退与放弃/进度检查）：
+            // 按 任务检查间隔 的整数倍照旧回调一次保持对外事件一致；其余别名行走末尾补充。
+            if (!名位命中 && (当前ID & 任务检查间隔) != 0) {
+                continue;
+            }
+            const std::int32_t 结果 =
+                行查询(内存, static_cast<std::int32_t>(当前ID), 当前ID, 线程序号);
+            if (结果 == 1) {
+                命中.push_back(static_cast<std::int32_t>(当前ID));
+            } else if (结果 == -1) {
+                组.停止执行();
+                break;
+            }
+        }
+    });
+    std::size_t 总数 = 0;
+    for (const auto &块 : 块命中) 总数 += 块.size();
+    返回ID数组.reserve(总数);
+    for (const auto &块 : 块命中) {
+        返回ID数组.insert(返回ID数组.end(), 块.begin(), 块.end());
+    }
+    // 别名条目（通常极少）：逐条补判未在名位图命中的行；这些行的名字不命中但别名
+    // 单独匹配或「文件名 空格 别名」组合匹配可能命中，交同一行回调精判保证不漏。
+    if (参数.别名功能开启 && 别名 != nullptr && 别名->成员数() != 0) {
+        const int 槽号 = tbb::this_task_arena::current_thread_index();
+        const int 线程序号 = 槽号 >= 0 ? 槽号 : 0;
+        for (const auto &项 : 别名->全部条目()) {
+            const std::int32_t ID = 项.first;
+            if (ID < 0 || static_cast<std::size_t>(ID) >= 槽数 || (static_cast<std::size_t>(ID) & 任务检查间隔) == 0) {
+                continue;  // 越界非法 / 进度检查点行已在上方回调处理过
+            }
+            const std::int32_t 名字槽 = 内存.取文件名索引(ID);
+            if (名字槽 < 0) {
+                continue;
+            }
+            if (static_cast<std::size_t>(名字槽) < 名字成员数 &&
+                名命中.取位(static_cast<std::size_t>(名字槽))) {
+                continue;  // 名位图命中的行已在上方处理过
+            }
+            const std::int32_t 结果 =
+                行查询(内存, ID, static_cast<std::size_t>(ID) | 1u, 线程序号);
+            if (结果 == 1) {
+                返回ID数组.push_back(ID);
+                ++总数;
+            } else if (结果 == -1) {
+                组.停止执行();
+                break;
+            }
+        }
+    }
+    if (总数 > 1) {
+        // 按默认查询序精确还原输出序：命中集打位图后沿默认序分段顺序拾取
+        // （与旧位图回填同序；不用 排序子集 的并列键比较，不依赖稳定的同键次序，
+        //  也不用 按行号取 的逐行定位）。各段互不重叠且段拼接顺序=默认序，
+        //  可按段并行拾取后再按段号拼回，顺序完全不变。
+        算法::位图 命中标记(槽数, false);
+        for (const std::int32_t ID : 返回ID数组) {
+            if (ID >= 0 && static_cast<std::size_t>(ID) < 槽数) {
+                命中标记.置位(static_cast<std::size_t>(ID), true);
+            }
+        }
+        struct 默认序段 {
+            const std::int32_t *数据;
+            std::size_t 长;
+        };
+        std::vector<默认序段> 段表;
+        默认序.逐段访问([&](const std::int32_t *段数据, std::size_t 段长) {
+            if (段长 != 0) 段表.push_back({段数据, 段长});
+        });
+        std::vector<std::vector<std::int32_t>> 段命中(段表.size());
+        平台::并行循环(池, 组, 0, 段表.size(), [&](std::size_t 段号) {
+            const 默认序段 &段 = 段表[段号];
+            auto &出 = 段命中[段号];
+            for (std::size_t i = 0; i < 段.长; ++i) {
+                const std::int32_t ID = 段.数据[i];
+                if (ID >= 0 && static_cast<std::size_t>(ID) < 槽数 &&
+                    命中标记.取位(static_cast<std::size_t>(ID))) {
+                    出.push_back(ID);
+                }
+            }
+        });
+        std::vector<std::int32_t> 有序;
+        有序.reserve(总数);
+        for (const auto &段出 : 段命中) {
+            有序.insert(有序.end(), 段出.begin(), 段出.end());
+        }
+        if (有序.size() < 返回ID数组.size()) {
+            // 理论兜底：若命中里混有不属默认序的幽灵 ID，按原命中序补回末尾。
+            算法::位图 已含(槽数, false);
+            for (const std::int32_t ID : 有序) {
+                if (ID >= 0 && static_cast<std::size_t>(ID) < 槽数) {
+                    已含.置位(static_cast<std::size_t>(ID), true);
+                }
+            }
+            for (const std::int32_t ID : 返回ID数组) {
+                if (ID >= 0 && static_cast<std::size_t>(ID) < 槽数 &&
+                    !已含.取位(static_cast<std::size_t>(ID))) {
+                    已含.置位(static_cast<std::size_t>(ID), true);
+                    有序.push_back(ID);
+                }
+            }
+        }
+        返回ID数组.swap(有序);
+    }
+    return 总数;
+}
+
 template <class 顺序源>
 std::size_t 文件名搜索(const 存储::数据库内存 &内存, const 存储::名字池 &名字池,
                        平台::线程池 &池, 平台::任务组 &组,
@@ -306,7 +580,11 @@ std::size_t 文件名搜索(const 存储::数据库内存 &内存, const 存储:
             return 文件名行回调(库, 名字池, 参数, ID, 别名, 序, 线程序号, 预筛);
         };
     std::size_t 命中 = 0;
-    if (走位图路径) {
+    if (预筛 != nullptr &&
+        可快扫完整默认序(内存, 参数, 别名, 查询ID数组.size())) {
+        命中 = 快扫完整默认序(内存, 池, 组, *预筛, 参数, 别名, 行查询,
+                               *参数.完整默认查询序, 返回ID数组);
+    } else if (走位图路径) {
         命中 = 多线程扫描_位图(内存, 池, 组, 查询ID数组, 返回ID数组, 行查询);
     } else {
         命中 = 多线程扫描(内存, 池, 组, 查询ID数组, 返回ID数组, 行查询);

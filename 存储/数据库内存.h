@@ -265,6 +265,34 @@ public:
         if (行 == nullptr) return 空行哨兵;
         return static_cast<std::int32_t>(读有符号字段值(行, m_文件名偏移, m_文件名长度));
     }
+    // 整块顺序扫行热路径：调用方按块取基址 + 行宽自行定位，免掉每行一次 ID→块寻址；
+    // 仅在 已归还页数()==0 时可直接读行字节（归还页已解除提交，不能解引用）。
+    XJS_FORCEINLINE const std::uint8_t* 取区块基址(std::size_t 块号) const noexcept {
+        return 块号 < m_块.size() ? m_块[块号].数据 : nullptr;
+    }
+    XJS_FORCEINLINE std::int32_t 取行文件名索引(const std::uint8_t* 行) const noexcept {
+        return 行 == nullptr
+                   ? 空行哨兵
+                   : static_cast<std::int32_t>(读有符号字段值(行, m_文件名偏移, m_文件名长度));
+    }
+    // 整块行内存是否全部处于已提交状态（无已归还页）；整块直读前先判一次，
+    // 含归还页的块必须逐行走 取有效行地址/取行地址，不能解引用未提交页。
+    [[nodiscard]] bool 区块含归还页(std::size_t 块号) const noexcept {
+        if (m_已归还页数 == 0) {
+            return false;
+        }
+        if (m_每块页数 == 0) {
+            return true;
+        }
+        const std::size_t 页基 = 块号 * m_每块页数;
+        for (std::size_t 页内 = 0; 页内 < m_每块页数; ++页内) {
+            const std::size_t 页 = 页基 + 页内;
+            if (页 >= m_页状态.size() || m_页状态[页] != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
     XJS_FORCEINLINE void 置文件名索引(std::int32_t ID, std::int32_t 值) noexcept {
         std::uint8_t* 行 = 取可写行地址(ID);
         if (行 == nullptr) return;

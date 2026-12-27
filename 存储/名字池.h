@@ -94,6 +94,29 @@ public:
         const std::uint8_t* 记录 = 取记录(槽);
         return (记录 != nullptr && 读引用(记录) > 0) ? m_特征[槽] : 0;
     }
+    // 并行特征数组的原始值（不随机读记录验有效）。仅供名字池级位图预筛热路径：
+    // 死槽若残留特征命中只会多判一次死槽，后续行扫描不会引用它，结果语义不变；
+    // 绝不能拿它替代 取特征 做“这个槽是否有效/能否命中”的语义判定。
+    [[nodiscard]] std::uint64_t 取特征快筛(std::size_t 槽) const noexcept {
+        return 槽 < m_特征.size() ? m_特征[槽] : 0;
+    }
+    // 名字文本末 4 字节的小端打包（不足 4 字节高位补 0）。
+    // 后缀通配 `*<ASCII后缀>` 的名字位图预筛用：按记录长度直接读末 4 字节，纯计算不占常驻数组。
+    // 无效/空洞槽返回 0；死槽残留文本仍可读，最多多判一次，结果语义不变。
+    [[nodiscard]] std::uint32_t 取尾4快筛(std::size_t 槽) const noexcept {
+        const std::uint8_t* 记录 = 取记录(槽);
+        if (记录 == nullptr) {
+            return 0;
+        }
+        const std::size_t 长 = 读长度(记录);
+        const std::uint8_t* 文本 = 记录 + 名字偏移_文本;
+        const std::size_t 数 = 长 < 4 ? 长 : 4;
+        std::uint32_t 值 = 0;
+        for (std::size_t i = 0; i < 数; ++i) {
+            值 |= static_cast<std::uint32_t>(文本[长 - 1 - i]) << (8 * i);
+        }
+        return 值;
+    }
     void 全部清空() noexcept;
 
     // 文件名 blob（v2.2）：[4B 总长（含 8B 头 + 1020B 直方图）][4B 成员数]
