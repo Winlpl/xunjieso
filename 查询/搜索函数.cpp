@@ -40,6 +40,18 @@ private:
     const 存储::数据库内存& m_库;
 };
 
+// 路径字面前段（首个通配符之前）不允许连续分隔符：规范化只统一分隔符方向，
+// 不合并连续分隔符；真实索引路径也不会出现 C:\\dir\\file，若忽略空段会把锚目录
+// 收窄成合法路径并让尾部快路径误放行。
+bool 路径前段含连续分隔符(std::string_view 路径前段, char 分隔) {
+    for (std::size_t i = 1; i < 路径前段.size(); ++i) {
+        if (路径前段[i] == 分隔 && 路径前段[i - 1] == 分隔) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // 路径锚点为目录前缀、余下模式为 "* + 纯 ASCII 无通配后缀"（如 C:\Windows\*.dll）时，
 // 锚子树内行匹配等价于文件名匹配 "*后缀"：前导 * 可吸收任意目录层，后缀不含分隔符/通配符，
 // 匹配结果只由文件名结尾决定。返回归一后的 "*后缀"；不满足则返回空串（不走快速判定）。
@@ -59,9 +71,13 @@ std::string 提取路径尾部等价模式(std::string_view 搜索内容, std::s
     for (char& 字符 : 路径) {
         if (字符 != k分隔 && 平台::是路径分隔符(路径, 字符)) 字符 = k分隔;
     }
-    while (路径.size() > 1 && 路径.back() == k分隔) 路径.pop_back();
+    // 尾部分隔符是字面量，不能剥掉：`C:\dir\*.dll\` / `C:\dir\*\` 在原匹配器里要求路径
+    // 以分隔符结尾（索引里的规范路径从不带尾分隔符，应无命中）；剥掉后会被误当成
+    // `C:\dir\*.dll` / `C:\dir\*` 放行。带尾分隔符的查询一律退回全路径精判。
+    if (路径.size() > 1 && 路径.back() == k分隔) return {};
     const std::size_t 通配 = 路径.find_first_of("*?");
     if (通配 == std::string::npos || 路径[通配] != '*') return {};
+    if (路径前段含连续分隔符(std::string_view(路径).substr(0, 通配), k分隔)) return {};
     const std::size_t 分隔 = 路径.rfind(k分隔, 通配);
     if (分隔 == std::string::npos) return {};
     std::string_view 余下(路径);
@@ -128,11 +144,16 @@ bool 建立路径候选位图(const 搜索环境& 环境, const 并行搜索参�
             字符 = k路径分隔;
         }
     }
-    while (路径.size() > 1 && 路径.back() == k路径分隔) 路径.pop_back();
+    // 尾部分隔符是字面量（索引规范路径不带尾分隔符）：剥掉会把 `C:\dir\*\` 等
+    // 本应无命中的查询误扩成整棵子树，直接退回全路径精判。
+    if (路径.size() > 1 && 路径.back() == k路径分隔) return false;
 
     const std::size_t 通配 = 路径.find_first_of("*?");
     if (通配 == std::string::npos) {
         return false;  // 精确路径不占这个预筛的便宜
+    }
+    if (路径前段含连续分隔符(std::string_view(路径).substr(0, 通配), k路径分隔)) {
+        return false;  // 连续分隔符不能折叠成单分隔符锚路径；退回全路径精判
     }
     bool 只有星 = true;
     for (std::size_t i = 通配; i < 路径.size(); ++i) {
