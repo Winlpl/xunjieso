@@ -2111,6 +2111,374 @@ int main() {
         }
     }
 
+    // ---- SQL 全库窄化 vs 显式候选全扫 差分回归 ----
+    {
+        存储::字段表 表;
+        表.添加("文件名索引", 存储::字段数据类型::整数, 4);
+        表.添加("文件类型", 存储::字段数据类型::字节, 1);
+        表.添加("父索引", 存储::字段数据类型::整数, 4);
+        表.添加("文件编号", 存储::字段数据类型::长整数, 8);
+        存储::数据库内存 库(表);
+        库.预建区块(64);
+        存储::名字池 名池;
+        索引::根ID表 根;
+        索引::父目录子链索引 链;
+        链.确保_容量(64);
+        std::vector<std::int32_t> 全部ID;
+        auto 加行 = [&](const char *名, std::int32_t 父, bool 是目录) -> std::int32_t {
+            const std::int32_t ID = 库.分配ID();
+            库.置文件名索引(ID, 名池.新建(名));
+            库.写字段(ID, "父索引", 父);
+            if (是目录) 库.写字段(ID, "文件类型", 255);
+            全部ID.push_back(ID);
+            return ID;
+        };
+        const char 分隔符 = 迅捷搜::平台::路径分隔符();
+        const char *根名 = (分隔符 == '\\') ? "C:" : "/";
+        const std::int32_t 根ID = 加行(根名, -1, true);
+        根.加入(根ID);
+        链.置位目录(根ID);
+        auto 加目录 = [&](const char *名, std::int32_t 父) {
+            const std::int32_t ID = 加行(名, 父, true);
+            链.置位目录(ID);
+            链.添加子ID(父, ID);
+            return ID;
+        };
+        auto 加文件 = [&](const char *名, std::int32_t 父) {
+            const std::int32_t ID = 加行(名, 父, false);
+            链.添加子ID(父, ID);
+            return ID;
+        };
+        const auto 拼路径 = [&](std::initializer_list<const char *> 段) {
+            std::string 出 = 根名;
+            for (const char *文本 : 段) {
+                if (!出.empty() && 出.back() != 分隔符) 出.push_back(分隔符);
+                出 += 文本;
+            }
+            return 出;
+        };
+        const std::int32_t 用户目录 = 加目录("Users", 根ID);
+        const std::int32_t 小写用户目录 = 加目录("users", 根ID);
+        const std::int32_t 子目录 = 加目录("sub", 用户目录);
+        const std::int32_t 子目录2 = 加目录("sub2", 用户目录);
+        const std::int32_t 空目录 = 加目录("empty", 用户目录);
+        const std::int32_t 空格目录 = 加目录("a b", 根ID);
+        const std::int32_t 文目录 = 加目录("文", 根ID);
+        std::vector<std::int32_t> 文件IDs;
+        文件IDs.push_back(加文件("a.txt", 用户目录));
+        文件IDs.push_back(加文件("b.dll", 用户目录));
+        文件IDs.push_back(加文件("a*b", 用户目录));
+        文件IDs.push_back(加文件("a?b", 用户目录));
+        文件IDs.push_back(加文件("A.TXT", 用户目录));
+        文件IDs.push_back(加文件("foo%bar", 用户目录));
+        文件IDs.push_back(加文件("foo_bar", 用户目录));
+        文件IDs.push_back(加文件("x用户.txt", 用户目录));
+        文件IDs.push_back(加文件("only.txt", 小写用户目录));
+        文件IDs.push_back(加文件("c.txt", 子目录));
+        文件IDs.push_back(加文件("nested.dll", 子目录));
+        文件IDs.push_back(加文件("*", 子目录));
+        文件IDs.push_back(加文件("?", 子目录));
+        文件IDs.push_back(加文件("a b.txt", 子目录));
+        文件IDs.push_back(加文件("d.txt", 子目录2));
+        文件IDs.push_back(加文件("space.txt", 空格目录));
+        文件IDs.push_back(加文件("w.txt", 文目录));
+        (void)空目录;
+        std::vector<std::string> 路径样本{
+            拼路径({"Users"}), 拼路径({"Users", "a.txt"}), 拼路径({"Users", "sub"}),
+            拼路径({"Users", "a*b"}), 拼路径({"Users", "a?b"}), 拼路径({"Users", "foo%bar"}),
+            拼路径({"users"}), 拼路径({"sub2"}), 拼路径({"a b"}),
+        };
+        搜索设置 设置;
+        SQL执行环境 环境;
+        环境.库 = &库;
+        环境.名字池 = &名池;
+        环境.根表 = &根;
+        环境.子链 = &链;
+        auto SQL串 = [](const std::string &原文) {
+            std::string 出 = "'";
+            for (const char 字符 : 原文) {
+                if (字符 == '\'') 出 += "''";
+                else 出.push_back(字符);
+            }
+            出.push_back('\'');
+            return 出;
+        };
+        auto LIKE字面 = [](const std::string &原文) {
+            std::string 出;
+            for (const char 字符 : 原文) {
+                if (字符 == '\\') 出 += "\\\\";
+                else 出.push_back(字符);
+            }
+            return 出;
+        };
+        int 差分失败 = 0;
+        auto 执行一次 = [&](const std::string &SQL文本, const std::vector<std::int32_t> &候选,
+                          std::vector<std::int32_t> &返回) {
+            并行搜索参数 参数;
+            std::string 装配错误;
+            初始化输入 装配输入;
+            装配输入.搜索内容 = SQL文本;
+            装配输入.设置 = &设置;
+            装配输入.指定类型 = 搜索类型::SQL语句;
+            if (!参数.初始化(装配输入, 装配错误)) return false;
+            SQL::SQL输出列表 输出;
+            std::string 执行错误;
+            return 查询SQL语句(参数, 环境, 候选, 返回, 输出, 执行错误);
+        };
+        auto 检查 = [&](const std::string &SQL文本) {
+            std::vector<std::int32_t> 窄化返回;
+            std::vector<std::int32_t> 全扫返回;
+            const bool 窄化成 = 执行一次(SQL文本, {}, 窄化返回);
+            const bool 全扫成 = 执行一次(SQL文本, 全部ID, 全扫返回);
+            if (!窄化成 || !全扫成 || 窄化返回 != 全扫返回) {
+                ++差分失败;
+                if (差分失败 <= 12) {
+                    std::printf("[SQL差分] %s\n  窄化成=%d 全扫成=%d 窄化=%zu 全扫=%zu SQL=%s\n",
+                                窄化成 == 全扫成 && 窄化返回 == 全扫返回 ? "" : "不一致",
+                                窄化成 ? 1 : 0, 全扫成 ? 1 : 0, 窄化返回.size(), 全扫返回.size(),
+                                SQL文本.c_str());
+                }
+            }
+        };
+        for (const std::string &路径 : 路径样本) {
+            const std::string SQL路径 = SQL串(路径);
+            const std::string LIKE路径 = LIKE字面(路径);
+            检查("SELECT id FROM alltable WHERE path = " + SQL路径);
+            检查("SELECT id FROM alltable WHERE path = " + SQL串(路径 + 分隔符));
+            检查("SELECT id FROM alltable WHERE parentpath = " + SQL路径);
+            检查("SELECT id FROM alltable WHERE parentpath = " + SQL串(路径 + 分隔符));
+            检查("SELECT id FROM alltable WHERE path LIKE " + SQL串(LIKE路径));
+            检查("SELECT id FROM alltable WHERE path LIKE " + SQL串(LIKE路径 + "%"));
+            检查("SELECT id FROM alltable WHERE path LIKE " + SQL串(LIKE路径 + "*"));
+            检查("SELECT id FROM alltable WHERE parentpath LIKE " + SQL串(LIKE路径 + "%"));
+            检查("SELECT id FROM alltable WHERE lower(path) LIKE " +
+                 SQL串(LIKE路径 + "%"));
+        }
+        for (const char *模式 : {"%Users%", "%users%", "%SUB%", "%a%", "%a_b%", "%foo%bar%",
+                                 "%foo\\%bar%", "%a\\*b%", "%a\\?b%", "%a?b%", "%.txt",
+                                 "C:%", "%", "", "%\\%", "%/%"}) {
+            检查(std::string("SELECT id FROM alltable WHERE path LIKE ") + SQL串(模式));
+            检查(std::string("SELECT id FROM alltable WHERE path ILIKE ") + SQL串(模式));
+            检查(std::string("SELECT id FROM alltable WHERE parentpath LIKE ") + SQL串(模式));
+            检查(std::string("SELECT id FROM alltable WHERE anyparent LIKE ") + SQL串(模式));
+            检查(std::string("SELECT id FROM alltable WHERE fname LIKE ") + SQL串(模式));
+            检查(std::string("SELECT id FROM alltable WHERE path LIKE ") + SQL串(模式) +
+                 " OR path ILIKE " + SQL串(模式));
+            检查(std::string("SELECT id FROM alltable WHERE NOT (path LIKE ") + SQL串(模式) +
+                 " )");
+        }
+        检查("SELECT id FROM alltable WHERE path LIKE 'C:\\\\Users\\\\%' AND fname = 'a.txt'");
+        检查("SELECT id FROM alltable WHERE path LIKE 'C:\\\\Users\\\\%' AND fname = 'A.TXT'");
+        检查("SELECT id FROM alltable WHERE path LIKE 'C:\\\\Users\\\\%' AND fname IN ('a.txt', 'b.dll')");
+        检查("SELECT id FROM alltable WHERE path LIKE 'C:\\\\Users\\\\%' AND parentid = " +
+              std::to_string(用户目录));
+        检查("SELECT id FROM alltable WHERE parentpath LIKE 'C:\\\\Users\\\\%' AND fname = 'a.txt'");
+        检查("SELECT id FROM alltable WHERE path LIKE '%Users%' ORDER BY id DESC LIMIT 4 OFFSET 1");
+        检查("SELECT id FROM alltable WHERE path LIKE '%Users%' LIMIT 0");
+        检查("SELECT count(*) FROM alltable WHERE path LIKE '%Users%'");
+        检查("SELECT id FROM alltable WHERE fname = 'a.txt'");
+        检查("SELECT id FROM alltable WHERE fname = 'A.TXT'");
+        检查("SELECT id FROM alltable WHERE fname = '*'");
+        检查("SELECT id FROM alltable WHERE fname LIKE '\\*'");
+        检查("SELECT id FROM alltable WHERE fname LIKE '\\*' ESCAPE '\\'");
+        检查("SELECT id FROM alltable WHERE fname LIKE '!*' ESCAPE '!'");
+        检查("SELECT id FROM alltable WHERE fname LIKE 'a\\*b' ESCAPE '\\'");
+        检查("SELECT id FROM alltable WHERE fname LIKE 'a\\?b' ESCAPE '\\'");
+        断言(差分失败 == 0, "SQL 全库窄化与显式候选全扫结果一致");
+    }
+
+    // ---- SQL 线程行缓存跨查询失效回归（目录改名后同一线程缓存不得复用旧路径）----
+    {
+        存储::字段表 表;
+        表.添加("文件名索引", 存储::字段数据类型::整数, 4);
+        表.添加("文件类型", 存储::字段数据类型::字节, 1);
+        表.添加("父索引", 存储::字段数据类型::整数, 4);
+        表.添加("文件编号", 存储::字段数据类型::长整数, 8);
+        存储::数据库内存 库(表);
+        库.预建区块(16);
+        存储::名字池 名池;
+        索引::根ID表 根;
+        索引::父目录子链索引 链;
+        链.确保_容量(16);
+        auto 加行 = [&](const char *名, std::int32_t 父, bool 是目录) -> std::int32_t {
+            const std::int32_t ID = 库.分配ID();
+            库.置文件名索引(ID, 名池.新建(名));
+            库.写字段(ID, "父索引", 父);
+            if (是目录) 库.写字段(ID, "文件类型", 255);
+            return ID;
+        };
+        const char 分隔符 = 迅捷搜::平台::路径分隔符();
+        const std::int32_t 根ID = 加行(分隔符 == '\\' ? "C:" : "/", -1, true);
+        根.加入(根ID);
+        链.置位目录(根ID);
+        const std::int32_t 目录ID = 加行("OldDir", 根ID, true);
+        链.置位目录(目录ID);
+        链.添加子ID(根ID, 目录ID);
+        const std::int32_t 文件ID = 加行("a.txt", 目录ID, false);
+        链.添加子ID(目录ID, 文件ID);
+        搜索设置 设置;
+        SQL执行环境 环境;
+        环境.库 = &库;
+        环境.名字池 = &名池;
+        环境.根表 = &根;
+        环境.子链 = &链;
+        auto 跑SQL = [&](const std::string &SQL文本, std::vector<std::int32_t> &返回) {
+            并行搜索参数 参数;
+            std::string 装配错误;
+            初始化输入 装配输入;
+            装配输入.搜索内容 = SQL文本;
+            装配输入.设置 = &设置;
+            装配输入.指定类型 = 搜索类型::SQL语句;
+            if (!参数.初始化(装配输入, 装配错误)) return false;
+            SQL::SQL输出列表 输出;
+            std::string 执行错误;
+            return 查询SQL语句(参数, 环境, {}, 返回, 输出, 执行错误);
+        };
+        std::vector<std::int32_t> 返回;
+        const std::string 查旧 = "SELECT id FROM alltable WHERE id = " +
+                                 std::to_string(文件ID) +
+                                 " AND path LIKE '%OldDir%'";
+        断言(跑SQL(查旧, 返回) && 返回.size() == 1 && 返回[0] == 文件ID,
+             "SQL 线程行缓存：改名查询前旧路径命中");
+        // 模拟同步线程原地修改目录名（目录行 ID 不变，仅文件名槽指向新名字）。
+        库.置文件名索引(目录ID, 名池.新建("NewDir"));
+        const std::string 查新 = "SELECT id FROM alltable WHERE id = " +
+                                 std::to_string(文件ID) +
+                                 " AND path LIKE '%NewDir%'";
+        返回.clear();
+        const bool 新路径成功 = 跑SQL(查新, 返回);
+        断言(新路径成功 && 返回.size() == 1 && 返回[0] == 文件ID,
+             "SQL 线程行缓存：目录改名后新查询必须使用新路径");
+        const std::string 查旧不该中 = "SELECT id FROM alltable WHERE id = " +
+                                       std::to_string(文件ID) +
+                                       " AND path LIKE '%OldDir%'";
+        返回.clear();
+        断言(跑SQL(查旧不该中, 返回) && 返回.empty(),
+             "SQL 线程行缓存：目录改名后旧路径查询不得命中");
+    }
+
+    // ---- SQL 路径拼接：根名自带尾分隔符（POSIX 根 "/" / Windows 模拟 "C:\"）不得拼出重复分隔符 ----
+    {
+        存储::字段表 表;
+        表.添加("文件名索引", 存储::字段数据类型::整数, 4);
+        表.添加("文件类型", 存储::字段数据类型::字节, 1);
+        表.添加("父索引", 存储::字段数据类型::整数, 4);
+        表.添加("文件编号", 存储::字段数据类型::长整数, 8);
+        存储::数据库内存 库(表);
+        库.预建区块(16);
+        存储::名字池 名池;
+        索引::根ID表 根;
+        索引::父目录子链索引 链;
+        链.确保_容量(16);
+        auto 加行 = [&](const std::string &名, std::int32_t 父, bool 是目录) -> std::int32_t {
+            const std::int32_t ID = 库.分配ID();
+            库.置文件名索引(ID, 名池.新建(名));
+            库.写字段(ID, "父索引", 父);
+            if (是目录) 库.写字段(ID, "文件类型", 255);
+            return ID;
+        };
+        const char 分隔符 = 迅捷搜::平台::路径分隔符();
+        const std::string 根名 = (分隔符 == '\\') ? std::string("C:\\") : std::string("/");
+        const std::int32_t 根ID = 加行(根名, -1, true);
+        根.加入(根ID);
+        链.置位目录(根ID);
+        const std::int32_t 目录ID = 加行("Users", 根ID, true);
+        链.置位目录(目录ID);
+        链.添加子ID(根ID, 目录ID);
+        const std::int32_t 文件ID = 加行("a.txt", 目录ID, false);
+        链.添加子ID(目录ID, 文件ID);
+        std::string 期望父路径 = 根名;
+        if (期望父路径.empty() || 期望父路径.back() != 分隔符) 期望父路径.push_back(分隔符);
+        期望父路径 += "Users";
+        std::string 期望路径 = 期望父路径;
+        期望路径.push_back(分隔符);
+        期望路径 += "a.txt";
+        搜索设置 设置;
+        SQL执行环境 环境;
+        环境.库 = &库;
+        环境.名字池 = &名池;
+        环境.根表 = &根;
+        环境.子链 = &链;
+        auto 跑SQL = [&](const std::string &SQL文本, std::vector<std::int32_t> &返回) {
+            并行搜索参数 参数;
+            std::string 装配错误;
+            初始化输入 装配输入;
+            装配输入.搜索内容 = SQL文本;
+            装配输入.设置 = &设置;
+            装配输入.指定类型 = 搜索类型::SQL语句;
+            if (!参数.初始化(装配输入, 装配错误)) return false;
+            SQL::SQL输出列表 输出;
+            std::string 执行错误;
+            return 查询SQL语句(参数, 环境, {}, 返回, 输出, 执行错误);
+        };
+        std::vector<std::int32_t> 返回;
+        const std::string 查路径 = "SELECT id FROM alltable WHERE id = " +
+                                   std::to_string(文件ID) + " AND path = '" + 期望路径 + "'";
+        断言(跑SQL(查路径, 返回) && 返回.size() == 1 && 返回[0] == 文件ID,
+             "SQL 路径拼接：根名尾分隔符不产生重复分隔符");
+        const std::string 查父路径 = "SELECT id FROM alltable WHERE id = " +
+                                     std::to_string(文件ID) + " AND parentpath = '" +
+                                     期望父路径 + "'";
+        返回.clear();
+        断言(跑SQL(查父路径, 返回) && 返回.size() == 1 && 返回[0] == 文件ID,
+             "SQL 父路径拼接：根名尾分隔符不产生重复分隔符");
+    }
+
+    // ---- SQL LIKE 常量特征：未转义 * / ? 是通配符，不得要求行文本真的含 * / ? 字符 ----
+    {
+        存储::字段表 表;
+        表.添加("文件名索引", 存储::字段数据类型::整数, 4);
+        表.添加("文件类型", 存储::字段数据类型::字节, 1);
+        表.添加("父索引", 存储::字段数据类型::整数, 4);
+        表.添加("文件编号", 存储::字段数据类型::长整数, 8);
+        存储::数据库内存 库(表);
+        库.预建区块(16);
+        存储::名字池 名池;
+        索引::根ID表 根;
+        索引::父目录子链索引 链;
+        链.确保_容量(16);
+        auto 加行 = [&](const char *名, std::int32_t 父, bool 是目录) -> std::int32_t {
+            const std::int32_t ID = 库.分配ID();
+            库.置文件名索引(ID, 名池.新建(名));
+            库.写字段(ID, "父索引", 父);
+            if (是目录) 库.写字段(ID, "文件类型", 255);
+            return ID;
+        };
+        const std::int32_t 根ID = 加行("C:", -1, true);
+        根.加入(根ID);
+        链.置位目录(根ID);
+        const std::int32_t 星文件ID = 加行("axxb", 根ID, false);
+        链.添加子ID(根ID, 星文件ID);
+        const std::int32_t 问文件ID = 加行("axb", 根ID, false);
+        链.添加子ID(根ID, 问文件ID);
+        搜索设置 设置;
+        SQL执行环境 环境;
+        环境.库 = &库;
+        环境.名字池 = &名池;
+        环境.根表 = &根;
+        环境.子链 = &链;
+        auto 跑SQL = [&](const std::string &SQL文本, std::vector<std::int32_t> &返回) {
+            并行搜索参数 参数;
+            std::string 装配错误;
+            初始化输入 装配输入;
+            装配输入.搜索内容 = SQL文本;
+            装配输入.设置 = &设置;
+            装配输入.指定类型 = 搜索类型::SQL语句;
+            if (!参数.初始化(装配输入, 装配错误)) return false;
+            SQL::SQL输出列表 输出;
+            std::string 执行错误;
+            return 查询SQL语句(参数, 环境, {}, 返回, 输出, 执行错误);
+        };
+        std::vector<std::int32_t> 返回;
+        断言(跑SQL("SELECT id FROM alltable WHERE fname LIKE 'a*b'", 返回) &&
+                返回.size() == 2 && 返回[0] == 星文件ID && 返回[1] == 问文件ID,
+             "SQL LIKE 常量特征：未转义 * 作通配符命中 axxb 与 axb");
+        返回.clear();
+        断言(跑SQL("SELECT id FROM alltable WHERE fname LIKE 'a?b'", 返回) &&
+                返回.size() == 1 && 返回[0] == 问文件ID,
+             "SQL LIKE 常量特征：未转义 ? 作通配符不得要求名字含 ?");
+    }
+
     // ---- 多重搜索链执行（旧源 文件搜索:2586-2717）----
     {
         auto 建表 = [] {

@@ -231,14 +231,16 @@ void 数据库行取值::建立缓存() const {
             if (链[i].empty()) {
                 continue;
             }
-            if (!m_父路径.empty()) {
+            if (!m_父路径.empty() &&
+                !迅捷搜::平台::是路径分隔符(std::string_view(m_父路径), m_父路径.back())) {
                 m_父路径.push_back(迅捷搜::平台::路径分隔符());
             }
             m_父路径.append(链[i]);
         }
     }
     m_文件路径.assign(m_父路径);
-    if (!m_文件路径.empty()) {
+    if (!m_文件路径.empty() &&
+        !迅捷搜::平台::是路径分隔符(std::string_view(m_文件路径), m_文件路径.back())) {
         m_文件路径.push_back(迅捷搜::平台::路径分隔符());
     }
     m_文件路径.append(自身名());

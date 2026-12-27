@@ -61,6 +61,45 @@ public:
     const 存储::数据库内存 &库() const noexcept { return m_库; }
     // 文件内容虚拟字段可能读大文件；SQL 扫描/排序前注入取消回调，读盘途中可放弃。
     void 置取消(std::function<bool()> 取消) { m_取消 = std::move(取消); }
+    // 线程级行对象跨 SQL 查询复用：同步线程可能原地改名/改父/改属性，查询入口必须
+    // 清掉跨查询缓存，否则同一行 ID 会读到上一查询缓存的旧路径/旧正文/旧预筛结论。
+    // 只清状态，不释放缓冲容量，不增加常驻内存。
+    void 重置查询缓存() noexcept {
+        m_有缓存 = false;
+        m_缓存ID = -2;
+        m_父路径.clear();
+        m_文件路径.clear();
+        m_父名称.clear();
+        m_根名称.clear();
+        m_层数 = 0;
+        m_缓存父ID = -2;
+        m_缓存上一行ID = -2;
+        m_缓存上一行是目录 = false;
+        m_缓存上一行层数 = 0;
+        m_缓存上一行名 = {};
+        m_缓存上一行路径.clear();
+        m_缓存上一行根名称.clear();
+        m_轻根名父ID = -2;
+        m_轻根名.clear();
+        m_轻层数父ID = -2;
+        m_轻层数 = 0;
+        m_缓存特征父ID = -2;
+        m_有父路径特征 = false;
+        m_缓存父路径特征 = 0;
+        m_缓存组件父ID = -2;
+        m_有组件缓存 = false;
+        m_缓存组件父命中 = false;
+        m_缓存组件掩码 = 0;
+        m_缓存组件模式.clear();
+        m_路径段ID = -2;
+        m_路径段.clear();
+        m_内容缓存ID = -2;
+        m_内容缓存有效 = false;
+        m_文件内容.clear();
+        m_属性文本ID = -2;
+        m_属性文本值 = -1;
+        m_属性文本.clear();
+    }
 
     bool 取布尔(列类型 列) const override;
     std::int64_t 取整数(列类型 列) const override;
