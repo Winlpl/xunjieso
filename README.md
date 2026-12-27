@@ -120,6 +120,120 @@ int n = xjs_result_GetCount(r);
 
 头文件 `xunjieso.h` 里有一张 27 列的 `alltable` 表结构说明，看完就能写第一条 SQL。272 个导出全走 C ABI，返回字符串的接口永远不会返回空指针，失败也给可读文本加错误码。
 
+## 性能实测
+
+> 实测日期：2026-12-28。测试进程独立加载 `xunjieso.dll` 和真实索引库，不包含界面绘制与磁盘遍历；耗时为引擎内部 `xjs_result_GetElapsed`，外部耗时受线程调度和 API 等待影响通常再加 7～15 ms。多次运行存在约 1～3 ms 抖动。
+
+### 测试环境
+
+| 项目 | 配置 |
+|---|---|
+| CPU | **AMD Ryzen 7 7700 8-Core Processor**（8 核 16 线程） |
+| 内存 | 32 GB |
+| 操作系统 | Windows 11 企业版 64 位 |
+| 索引库文件 | 167.93 MiB（176,091,689 字节） |
+| 索引加载耗时 | 约 0.84～0.99 秒 |
+
+### 数据规模与内存占用
+
+| 项目 | 数值 |
+|---|---:|
+| 总记录数 | **6,401,397** |
+| 文件记录 | **5,642,026** |
+| 目录记录 | **759,371** |
+| 数据库槽位 | 6,401,400（空槽 3） |
+| 唯一文件名池成员 | **3,169,529** |
+| 空闲时引擎自报内存 | **409.87 MiB**（429,777,907 字节） |
+| 进程专用内存 | **423.52 MiB** |
+| 进程工作集 | **429.34 MiB** |
+| 峰值工作集 | **501.94 MiB** |
+| 销毁引擎后进程专用/工作集 | 8.6 MiB / 17.0 MiB |
+
+引擎自报内存明细：
+
+| 内存区域 | 占用 |
+|---|---:|
+| 数据表 | 183.27 MB |
+| 文件名池合计 | 155.91 MB |
+| ├ 文件名 Blob 等内容 | 95.38 MB |
+| ├ 文件名槽表 | 24.21 MB |
+| ├ 文件名特征表 | 24.21 MB |
+| └ 文件名排序表 | 12.11 MB |
+| 父目录子链 + 编号 + 根表索引 | 39.07 MB |
+| 默认查询顺序 | 30.52 MB |
+| 别名占用 | 1.06 MB |
+| 其它字段/配置/引擎结构 | 约 0.04 MB |
+
+### 通配符查询
+
+通配符默认忽略大小写，带全半角容错：`。` 与 `.` 互认，`。` 与 `．` 不互认。
+
+| 查询 | 命中数 | 引擎耗时 |
+|---|---:|---:|
+| `*.exe` | 25,814 | 8 ms |
+| `*。exe` | 25,814 | 19 ms |
+| `*.pdf` | 245 | 9 ms |
+| `*.tar.gz` | 137 | 8 ms |
+| `*报告*` | 182 | 8 ms |
+| `你好` | 1 | 7 ms |
+| `文档*` | 18 | 8 ms |
+| `你好*` | 0 | 7 ms |
+
+### 正则查询
+
+正则按文件名匹配，默认对 ASCII 字母忽略大小写。
+
+| 查询 | 命中数 | 引擎耗时 |
+|---|---:|---:|
+| `\.exe$` | 25,814 | 22 ms |
+| `\.(pdf\|docx)$` | 421 | 21 ms |
+| `^setup.*\.exe$` | 129 | 20 ms |
+| `(安装\|setup\|install).*\.exe$` | 690 | 26 ms |
+| `^Snail.*` | 363 | 19 ms |
+| `^[0-9]+$` | 94,469 | 19 ms |
+| `20[0-9]{2}.*\.(pdf\|docx)$` | 29 | 23 ms |
+| `\.(xlsx\|xls)$` | 141 | 21 ms |
+
+### SQL 查询
+
+SQL 使用 `alltable` 表（PostgreSQL 只读语法）：
+
+| SQL | 结果 | 引擎耗时 |
+|---|---:|---:|
+| `SELECT COUNT(*) AS cnt FROM alltable` | 6,401,397 | 0 ms |
+| `SELECT COUNT(*) AS files FROM alltable WHERE IsDir=0` | 5,642,026 | 43 ms |
+| `SELECT COUNT(*) AS dirs FROM alltable WHERE IsDir=1` | 759,371 | 21 ms |
+| `SELECT COUNT(*) AS exe_lower FROM alltable WHERE IsDir=0 AND Ext='exe'` | 25,503 | 63 ms |
+| `SELECT COUNT(*) AS exe_ci FROM alltable WHERE IsDir=0 AND Ext ILIKE 'exe'` | 25,808 | 67 ms |
+| `SELECT COUNT(*) AS large FROM alltable WHERE IsDir=0 AND Size >= 100000000` | 5,350 | 31 ms |
+| `SELECT COUNT(*) AS report_files FROM alltable WHERE IsDir=0 AND FName LIKE '%报告%'` | 178 | 53 ms |
+| `SELECT Path, Size FROM alltable WHERE IsDir=0 ORDER BY Size DESC LIMIT 5` | 5 行 | 54 ms |
+| `SELECT FName, Size FROM alltable WHERE IsDir=0 AND Ext='exe' ORDER BY Size DESC LIMIT 5` | 5 行 | 68 ms |
+| `SELECT Ext, COUNT(*) AS cnt FROM alltable WHERE IsDir=0 AND Ext <> '' GROUP BY Ext ORDER BY cnt DESC LIMIT 8` | 8 组 | 551 ms |
+
+`Ext='exe'` 区分大小写，只统计小写扩展名（25,503）；`Ext ILIKE 'exe'` 忽略大小写（25,808 个文件）；再加上 6 个以 `.exe` 命名的目录，正好等于通配符 `*.exe` / 正则 `\.exe$` 的 25,814。
+
+文件数最多的 8 个扩展名（`GROUP BY Ext` 实测）：
+
+| 扩展名 | 文件数 |
+|---|---:|
+| `dat` | 1,711,299 |
+| `png` | 515,215 |
+| `go` | 230,680 |
+| `js` | 207,742 |
+| `xml` | 179,453 |
+| `dll` | 159,254 |
+| `txt` | 158,185 |
+| `h` | 126,224 |
+
+按大小排序的前三大文件为 68.46 GB、48.27 GB、22.85 GB；`Ext='exe'` 中最大的三个为 2.64 GB、2.40 GB、1.65 GB。
+
+### 准确性说明
+
+- `*.exe`、`*。exe`、`\.exe$` 与 SQL `FName ILIKE '%.exe'` 均命中 **25,814** 条，口径一致；
+- 全角句号 `。`（U+3002）与 `.` 互认、与 `．` 不互认，通配符预筛和匹配语义保持一致；
+- 核心与回归测试全部通过，条件匹配器与通配内核差分校验 80,160 组、差异 0。
+
 ## 构建
 
 

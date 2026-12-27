@@ -83,6 +83,120 @@ int n = xjs_result_GetCount(r);
 
 The `xunjieso.h` header documents the 27-column `alltable` schema, which is enough to write your first SQL query. All 235 exports use the C ABI; functions returning strings never return a null pointer and provide a readable error message plus an error code on failure.
 
+## Benchmarks
+
+> Measured on 2026-12-28. A standalone process loaded `xunjieso.dll` and a real index file; UI rendering and disk traversal are excluded. Query times are the engine's internal `xjs_result_GetElapsed`; external wall time typically adds 7–15 ms for thread scheduling and API synchronization. Run-to-run variance is about 1–3 ms.
+
+### Test environment
+
+| Item | Configuration |
+|---|---|
+| CPU | **AMD Ryzen 7 7700 8-Core Processor** (8 cores / 16 threads) |
+| Memory | 32 GB |
+| OS | Windows 11 Enterprise 64-bit |
+| Index file | 167.93 MiB (176,091,689 bytes) |
+| Index load time | about 0.84–0.99 s |
+
+### Data scale and memory usage
+
+| Item | Value |
+|---|---:|
+| Total records | **6,401,397** |
+| File records | **5,642,026** |
+| Directory records | **759,371** |
+| Database slots | 6,401,400 (3 free) |
+| Unique names in the name pool | **3,169,529** |
+| Engine-reported memory (idle) | **409.87 MiB** (429,777,907 bytes) |
+| Process private memory | **423.52 MiB** |
+| Process working set | **429.34 MiB** |
+| Peak working set | **501.94 MiB** |
+| Process private / working set after destroy | 8.6 MiB / 17.0 MiB |
+
+Engine-reported memory breakdown:
+
+| Region | Usage |
+|---|---:|
+| Data table | 183.27 MB |
+| Name pool total | 155.91 MB |
+| ├ File-name blobs and related data | 95.38 MB |
+| ├ File-name slot table | 24.21 MB |
+| ├ File-name feature table | 24.21 MB |
+| └ File-name sort table | 12.11 MB |
+| Parent-child links + IDs + root index | 39.07 MB |
+| Default query order | 30.52 MB |
+| Aliases | 1.06 MB |
+| Other fields/config/engine structures | about 0.04 MB |
+
+### Wildcard queries
+
+Wildcards are case-insensitive by default and tolerate full-width/half-width variants: `。` and `.` match each other, while `。` and `．` do not.
+
+| Query | Hits | Engine time |
+|---|---:|---:|
+| `*.exe` | 25,814 | 8 ms |
+| `*。exe` | 25,814 | 19 ms |
+| `*.pdf` | 245 | 9 ms |
+| `*.tar.gz` | 137 | 8 ms |
+| `*报告*` | 182 | 8 ms |
+| `你好` | 1 | 7 ms |
+| `文档*` | 18 | 8 ms |
+| `你好*` | 0 | 7 ms |
+
+### Regular-expression queries
+
+Regular expressions match file names and are case-insensitive for ASCII letters by default.
+
+| Query | Hits | Engine time |
+|---|---:|---:|
+| `\.exe$` | 25,814 | 22 ms |
+| `\.(pdf\|docx)$` | 421 | 21 ms |
+| `^setup.*\.exe$` | 129 | 20 ms |
+| `(安装\|setup\|install).*\.exe$` | 690 | 26 ms |
+| `^Snail.*` | 363 | 19 ms |
+| `^[0-9]+$` | 94,469 | 19 ms |
+| `20[0-9]{2}.*\.(pdf\|docx)$` | 29 | 23 ms |
+| `\.(xlsx\|xls)$` | 141 | 21 ms |
+
+### SQL queries
+
+SQL queries use the `alltable` table (read-only PostgreSQL syntax):
+
+| SQL | Result | Engine time |
+|---|---:|---:|
+| `SELECT COUNT(*) AS cnt FROM alltable` | 6,401,397 | 0 ms |
+| `SELECT COUNT(*) AS files FROM alltable WHERE IsDir=0` | 5,642,026 | 43 ms |
+| `SELECT COUNT(*) AS dirs FROM alltable WHERE IsDir=1` | 759,371 | 21 ms |
+| `SELECT COUNT(*) AS exe_lower FROM alltable WHERE IsDir=0 AND Ext='exe'` | 25,503 | 63 ms |
+| `SELECT COUNT(*) AS exe_ci FROM alltable WHERE IsDir=0 AND Ext ILIKE 'exe'` | 25,808 | 67 ms |
+| `SELECT COUNT(*) AS large FROM alltable WHERE IsDir=0 AND Size >= 100000000` | 5,350 | 31 ms |
+| `SELECT COUNT(*) AS report_files FROM alltable WHERE IsDir=0 AND FName LIKE '%报告%'` | 178 | 53 ms |
+| `SELECT Path, Size FROM alltable WHERE IsDir=0 ORDER BY Size DESC LIMIT 5` | 5 rows | 54 ms |
+| `SELECT FName, Size FROM alltable WHERE IsDir=0 AND Ext='exe' ORDER BY Size DESC LIMIT 5` | 5 rows | 68 ms |
+| `SELECT Ext, COUNT(*) AS cnt FROM alltable WHERE IsDir=0 AND Ext <> '' GROUP BY Ext ORDER BY cnt DESC LIMIT 8` | 8 groups | 551 ms |
+
+`Ext='exe'` is case-sensitive and counts lowercase extensions only (25,503); `Ext ILIKE 'exe'` is case-insensitive (25,808 files). Adding the 6 directories named with a `.exe` suffix gives exactly the 25,814 hits returned by wildcard `*.exe` and regex `\.exe$`.
+
+Top 8 extensions by file count (`GROUP BY Ext`):
+
+| Extension | Files |
+|---|---:|
+| `dat` | 1,711,299 |
+| `png` | 515,215 |
+| `go` | 230,680 |
+| `js` | 207,742 |
+| `xml` | 179,453 |
+| `dll` | 159,254 |
+| `txt` | 158,185 |
+| `h` | 126,224 |
+
+The three largest files are 68.46 GB, 48.27 GB, and 22.85 GB; the three largest `.exe` files are 2.64 GB, 2.40 GB, and 1.65 GB.
+
+### Accuracy notes
+
+- `*.exe`, `*。exe`, `\.exe$`, and SQL `FName ILIKE '%.exe'` all return **25,814** hits;
+- full-width `。` (U+3002) matches `.` but not `．`, consistently across prefiltering and final matching;
+- all core and regression tests pass, and differential checks between the condition matcher and the wildcard kernel cover 80,160 cases with 0 differences.
+
 ## Build
 
 - CMake 3.24+, C++20. MSVC on Windows; GCC or Clang on Linux/macOS.
