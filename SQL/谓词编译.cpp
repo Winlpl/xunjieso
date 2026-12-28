@@ -427,6 +427,7 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
         const bool 不区分 = (k == "AEXPR_ILIKE" || k == "AEXPR_NOT_ILIKE");
         常量值 常量;
         const JSON值 *右常量 = rexpr->取("A_Const");
+        const bool 默认反斜杠转义 = (右常量 != nullptr);
         if (右常量 != nullptr) {
             if (!编译常量(*右常量, 常量, 错误)) {
                 return false;
@@ -449,6 +450,17 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
         if (!常量.是文本) {
             错误 = "LIKE 右侧必须是字符串";
             return false;
+        }
+        if (默认反斜杠转义 && !常量.文本.empty()) {
+            // PG LIKE 默认转义符为反斜杠：模式不能以未转义的反斜杠结尾（成对反斜杠是字面反斜杠）。
+            std::size_t 尾反斜杠 = 0;
+            for (std::size_t k = 常量.文本.size(); k > 0 && 常量.文本[k - 1] == '\\'; --k) {
+                ++尾反斜杠;
+            }
+            if ((尾反斜杠 & 1u) != 0) {
+                错误 = "LIKE 模式不能以未转义的反斜杠结尾";
+                return false;
+            }
         }
         谓词 内层;
         内层.类型 = 谓词类型::比较;

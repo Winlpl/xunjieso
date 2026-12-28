@@ -160,6 +160,12 @@ void 测SQL高亮() {
         断言(提取SQL高亮("hello!", "WHERE Name LIKE '' ESCAPE '!'").empty(),
              "SQL LIKE 空模式 ESCAPE 子句的转义符字面量不参与普通高亮");
 
+        断言(提取SQL高亮("\\abc.txt", "WHERE Name LIKE '\\a%'").empty(),
+             "SQL LIKE 默认转义不得回退命中反斜杠+a");
+        断言(提取SQL高亮("\\%", "WHERE Name LIKE '\\%'").empty(),
+             "SQL LIKE 默认转义百分号不命中反斜杠+百分号");
+        断言(提取SQL高亮("\\anything.txt", "WHERE Name LIKE '!*%' ESCAPE '!'").empty(),
+             "SQL LIKE 显式转义星号不得回退命中反斜杠开头文本");
         auto 显式星号 = 提取SQL高亮("a*b", "WHERE Name LIKE 'a!*b' ESCAPE '!'");
         断言区间数(显式星号, 1, "SQL LIKE 显式 ESCAPE 字面 * 命中");
         断言区间(显式星号, 0, 0, 3, "SQL LIKE 显式 ESCAPE 字面 * 区间");

@@ -203,6 +203,8 @@ bool 通配是否匹配EX(std::string_view 文本, std::string_view 模式, std:
                     缩写延续 = false;
                     continue;
                 }
+                // 转义前缀未命中时不能把反斜杠当普通字面回退，否则 LIKE 转义 a 会误命中反斜杠+a。
+                goto 回溯中心;
             }
 
             // 1. '*'（旧源 :13659）
@@ -305,6 +307,7 @@ bool 通配是否匹配EX(std::string_view 文本, std::string_view 模式, std:
             }
         }
 
+    回溯中心:
         // 5. 统一回溯中心（旧源 :13820）
         if (缩写栈顶 > 0) {
             --缩写栈顶;

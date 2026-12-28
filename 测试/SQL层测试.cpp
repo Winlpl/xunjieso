@@ -737,6 +737,35 @@ int main() {
                 断言(U续接段内转义 != nullptr, "U& 续接段内转义编译成功");
                 if (U续接段内转义) 断言(迅捷搜::SQL::求值(*U续接段内转义, 续接行), "U& 续接段内转义命中 Wei.xin.exe");
             }
+            {
+                假行 斜杠行 = 文件;
+                斜杠行.名 = "\\abc.txt";
+                const auto 默认转义正 = 编译("SELECT * FROM alltable WHERE FName LIKE '\\a%'", 错误, 位置);
+                断言(默认转义正 != nullptr, "LIKE 转义 a 编译成功");
+                if (默认转义正) {
+                    断言(迅捷搜::SQL::求值(*默认转义正, 文件), "LIKE 转义 a 命中 abc.txt");
+                    断言(!迅捷搜::SQL::求值(*默认转义正, 斜杠行), "LIKE 转义 a 不命中反斜杠开头文件");
+                const auto 悬空LIKE = 编译("SELECT * FROM alltable WHERE FName LIKE 'a\\'", 错误, 位置);
+                断言(悬空LIKE == nullptr && !错误.empty(), "LIKE 默认转义不能以悬空反斜杠结尾");
+                假行 反斜杠尾行 = 文件;
+                反斜杠尾行.名 = "a\\";
+                const auto 双反斜杠LIKE = 编译("SELECT * FROM alltable WHERE FName LIKE 'a\\\\'", 错误, 位置);
+                断言(双反斜杠LIKE != nullptr, "LIKE 成对反斜杠编译成功");
+                if (双反斜杠LIKE) {
+                    断言(迅捷搜::SQL::求值(*双反斜杠LIKE, 反斜杠尾行), "LIKE 成对反斜杠匹配字面反斜杠结尾");
+                }
+                }
+                假行 星行 = 文件;
+                星行.名 = "*star.txt";
+                假行 斜星行 = 文件;
+                斜星行.名 = "\\anything.txt";
+                const auto 显式转义星 = 编译("SELECT * FROM alltable WHERE FName LIKE '!*%' ESCAPE '!'", 错误, 位置);
+                断言(显式转义星 != nullptr, "LIKE 显式转义星号编译成功");
+                if (显式转义星) {
+                    断言(迅捷搜::SQL::求值(*显式转义星, 星行), "显式转义字面星号命中 *star.txt");
+                    断言(!迅捷搜::SQL::求值(*显式转义星, 斜星行), "显式转义字面星号不命中反斜杠开头文件");
+                }
+            }
             const auto U标识符 = 编译("SELECT U&\"FName\" UESCAPE '!' FROM alltable WHERE FName = 'a.txt'", 错误, 位置);
             断言(U标识符 != nullptr, "U& 标识符 + UESCAPE 编译成功");
             if (U标识符) 断言(迅捷搜::SQL::求值(*U标识符, 文件), "U& 标识符 SQL 命中 a.txt");
