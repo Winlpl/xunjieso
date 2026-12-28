@@ -647,6 +647,59 @@ int main() {
             断言(错误.find("LIKE ESCAPE函数无效") != std::string::npos, "LIKE ESCAPE 错误文案");
         }
         {
+            // 显式 ESCAPE 是单个多字节 UTF-8 字符（PG 的“单字符”语义）
+            const auto 多字节 = 编译("SELECT * FROM alltable WHERE FName LIKE 'a！%b' ESCAPE '！'",
+                                     错误, 位置);
+            断言(多字节 != nullptr, "多字节 ESCAPE '！' 编译成功");
+            if (多字节) {
+                假行 命中 = 文件;
+                命中.名 = "a%b";
+                断言(迅捷搜::SQL::求值(*多字节, 命中), "a！% ESCAPE '！' 等价 a 字面%命中");
+                假行 不中 = 文件;
+                不中.名 = "aXXb";
+                断言(!迅捷搜::SQL::求值(*多字节, 不中), "多字节 ESCAPE 转义后的 % 不是通配符");
+            }
+            const auto 多字节星 = 编译("SELECT * FROM alltable WHERE FName LIKE 'a！*b' ESCAPE '！'",
+                                       错误, 位置);
+            断言(多字节星 != nullptr, "多字节 ESCAPE 字面 * 编译成功");
+            if (多字节星) {
+                假行 命中 = 文件;
+                命中.名 = "a*b";
+                断言(迅捷搜::SQL::求值(*多字节星, 命中), "多字节 ESCAPE 字面 * 命中");
+                假行 不中 = 文件;
+                不中.名 = "aXXb";
+                断言(!迅捷搜::SQL::求值(*多字节星, 不中), "多字节 ESCAPE 转义后的 * 不是通配符");
+            }
+            const auto 多字节下划线 = 编译(
+                "SELECT * FROM alltable WHERE FName LIKE 'a！_b' ESCAPE '！'", 错误, 位置);
+            断言(多字节下划线 != nullptr, "多字节 ESCAPE 字面 _ 编译成功");
+            if (多字节下划线) {
+                假行 命中 = 文件;
+                命中.名 = "a_b";
+                断言(迅捷搜::SQL::求值(*多字节下划线, 命中), "多字节 ESCAPE 字面 _ 命中");
+                假行 不中 = 文件;
+                不中.名 = "aXb";
+                断言(!迅捷搜::SQL::求值(*多字节下划线, 不中),
+                     "多字节 ESCAPE 转义后的 _ 不是通配符");
+            }
+            const auto 多字节自身 = 编译(
+                "SELECT * FROM alltable WHERE FName LIKE 'a！！b' ESCAPE '！'", 错误, 位置);
+            断言(多字节自身 != nullptr, "多字节 ESCAPE 转义自身编译成功");
+            if (多字节自身) {
+                假行 命中 = 文件;
+                命中.名 = "a！b";
+                断言(迅捷搜::SQL::求值(*多字节自身, 命中), "多字节 ESCAPE 转义自身命中");
+            }
+            const auto 多字节悬空 = 编译(
+                "SELECT * FROM alltable WHERE FName LIKE 'a！' ESCAPE '！'", 错误, 位置);
+            断言(多字节悬空 == nullptr, "多字节 ESCAPE 悬在模式末尾拒绝");
+            断言(错误.find("LIKE ESCAPE函数无效") != std::string::npos,
+                 "多字节 ESCAPE 悬空错误文案");
+            const auto 多字符 = 编译(
+                "SELECT * FROM alltable WHERE FName LIKE 'a！%b' ESCAPE '！！'", 错误, 位置);
+            断言(多字符 == nullptr, "多字符 ESCAPE 仍拒绝（必须是单个 UTF-8 字符）");
+        }
+        {
             const auto 谓 = 编译("SELECT * FROM alltable WHERE Ext IN ('txt','md')", 错误, 位置);
             断言(谓 != nullptr, "IN 编译成功");
             if (谓) {

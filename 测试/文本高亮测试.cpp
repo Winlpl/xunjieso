@@ -198,6 +198,21 @@ void 测SQL高亮() {
         断言区间(标签转义, 0, 0, 3, "SQL LIKE 标签美元引号 ESCAPE 区间");
         断言(提取SQL高亮("hello!", "WHERE Name LIKE 'a!%b' ESCAPE $$!$$").empty(),
              "SQL LIKE 美元引号 ESCAPE 子句的转义符不参与普通高亮");
+
+        auto 多字节转义百分号 = 提取SQL高亮("a%b", "WHERE Name LIKE 'a！%b' ESCAPE '！'");
+        断言区间数(多字节转义百分号, 1, "SQL LIKE 多字节 ESCAPE 字面 % 命中");
+        断言区间(多字节转义百分号, 0, 0, 3, "SQL LIKE 多字节 ESCAPE 字面 % 区间");
+        断言(提取SQL高亮("aXXb", "WHERE Name LIKE 'a！%b' ESCAPE '！'").empty(),
+             "SQL LIKE 多字节 ESCAPE 转义后的 % 不再当通配符");
+        auto 多字节转义星号 = 提取SQL高亮("a*b", "WHERE Name LIKE 'a！*b' ESCAPE '！'");
+        断言区间数(多字节转义星号, 1, "SQL LIKE 多字节 ESCAPE 字面 * 命中");
+        断言区间(多字节转义星号, 0, 0, 3, "SQL LIKE 多字节 ESCAPE 字面 * 区间");
+        auto 多字节转义下划线 = 提取SQL高亮("a_b", "WHERE Name LIKE 'a！_b' ESCAPE '！'");
+        断言区间数(多字节转义下划线, 1, "SQL LIKE 多字节 ESCAPE 字面 _ 命中");
+        断言区间(多字节转义下划线, 0, 0, 3, "SQL LIKE 多字节 ESCAPE 字面 _ 区间");
+        auto 多字节转义自身 = 提取SQL高亮("a！b", "WHERE Name LIKE 'a！！b' ESCAPE '！'");
+        断言区间数(多字节转义自身, 1, "SQL LIKE 多字节 ESCAPE 转义自身命中");
+        断言区间(多字节转义自身, 0, 0, 5, "SQL LIKE 多字节 ESCAPE 转义自身区间");
     }
     {
         auto E模式 = 提取SQL高亮("report.txt", "WHERE Name LIKE E'rep\\x6frt%'");
@@ -438,6 +453,12 @@ void 测通配高亮() {
         auto 引号 = 通配高亮片段("my report.txt", "\"my report\"", '|', ' ', true, 掩码);
         断言区间数(引号, 1, "通配 引号内空格不拆且");
         断言区间(引号, 0, 0, 9, "通配 引号整段区间");
+        auto 嵌入引号 = 通配高亮片段("abcdef", "ab\"cd\"ef", '|', ' ', true, 掩码);
+        断言区间数(嵌入引号, 1, "通配 嵌入引号与搜索同口径去引号");
+        断言区间(嵌入引号, 0, 0, 6, "通配 嵌入引号整段区间");
+        auto 引号夹空格 = 通配高亮片段("a bcd", "\"a b\"cd", '|', ' ', true, 掩码);
+        断言区间数(引号夹空格, 1, "通配 引号内空格 + 引号后后缀");
+        断言区间(引号夹空格, 0, 0, 5, "通配 引号夹空格区间");
     }
     {
         const char 分隔 = 迅捷搜::平台::路径分隔符();

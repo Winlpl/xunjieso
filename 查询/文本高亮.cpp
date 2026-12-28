@@ -61,10 +61,15 @@ std::vector<std::string_view> 拆分高亮段(std::string_view 表达式, char �
     return 段;
 }
 
-std::string_view 去高亮引号(std::string_view 段) {
-    while (!段.empty() && 段.front() == '"') 段.remove_prefix(1);
-    while (!段.empty() && 段.back() == '"') 段.remove_suffix(1);
-    return 段;
+std::string 去高亮引号(std::string_view 段) {
+    // 与条件匹配器同口径：引号只负责分组，任意位置的引号都不进入搜索词。
+    // 只剥首尾会漏掉嵌入引号（如 ab"cd"ef），导致搜索已命中但高亮模式仍带引号而取不到片段。
+    std::string 净;
+    净.reserve(段.size());
+    for (char 字符 : 段) {
+        if (字符 != '"') 净.push_back(字符);
+    }
+    return 净;
 }
 
 std::string_view 裁高亮空白(std::string_view 段, bool 删首尾空) {
@@ -167,8 +172,9 @@ std::string_view 目标切片(std::string_view 文本, std::size_t& 起点,
 // 只在 .lnk/.exe/.rar/.zip/.7z 上开放缩写），否则非白名单后缀会被高亮点出搜索没吃到的片段。
 bool 追加模式命中(std::string_view 文本, std::string_view 词段, std::uint32_t 掩码,
                   std::vector<迅捷搜::匹配::匹配区间>& 输出, std::size_t 偏移) {
-    const std::string_view 净词 = 去高亮引号(词段);
-    if (净词.empty()) return false;
+    const std::string 净词串 = 去高亮引号(词段);
+    if (净词串.empty()) return false;
+    const std::string_view 净词 = 净词串;
     std::uint32_t 有效掩码 = 掩码;
     if ((有效掩码 & 迅捷搜::匹配::掩码_英文缩写) != 0 &&
         !迅捷搜::匹配::是否启用英文缩写搜索(文本)) {
@@ -196,7 +202,8 @@ std::vector<迅捷搜::匹配::匹配区间> 通配单表达式高亮(
         bool 本组命中 = true;
         std::size_t 项数 = 0;
         for (const std::string_view 原且段 : 拆分高亮段(或段, 且符号)) {
-            const std::string_view 且段 = 裁高亮空白(去高亮引号(原且段), 删首尾空);
+            const std::string 净化 = 去高亮引号(原且段);
+            const std::string_view 且段 = 裁高亮空白(净化, 删首尾空);
             if (且段.empty()) continue;
             ++项数;
             if (!追加模式命中(文本, 且段, 掩码, 本组片段, 偏移)) {
@@ -689,43 +696,12 @@ bool 取LIKE显式ESCAPE(std::string_view SQL, std::size_t 起始位, std::strin
     return true;
 }
 
-// 把 LIKE ESCAPE 口径归一成内核统一的反斜杠转义模式（与 SQL 谓词编译 取LIKE转义模式同口径）。
+// 把 LIKE ESCAPE 口径归一成内核统一的反斜杠转义模式（与 SQL 谓词编译 取LIKE转义模式共用同一实现）。
 std::string 归一LIKE高亮模式(std::string_view 源, const std::string& 显式转义串, bool 有显式) {
     if (!有显式) return std::string(源);
-    if (显式转义串.size() > 1) return std::string(源);  // 非法 ESCAPE 由 SQL 编译报错；高亮不扩大解释
     std::string 结果;
-    结果.reserve(源.size() * 2);
-    if (显式转义串.empty()) {
-        for (const char 字符 : 源) {
-            结果.push_back(字符);
-            if (字符 == '\\') 结果.push_back('\\');
-        }
-        return 结果;
-    }
-    const char 转义符 = 显式转义串[0];
-    for (std::size_t i = 0; i < 源.size();) {
-        const char 字符 = 源[i];
-        if (字符 == 转义符) {
-            if (i + 1 >= 源.size()) {  // 悬空转义符：编译端会拒绝，这里原样保留供高亮文本使用
-                结果.push_back(字符);
-                break;
-            }
-            ++i;
-            const char 实际 = 源[i];
-            if (实际 == '%' || 实际 == '_' || 实际 == '\\' || 实际 == '*' || 实际 == '?') {
-                结果.push_back('\\');
-            }
-            结果.push_back(实际);
-            ++i;
-            continue;
-        }
-        if (字符 == '\\') {
-            结果.push_back('\\');
-            结果.push_back('\\');
-        } else {
-            结果.push_back(字符);
-        }
-        ++i;
+    if (!迅捷搜::SQL::归一LIKE显式转义(源, 显式转义串, 结果)) {
+        return std::string(源);  // 非法 ESCAPE 由 SQL 编译报错；高亮不扩大解释
     }
     return 结果;
 }

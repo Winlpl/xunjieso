@@ -4,6 +4,7 @@
 
 #include "AST工具.h"
 #include "常量数值.h"
+#include "高亮.h"
 #include "谓词.h"
 
 #include <algorithm>
@@ -713,8 +714,8 @@ bool 折叠标量常量(谓词标量函数 函数, 常量值 &常量, std::strin
 
 // 旧源 vpkg_SQL编译.cpp:2009-2115 / :1842-1961：LIKE ESCAPE。
 // PG AST 里 ESCAPE 不是 A_Expr 字段，而是 rexpr 包成 like_escape(pattern, escape)。
-// 校验：参数恰好 2 个、两侧都是非 NULL 常量、转义串长度 ≤1、转义符不能悬在模式末尾。
-// 归一化：把自定义转义还原成引擎统一的 '\' 语义；escape 为空时把模式里原有 '\' 加倍。
+// 校验：参数恰好 2 个、两侧都是非 NULL 常量、转义串是单个 UTF-8 字符（或空串）、
+// 转义符不能悬在模式末尾。归一化与 SQL 高亮共用 归一LIKE显式转义。
 bool 取LIKE转义模式(const JSON值 &rexpr, std::string &模式, std::string &错误) {
     const JSON值 *func = rexpr.取("FuncCall");
     if (func == nullptr || 取函数名末段(func) != "like_escape") {
@@ -742,47 +743,10 @@ bool 取LIKE转义模式(const JSON值 &rexpr, std::string &模式, std::string 
         错误 = "LIKE ESCAPE函数无效";
         return false;
     }
-    const std::string &源 = 模式常量.文本;
-    const std::string &转义 = 转义常量.文本;
-    if (转义.size() > 1) {
+    if (!归一LIKE显式转义(模式常量.文本, 转义常量.文本, 模式)) {
         错误 = "LIKE ESCAPE函数无效";
+        模式.clear();
         return false;
-    }
-    模式.clear();
-    模式.reserve(源.size() * 2);
-    if (转义.empty()) {
-        for (char c : 源) {
-            模式.push_back(c);
-            if (c == '\\') 模式.push_back('\\');
-        }
-        return true;
-    }
-    const char 转义符 = 转义[0];
-    for (std::size_t i = 0; i < 源.size();) {
-        const char c = 源[i];
-        if (c == 转义符) {
-            if (i + 1 >= 源.size()) {
-                错误 = "LIKE ESCAPE函数无效";
-                return false;
-            }
-            ++i;
-            const char 实际 = 源[i];
-            // 引擎通配层同时把 *、? 当通配符（兼容扩展），因此显式 ESCAPE 转义出的
-            // 字面 *、? 也必须补回反斜杠转义，和 \% \_ \\ 同口径，否则它们会被当通配符。
-            if (实际 == '%' || 实际 == '_' || 实际 == '\\' || 实际 == '*' || 实际 == '?') {
-                模式.push_back('\\');
-            }
-            模式.push_back(实际);
-            ++i;
-            continue;
-        }
-        if (c == '\\') {
-            模式.push_back('\\');
-            模式.push_back('\\');
-        } else {
-            模式.push_back(c);
-        }
-        ++i;
     }
     return true;
 }

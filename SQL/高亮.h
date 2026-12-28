@@ -25,6 +25,12 @@ constexpr std::uint32_t ILIKE掩码 = 3u;
 constexpr std::uint32_t LIKE转义掩码 = LIKE掩码 | 匹配::掩码_反斜杠转义;
 constexpr std::uint32_t ILIKE转义掩码 = ILIKE掩码 | 匹配::掩码_反斜杠转义;
 
+// 把 LIKE/ILIKE 源模式按显式 ESCAPE 转义串归一为通配内核的反斜杠转义写法。
+// 转义串：空 = 关闭转义；否则必须是单个合法 UTF-8 字符（PG 的 ESCAPE 单字符语义）。
+// 返回 false = 转义串非法（多字符或非合法 UTF-8）或模式以悬空转义符结尾。
+// 源模式里其它非法 UTF-8 字节按单字节原样透传，保持与旧逐字节实现一致。
+bool 归一LIKE显式转义(std::string_view 源, std::string_view 转义串, std::string &出);
+
 // 单条模式：文本中命中片段（PG 的 % / _ 会换成 * / ?，两种写法都接受）
 std::vector<匹配::匹配区间> 模式高亮片段(std::string_view 文本UTF8, std::string_view 模式UTF8,
                                         std::uint32_t 掩码);

@@ -5,6 +5,24 @@ namespace 迅捷搜::SQL {
 
 namespace {
 
+bool 读UTF8字符长(std::string_view 文本, std::size_t 位, std::size_t &长) noexcept {
+    if (位 >= 文本.size()) return false;
+    const unsigned char 首 = static_cast<unsigned char>(文本[位]);
+    if (首 < 0x80u) {
+        长 = 1;
+        return true;
+    }
+    if ((首 & 0xE0u) == 0xC0u) 长 = 2;
+    else if ((首 & 0xF0u) == 0xE0u) 长 = 3;
+    else if ((首 & 0xF8u) == 0xF0u) 长 = 4;
+    else return false;
+    if (位 + 长 > 文本.size()) return false;
+    for (std::size_t k = 1; k < 长; ++k) {
+        if ((static_cast<unsigned char>(文本[位 + k]) & 0xC0u) != 0x80u) return false;
+    }
+    return true;
+}
+
 void 收集片段(const 谓词 &节点, std::string_view 文本, std::vector<匹配::匹配区间> &出) {
     switch (节点.类型) {
         case 谓词类型::与:
@@ -33,6 +51,48 @@ void 收集片段(const 谓词 &节点, std::string_view 文本, std::vector<匹
 }
 
 }  // namespace
+
+bool 归一LIKE显式转义(std::string_view 源, std::string_view 转义串, std::string &出) {
+    出.clear();
+    出.reserve(源.size() * 2);
+    if (转义串.empty()) {
+        for (const char 字符 : 源) {
+            出.push_back(字符);
+            if (字符 == '\\') 出.push_back('\\');
+        }
+        return true;
+    }
+    std::size_t 转义长 = 0;
+    if (!读UTF8字符长(转义串, 0, 转义长) || 转义长 != 转义串.size()) return false;
+    for (std::size_t i = 0; i < 源.size();) {
+        if (源.size() - i >= 转义长 && 源.substr(i, 转义长) == 转义串) {
+            i += 转义长;
+            if (i >= 源.size()) return false;
+            std::size_t 实际长 = 0;
+            if (!读UTF8字符长(源, i, 实际长)) 实际长 = 1;
+            const char 实际 = 源[i];
+            // 引擎通配层同时把 *、? 当通配符（兼容扩展），显式转义出的字面 *、? 也要补反斜杠。
+            if (实际长 == 1 &&
+                (实际 == '%' || 实际 == '_' || 实际 == '\\' || 实际 == '*' || 实际 == '?')) {
+                出.push_back('\\');
+            }
+            出.append(源.data() + i, 实际长);
+            i += 实际长;
+            continue;
+        }
+        std::size_t 字符长 = 0;
+        if (!读UTF8字符长(源, i, 字符长)) 字符长 = 1;
+        const char 字符 = 源[i];
+        if (字符长 == 1 && 字符 == '\\') {
+            出.push_back('\\');
+            出.push_back('\\');
+        } else {
+            出.append(源.data() + i, 字符长);
+        }
+        i += 字符长;
+    }
+    return true;
+}
 
 std::vector<匹配::匹配区间> 模式高亮片段(std::string_view 文本UTF8, std::string_view 模式UTF8,
                                         std::uint32_t 掩码) {
