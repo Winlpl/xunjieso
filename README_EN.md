@@ -29,9 +29,10 @@ This repository contains only the engine: index construction, storage, and query
 - **One codebase, three platforms** — Windows, Linux, and macOS each compile from the same business logic.
 - **Full-disk indexing** — on Windows, the engine reads the NTFS Master File Table (MFT) directly and keeps the index current through the USN change journal. Removable drives, USB disks, and non-NTFS volumes automatically fall back to directory traversal.
 - **Multiple query modes** — wildcard (with pinyin initials/full pinyin, Simplified/Traditional Chinese, homophones, full/half-width characters, and abbreviations), regex (file names and file contents), SQL (PostgreSQL syntax, read-only `SELECT`), and Lua (filtering and execution).
+- **Document text extraction** — searches and content reads automatically extract text from `docx` / `xlsx` / `pptx` (OOXML) and legacy binary `doc` / `xls` / `ppt` (OLE2/CFB) files, with no dependency on platform APIs or Office. `FileContent`, `LIKE` / regex, and `MD5(FileContent)` share the same extracted text. The default per-file read limit is 5 MB, and the default whitelist includes 18 Office extensions (`doc` / `dot` / `docx` / `docm` / `dotx` / `dotm`, `xls` / `xlt` / `xlsx` / `xlsm` / `xltx` / `xltm`, `ppt` / `pot` / `pptx` / `pptm` / `potx` / `potm`).
 - **Read-only by design** — SQL only permits `SELECT`; saving the database is the only operation that writes an index file. Lua filters run inside a retrieval sandbox with dangerous functions removed.
 - **Compact storage** — the four mandatory fields take 17 bytes per row; optional fields add columns only when enabled, up to 42 bytes per row with everything enabled. About 3.85 million files fit in roughly 188 MB.
-- **Pure C ABI** — 235 exported functions. Consumers only need the header, import library, and shared library; no C++ compiler is required.
+- **Pure C ABI** — 272 exported functions. Consumers only need the header, import library, and shared library; no C++ compiler is required.
 
 ## Who it is for
 
@@ -57,7 +58,7 @@ This repository contains only the engine: index construction, storage, and query
 - **Indexing** — NTFS MFT reads plus USN journal incremental updates on Windows; POSIX directory traversal on Linux and macOS.
 - **Queries** — wildcard (pinyin initials/full pinyin, Simplified/Traditional Chinese, homophones, full/half-width characters, abbreviations), regex (file name and contents), SQL (PostgreSQL 18.4 syntax, read-only `SELECT`), and Lua filtering/execution.
 - **Result sets** — 26 sort fields, type filters, aliases, ratings, grouped statistics (by month, parent directory, or content MD5), and JSON readback for SQL results.
-- **Events** — synchronization changes, result creation/completion/failure, and search progress.
+- **Events and callbacks** — synchronization changes, result creation/completion/failure, and search progress; content search supports `BEFORE_READ_CONTENT` (return 0 = default, 1 = deny/do not read, 2 = bypass whitelist/blacklist, 3 = unconditional hit) and `AFTER_READ_CONTENT` (status, extracted text bytes, elapsed time, and file path); database `LOAD_START` (fired before both synchronous and asynchronous loading) and partition enumeration `ENUM_PARTITION` (a drive letter on Windows, the root UTF-8 path on Linux/macOS) also have dedicated callbacks. See `xunjieso.h` for registration and threading/locking rules.
 - **Icons** — Windows Shell icons and Freedesktop icon themes on Linux/macOS.
 - **Safety boundary** — SQL only allows `SELECT`; saving the index is the only operation that writes to disk; Lua runs inside a retrieval-only sandbox.
 
@@ -81,11 +82,11 @@ int n = xjs_result_GetCount(r);
 // Before exiting: xjs_sync_AllStop -> xjs_db_Save -> xjs_Destroy
 ```
 
-The `xunjieso.h` header documents the 27-column `alltable` schema, which is enough to write your first SQL query. All 235 exports use the C ABI; functions returning strings never return a null pointer and provide a readable error message plus an error code on failure.
+The `xunjieso.h` header documents the 27-column `alltable` schema, which is enough to write your first SQL query. All 272 exports use the C ABI; functions returning strings never return a null pointer and provide a readable error message plus an error code on failure.
 
 ## Benchmarks
 
-> Measured on 2026-12-28. A standalone process loaded `xunjieso.dll` and a real index file; UI rendering and disk traversal are excluded. Query times are the engine's internal `xjs_result_GetElapsed`; external wall time typically adds 7–15 ms for thread scheduling and API synchronization. Run-to-run variance is about 1–3 ms.
+> Measured on 2026-12-28. Query timings come from a standalone process that loaded `xunjieso.dll` and a real index file, excluding UI rendering; times are the engine's internal `xjs_result_GetElapsed`, while external wall time typically adds 7–15 ms for thread scheduling and API synchronization, with about 1–3 ms run-to-run jitter. First-time indexing, incremental sync, full path output, and idle CPU use external wall-clock or process CPU time.
 
 ### Test environment
 
@@ -94,38 +95,85 @@ The `xunjieso.h` header documents the 27-column `alltable` schema, which is enou
 | CPU | **AMD Ryzen 7 7700 8-Core Processor** (8 cores / 16 threads) |
 | Memory | 32 GB |
 | OS | Windows 11 Enterprise 64-bit |
-| Index file | 167.93 MiB (176,091,689 bytes) |
-| Index load time | about 0.84–0.99 s |
+| Index file | **168.32 MiB** (176,499,671 bytes) |
+| Index load time | about **0.82–1.08 s** |
+
+### Benchmark summary
+
+| Metric | Result | Notes |
+|---|---:|---|
+| **First-time indexing** | **5.81 s / 2,598,901 entries** (about **447k entries/s**) | Administrator NTFS MFT full scan of drive D; in-memory index build only, excluding saving |
+| **Index load** | **about 0.82–1.08 s** | 168.32 MiB index, 6,413,892 records; single-load runs about 0.82–0.90 s |
+| **Resident memory** | Engine-reported **409.90 MiB**; process private **426.50 MiB**; working set **432.48 MiB** | 6.41 million records, idle |
+| **Exact filename search** | `README.md` (whole-name wildcard) **19 ms / 6,517 hits**; SQL `FName='SnailQuickSearch.exe'` **6 ms / 9 hits** | Wildcard matches the whole filename (ASCII case-insensitive); SQL `=` is case-sensitive |
+| **Middle fuzzy match** | `*报告*` **8 ms / 183 hits**; `报告` **9 ms / 183 hits** | Wildcard substring match |
+| **Regular expression** | `\.exe$` **27 ms / 25,920 hits**; `^setup.*\.exe$` **22 ms / 135 hits** | PCRE2 filename regex |
+| **Pinyin search** | Full pinyin `baogao` **18 ms / 184 hits**; initials `bg` **17 ms / 13,731 hits** | Built-in offline pinyin tables |
+| **Full result output** | Wildcard `*` returns **6,413,892 rows**: query **47 ms**, copy all IDs **3.3 ms**, read every path **2.31 s** (about **2.78M rows/s**) | Full result-set query and readout |
+| **Incremental sync** | New file visible in DB in **15–124 ms**, searchable in **14–234 ms** (3 runs) | Administrator + NTFS USN real-time updates; cold run 124 / 234 ms, warm runs 15–16 / 14–15 ms |
+| **Idle CPU** | About **0.02%–0.03% of the whole machine** (0.3%–0.5% of one core) | Loaded engine idling for 20 s; 31–47 ms CPU per 10 s window on 16 logical CPUs |
+
+> First-time indexing is measured with administrator privileges via direct NTFS MFT reads; standard privileges fall back to recursive directory traversal, which is much slower (see "What it is not"). Incremental sync was measured on the real 6.41M-record index by creating a new file; idle CPU is the engine loaded with no queries and no UI rendering.
 
 ### Data scale and memory usage
 
 | Item | Value |
 |---|---:|
-| Total records | **6,401,397** |
-| File records | **5,642,026** |
-| Directory records | **759,371** |
-| Database slots | 6,401,400 (3 free) |
-| Unique names in the name pool | **3,169,529** |
-| Engine-reported memory (idle) | **409.87 MiB** (429,777,907 bytes) |
-| Process private memory | **423.52 MiB** |
-| Process working set | **429.34 MiB** |
-| Peak working set | **501.94 MiB** |
-| Process private / working set after destroy | 8.6 MiB / 17.0 MiB |
+| Total records | **6,413,892** |
+| File records | **5,654,300** |
+| Directory records | **759,592** |
+| Database slots | 6,414,068 (176 free) |
+| Unique names in the name pool | **3,176,550** |
+| Engine-reported memory (idle) | **409.90 MiB** (429,813,817 bytes) |
+| Process private memory | **426.50 MiB** |
+| Process working set | **432.48 MiB** |
+| Peak working set after load | **479.48 MiB** |
+| Process private / working set after destroy | 15.6 MiB / 25.2 MiB |
 
 Engine-reported memory breakdown:
 
 | Region | Usage |
 |---|---:|
-| Data table | 183.27 MB |
-| Name pool total | 155.91 MB |
-| ├ File-name blobs and related data | 95.38 MB |
-| ├ File-name slot table | 24.21 MB |
-| ├ File-name feature table | 24.21 MB |
-| └ File-name sort table | 12.11 MB |
-| Parent-child links + IDs + root index | 39.07 MB |
-| Default query order | 30.52 MB |
+| Data table | 183.59 MB |
+| Name pool total | 156.27 MB |
+| ├ File-name blobs and related data | 95.60 MB |
+| ├ File-name slot table | 24.27 MB |
+| ├ File-name feature table | 24.27 MB |
+| └ File-name sort table | 12.13 MB |
+| Parent-child links + IDs + root index | 38.37 MB |
+| Default query order | 30.58 MB |
 | Aliases | 1.06 MB |
 | Other fields/config/engine structures | about 0.04 MB |
+
+### First-time indexing, loading, incremental sync, and idle usage
+
+| Item | Measured |
+|---|---:|
+| First-time indexing (full drive D, NTFS MFT, administrator) | **5.81 s**, 2,598,901 entries (files + directories), about **447,443 entries/s** |
+| Index load (168.32 MiB / 6,413,892 records, single run) | 0.82–0.90 s (0.82–1.08 s across repeated runs) |
+| Incremental sync (USN, new file → in DB) | 15–124 ms (cold 124 ms, warm 15–16 ms) |
+| Incremental sync (new file → searchable) | 14–234 ms (cold 234 ms, warm 14–15 ms) |
+| Idle CPU (16 logical CPUs, whole machine) | about **0.02%–0.03%** (0.3%–0.5% of one core) |
+
+### Exact filename and pinyin search
+
+| Query | Hits | Engine time | Notes |
+|---|---:|---:|---|
+| `README.md` (whole-name wildcard) | 6,517 | 19 ms | Matches the complete filename, ASCII case-insensitive |
+| `SnailQuickSearch.exe` (whole-name wildcard) | 67 | 15 ms | Matches the complete filename, ASCII case-insensitive |
+| `baogao` (full pinyin) | 184 | 18 ms | Full pinyin |
+| `bg` (initials) | 13,731 | 17 ms | Pinyin initials |
+| `wendang` (full pinyin) | 175 | 18 ms | Full pinyin |
+| SQL `FName='README.md'` (`COUNT(*)`) | 5,763 | 7 ms | Exact equality, case-sensitive |
+| SQL `FName='SnailQuickSearch.exe'` (`COUNT(*)`) | 9 | 6 ms | Exact equality, case-sensitive |
+
+### Full result output
+
+| Stage | Measured |
+|---|---:|
+| Wildcard `*` full query | **47 ms**, 6,413,892 hits |
+| Copy all file IDs (`xjs_result_CopyAllFileId`) | **3.3 ms** (6,413,892 IDs) |
+| Read every result path (`xjs_db_GetPath`) | **2.31 s** (about 2.78M rows/s) |
 
 ### Wildcard queries
 
@@ -133,13 +181,13 @@ Wildcards are case-insensitive by default and tolerate full-width/half-width var
 
 | Query | Hits | Engine time |
 |---|---:|---:|
-| `*.exe` | 25,814 | 8 ms |
-| `*。exe` | 25,814 | 19 ms |
+| `*.exe` | 25,920 | 8 ms |
+| `*。exe` | 25,920 | 20 ms |
 | `*.pdf` | 245 | 9 ms |
-| `*.tar.gz` | 137 | 8 ms |
-| `*报告*` | 182 | 8 ms |
+| `*.tar.gz` | 144 | 8 ms |
+| `*报告*` | 183 | 8 ms |
 | `你好` | 1 | 7 ms |
-| `文档*` | 18 | 8 ms |
+| `文档*` | 25 | 8 ms |
 | `你好*` | 0 | 7 ms |
 
 ### Regular-expression queries
@@ -148,14 +196,14 @@ Regular expressions match file names and are case-insensitive for ASCII letters 
 
 | Query | Hits | Engine time |
 |---|---:|---:|
-| `\.exe$` | 25,814 | 22 ms |
-| `\.(pdf\|docx)$` | 421 | 21 ms |
-| `^setup.*\.exe$` | 129 | 20 ms |
-| `(安装\|setup\|install).*\.exe$` | 690 | 26 ms |
-| `^Snail.*` | 363 | 19 ms |
-| `^[0-9]+$` | 94,469 | 19 ms |
-| `20[0-9]{2}.*\.(pdf\|docx)$` | 29 | 23 ms |
-| `\.(xlsx\|xls)$` | 141 | 21 ms |
+| `\.exe$` | 25,920 | 27 ms |
+| `\.(pdf\|docx)$` | 427 | 25 ms |
+| `^setup.*\.exe$` | 135 | 22 ms |
+| `(安装\|setup\|install).*\.exe$` | 718 | 30 ms |
+| `^Snail.*` | 387 | 21 ms |
+| `^[0-9]+$` | 94,508 | 20 ms |
+| `20[0-9]{2}.*\.(pdf\|docx)$` | 29 | 22 ms |
+| `\.(xlsx\|xls)$` | 147 | 23 ms |
 
 ### SQL queries
 
@@ -163,37 +211,37 @@ SQL queries use the `alltable` table (read-only PostgreSQL syntax):
 
 | SQL | Result | Engine time |
 |---|---:|---:|
-| `SELECT COUNT(*) AS cnt FROM alltable` | 6,401,397 | 0 ms |
-| `SELECT COUNT(*) AS files FROM alltable WHERE IsDir=0` | 5,642,026 | 43 ms |
-| `SELECT COUNT(*) AS dirs FROM alltable WHERE IsDir=1` | 759,371 | 21 ms |
-| `SELECT COUNT(*) AS exe_lower FROM alltable WHERE IsDir=0 AND Ext='exe'` | 25,503 | 63 ms |
-| `SELECT COUNT(*) AS exe_ci FROM alltable WHERE IsDir=0 AND Ext ILIKE 'exe'` | 25,808 | 67 ms |
-| `SELECT COUNT(*) AS large FROM alltable WHERE IsDir=0 AND Size >= 100000000` | 5,350 | 31 ms |
-| `SELECT COUNT(*) AS report_files FROM alltable WHERE IsDir=0 AND FName LIKE '%报告%'` | 178 | 53 ms |
-| `SELECT Path, Size FROM alltable WHERE IsDir=0 ORDER BY Size DESC LIMIT 5` | 5 rows | 54 ms |
-| `SELECT FName, Size FROM alltable WHERE IsDir=0 AND Ext='exe' ORDER BY Size DESC LIMIT 5` | 5 rows | 68 ms |
-| `SELECT Ext, COUNT(*) AS cnt FROM alltable WHERE IsDir=0 AND Ext <> '' GROUP BY Ext ORDER BY cnt DESC LIMIT 8` | 8 groups | 551 ms |
+| `SELECT COUNT(*) AS cnt FROM alltable` | 6,413,892 | 0 ms |
+| `SELECT COUNT(*) AS files FROM alltable WHERE IsDir=0` | 5,654,300 | 48 ms |
+| `SELECT COUNT(*) AS dirs FROM alltable WHERE IsDir=1` | 759,592 | 24 ms |
+| `SELECT COUNT(*) AS exe_lower FROM alltable WHERE IsDir=0 AND Ext='exe'` | 25,609 | 71 ms |
+| `SELECT COUNT(*) AS exe_ci FROM alltable WHERE IsDir=0 AND Ext ILIKE 'exe'` | 25,914 | 87 ms |
+| `SELECT COUNT(*) AS large FROM alltable WHERE IsDir=0 AND Size >= 100000000` | 5,347 | 35 ms |
+| `SELECT COUNT(*) AS report_files FROM alltable WHERE IsDir=0 AND FName LIKE '%报告%'` | 179 | 66 ms |
+| `SELECT Path, Size FROM alltable WHERE IsDir=0 ORDER BY Size DESC LIMIT 5` | 5 rows | 63 ms |
+| `SELECT FName, Size FROM alltable WHERE IsDir=0 AND Ext='exe' ORDER BY Size DESC LIMIT 5` | 5 rows | 91 ms |
+| `SELECT Ext, COUNT(*) AS cnt FROM alltable WHERE IsDir=0 AND Ext <> '' GROUP BY Ext ORDER BY cnt DESC LIMIT 8` | 8 groups | 689 ms |
 
-`Ext='exe'` is case-sensitive and counts lowercase extensions only (25,503); `Ext ILIKE 'exe'` is case-insensitive (25,808 files). Adding the 6 directories named with a `.exe` suffix gives exactly the 25,814 hits returned by wildcard `*.exe` and regex `\.exe$`.
+`Ext='exe'` is case-sensitive and counts lowercase extensions only (25,609); `Ext ILIKE 'exe'` is case-insensitive (25,914 files). Adding the 6 directories named with a `.exe` suffix gives exactly the 25,920 hits returned by wildcard `*.exe` and regex `\.exe$`.
 
 Top 8 extensions by file count (`GROUP BY Ext`):
 
 | Extension | Files |
 |---|---:|
-| `dat` | 1,711,299 |
-| `png` | 515,215 |
+| `dat` | 1,711,528 |
+| `png` | 515,548 |
 | `go` | 230,680 |
-| `js` | 207,742 |
-| `xml` | 179,453 |
-| `dll` | 159,254 |
-| `txt` | 158,185 |
-| `h` | 126,224 |
+| `js` | 210,274 |
+| `xml` | 179,579 |
+| `dll` | 160,602 |
+| `txt` | 158,486 |
+| `h` | 126,242 |
 
 The three largest files are 68.46 GB, 48.27 GB, and 22.85 GB; the three largest `.exe` files are 2.64 GB, 2.40 GB, and 1.65 GB.
 
 ### Accuracy notes
 
-- `*.exe`, `*。exe`, `\.exe$`, and SQL `FName ILIKE '%.exe'` all return **25,814** hits;
+- `*.exe`, `*。exe`, `\.exe$`, and SQL `FName ILIKE '%.exe'` all return **25,920** hits;
 - full-width `。` (U+3002) matches `.` but not `．`, consistently across prefiltering and final matching;
 - all core and regression tests pass, and differential checks between the condition matcher and the wildcard kernel cover 80,160 cases with 0 differences.
 

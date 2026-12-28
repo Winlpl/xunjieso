@@ -34,6 +34,8 @@
 
 * **多种查询**：通配符（含拼音首拼、全拼、简繁、同音、全半角、缩写）、正则（文件名与正文）、SQL（PostgreSQL 语法，只读 SELECT）、Lua（过滤与执行）。
 
+* **文档正文抽取**：搜索/读取正文时自动抽取 `docx` / `xlsx` / `pptx`（OOXML）与旧版二进制 `doc` / `xls` / `ppt`（OLE2/CFB）文本，不依赖平台 API 或 Office 组件；`FileContent`、`LIKE` / 正则、`MD5(FileContent)` 走同一份正文口径。默认单文件读取上限 5 MB，默认白名单已纳入 18 个 Office 扩展名（`doc` / `dot` / `docx` / `docm` / `dotx` / `dotm`、`xls` / `xlt` / `xlsx` / `xlsm` / `xltx` / `xltm`、`ppt` / `pot` / `pptx` / `pptm` / `potx` / `potm`）。
+
 * **只读安全**：SQL 只放行 SELECT，整个库唯一能写盘的地方是保存接口；Lua 是纯检索沙箱，危险函数已移除。
 
 * **紧凑存储**：四个必建字段一行 17 字节，可选字段开了才加列，全开一行 42 字节；385 万文件约 188 MB。
@@ -84,7 +86,7 @@
 
 * **结果集**：26 个排序字段、类型筛选、别名、评分、分组统计（按月 / 父目录 / 内容 MD5）、SQL JSON 读回。
 
-* **事件**：同步变化、结果创建 / 完成 / 失败、搜索进度。
+* **事件与回调**：同步变化、结果创建 / 完成 / 失败、搜索进度；正文检索支持 `BEFORE_READ_CONTENT`（读取前：0 保持默认 / 1 禁止读取 / 2 跳过黑白名单 / 3 无条件命中）与 `AFTER_READ_CONTENT`（读取后：回传读取状态、正文字节数、耗时与文件路径）；数据库 `LOAD_START`（同步 / 异步加载均先触发）与分区枚举 `ENUM_PARTITION`（Windows 传盘符字母，Linux / macOS 传扫描根 UTF-8 路径）也都有独立回调。调用方式与线程 / 锁约束见 `xunjieso.h` 注释。
 
 * **图标**：Windows Shell 图标，Linux / macOS Freedesktop 图标主题。
 
@@ -122,7 +124,7 @@ int n = xjs_result_GetCount(r);
 
 ## 性能实测
 
-> 实测日期：2026-12-28。测试进程独立加载 `xunjieso.dll` 和真实索引库，不包含界面绘制与磁盘遍历；耗时为引擎内部 `xjs_result_GetElapsed`，外部耗时受线程调度和 API 等待影响通常再加 7～15 ms。多次运行存在约 1～3 ms 抖动。
+> 实测日期：2026-12-28。查询类耗时在独立进程中加载 `xunjieso.dll` 与真实索引库测量，不包含界面绘制；耗时为引擎内部 `xjs_result_GetElapsed`，外部墙钟受线程调度和 API 等待影响通常再加 7～15 ms，多次运行存在约 1～3 ms 抖动。首次索引、增量同步、全量路径输出与空闲 CPU 为外部墙钟 / 进程 CPU 时间口径。
 
 ### 测试环境
 
@@ -131,38 +133,85 @@ int n = xjs_result_GetCount(r);
 | CPU | **AMD Ryzen 7 7700 8-Core Processor**（8 核 16 线程） |
 | 内存 | 32 GB |
 | 操作系统 | Windows 11 企业版 64 位 |
-| 索引库文件 | 167.93 MiB（176,091,689 字节） |
-| 索引加载耗时 | 约 0.84～0.99 秒 |
+| 索引库文件 | **168.32 MiB**（176,499,671 字节） |
+| 索引加载耗时 | 约 **0.82～1.08 秒** |
+
+### 性能总览
+
+| 指标 | 实测 | 口径说明 |
+|---|---:|---|
+| **首次索引速度** | **5.81 秒 / 2,598,901 条**（约 **44.7 万条/秒**） | 管理员权限直读 NTFS MFT，D 盘全盘；仅建索引，不含保存落盘 |
+| **索引加载速度** | **约 0.82～1.08 秒** | 168.32 MiB、6,413,892 条记录；单次加载约 0.82～0.90 秒 |
+| **常驻内存** | 引擎自报 **409.90 MiB**；进程专用 **426.50 MiB**；工作集 **432.48 MiB** | 641 万条记录空闲态 |
+| **精确文件名搜索** | `README.md`（通配符整名）**19 ms / 6,517 条**；SQL `FName='SnailQuickSearch.exe'` **6 ms / 9 条** | 通配符按完整文件名匹配（忽略 ASCII 大小写）；SQL `=` 区分大小写 |
+| **中间模糊匹配** | `*报告*` **8 ms / 183 条**；`报告` **9 ms / 183 条** | 通配符中间模糊 |
+| **正则** | `\.exe$` **27 ms / 25,920 条**；`^setup.*\.exe$` **22 ms / 135 条** | PCRE2 文件名正则 |
+| **拼音搜索** | 全拼 `baogao` **18 ms / 184 条**；首拼 `bg` **17 ms / 13,731 条** | 内置离线拼音码表 |
+| **全量结果输出** | `*` 全量 **6,413,892 条**：查询 **47 ms**，取全部 ID **3.3 ms**，逐条取全部路径 **2.31 秒**（约 **278 万条/秒**） | 通配符全量命中与结果读取 |
+| **增量同步** | 新建文件 **15～124 ms 进库**、**14～234 ms 可搜**（3 次实测） | 管理员权限 + NTFS USN 实时增量；冷态 124 / 234 ms，热态 15～16 / 14～15 ms |
+| **CPU 空闲占用** | 整机约 **0.02%～0.03%**（0.3%～0.5% 单核） | 加载后空闲 20 秒采样，每 10 秒窗口 31～47 ms CPU 时间（16 逻辑核） |
+
+> 首次索引为管理员权限下的 NTFS MFT 直读速度；标准权限只能逐目录递归，会慢很多（见「不适合什么」）。增量同步测试在 641 万条真实索引库上通过 USN 实时新建文件测量；空闲 CPU 为常驻引擎、无查询、无界面绘制的空转采样。
 
 ### 数据规模与内存占用
 
 | 项目 | 数值 |
 |---|---:|
-| 总记录数 | **6,401,397** |
-| 文件记录 | **5,642,026** |
-| 目录记录 | **759,371** |
-| 数据库槽位 | 6,401,400（空槽 3） |
-| 唯一文件名池成员 | **3,169,529** |
-| 空闲时引擎自报内存 | **409.87 MiB**（429,777,907 字节） |
-| 进程专用内存 | **423.52 MiB** |
-| 进程工作集 | **429.34 MiB** |
-| 峰值工作集 | **501.94 MiB** |
-| 销毁引擎后进程专用/工作集 | 8.6 MiB / 17.0 MiB |
+| 总记录数 | **6,413,892** |
+| 文件记录 | **5,654,300** |
+| 目录记录 | **759,592** |
+| 数据库槽位 | 6,414,068（空槽 176） |
+| 唯一文件名池成员 | **3,176,550** |
+| 空闲时引擎自报内存 | **409.90 MiB**（429,813,817 字节） |
+| 进程专用内存 | **426.50 MiB** |
+| 进程工作集 | **432.48 MiB** |
+| 加载后峰值工作集 | **479.48 MiB** |
+| 销毁引擎后进程专用 / 工作集 | 15.6 MiB / 25.2 MiB |
 
 引擎自报内存明细：
 
 | 内存区域 | 占用 |
 |---|---:|
-| 数据表 | 183.27 MB |
-| 文件名池合计 | 155.91 MB |
-| ├ 文件名 Blob 等内容 | 95.38 MB |
-| ├ 文件名槽表 | 24.21 MB |
-| ├ 文件名特征表 | 24.21 MB |
-| └ 文件名排序表 | 12.11 MB |
-| 父目录子链 + 编号 + 根表索引 | 39.07 MB |
-| 默认查询顺序 | 30.52 MB |
+| 数据表 | 183.59 MB |
+| 文件名池合计 | 156.27 MB |
+| ├ 文件名 Blob 等内容 | 95.60 MB |
+| ├ 文件名槽表 | 24.27 MB |
+| ├ 文件名特征表 | 24.27 MB |
+| └ 文件名排序表 | 12.13 MB |
+| 父目录子链 + 编号 + 根表索引 | 38.37 MB |
+| 默认查询顺序 | 30.58 MB |
 | 别名占用 | 1.06 MB |
-| 其它字段/配置/引擎结构 | 约 0.04 MB |
+| 其它字段 / 配置 / 引擎结构 | 约 0.04 MB |
+
+### 首次索引、加载、增量同步与空闲占用
+
+| 项目 | 实测 |
+|---|---:|
+| 首次索引（D 盘全盘，NTFS MFT，管理员） | **5.81 秒**，2,598,901 条（含目录），约 **447,443 条/秒** |
+| 索引加载（168.32 MiB / 6,413,892 条，单次） | 0.82～0.90 秒（多次重复 0.82～1.08 秒） |
+| 增量同步（NTFS USN，新建文件 → 进库） | 15～124 ms（冷态 124 ms，热态 15～16 ms） |
+| 增量同步（新建文件 → 可搜索） | 14～234 ms（冷态 234 ms，热态 14～15 ms） |
+| CPU 空闲占用（16 逻辑核整机） | 约 **0.02%～0.03%**（单核 0.3%～0.5%） |
+
+### 精确文件名与拼音搜索
+
+| 查询 | 命中数 | 引擎耗时 | 说明 |
+|---|---:|---:|---|
+| `README.md`（通配符整名） | 6,517 | 19 ms | 完整文件名匹配，忽略 ASCII 大小写 |
+| `SnailQuickSearch.exe`（通配符整名） | 67 | 15 ms | 完整文件名匹配，忽略 ASCII 大小写 |
+| `baogao`（全拼） | 184 | 18 ms | 拼音全拼 |
+| `bg`（首拼） | 13,731 | 17 ms | 拼音首字母 |
+| `wendang`（全拼） | 175 | 18 ms | 拼音全拼 |
+| SQL `FName='README.md'`（`COUNT(*)`） | 5,763 | 7 ms | 精确相等，区分大小写 |
+| SQL `FName='SnailQuickSearch.exe'`（`COUNT(*)`） | 9 | 6 ms | 精确相等，区分大小写 |
+
+### 全量结果输出
+
+| 阶段 | 实测 |
+|---|---:|
+| 通配符 `*` 全量查询 | **47 ms**，命中 6,413,892 条 |
+| 取全部文件 ID（`xjs_result_CopyAllFileId`） | **3.3 ms**（6,413,892 个） |
+| 逐条读取全部结果路径（`xjs_db_GetPath`） | **2.31 秒**（约 278 万条/秒） |
 
 ### 通配符查询
 
@@ -170,13 +219,13 @@ int n = xjs_result_GetCount(r);
 
 | 查询 | 命中数 | 引擎耗时 |
 |---|---:|---:|
-| `*.exe` | 25,814 | 8 ms |
-| `*。exe` | 25,814 | 19 ms |
+| `*.exe` | 25,920 | 8 ms |
+| `*。exe` | 25,920 | 20 ms |
 | `*.pdf` | 245 | 9 ms |
-| `*.tar.gz` | 137 | 8 ms |
-| `*报告*` | 182 | 8 ms |
+| `*.tar.gz` | 144 | 8 ms |
+| `*报告*` | 183 | 8 ms |
 | `你好` | 1 | 7 ms |
-| `文档*` | 18 | 8 ms |
+| `文档*` | 25 | 8 ms |
 | `你好*` | 0 | 7 ms |
 
 ### 正则查询
@@ -185,14 +234,14 @@ int n = xjs_result_GetCount(r);
 
 | 查询 | 命中数 | 引擎耗时 |
 |---|---:|---:|
-| `\.exe$` | 25,814 | 22 ms |
-| `\.(pdf\|docx)$` | 421 | 21 ms |
-| `^setup.*\.exe$` | 129 | 20 ms |
-| `(安装\|setup\|install).*\.exe$` | 690 | 26 ms |
-| `^Snail.*` | 363 | 19 ms |
-| `^[0-9]+$` | 94,469 | 19 ms |
-| `20[0-9]{2}.*\.(pdf\|docx)$` | 29 | 23 ms |
-| `\.(xlsx\|xls)$` | 141 | 21 ms |
+| `\.exe$` | 25,920 | 27 ms |
+| `\.(pdf\|docx)$` | 427 | 25 ms |
+| `^setup.*\.exe$` | 135 | 22 ms |
+| `(安装\|setup\|install).*\.exe$` | 718 | 30 ms |
+| `^Snail.*` | 387 | 21 ms |
+| `^[0-9]+$` | 94,508 | 20 ms |
+| `20[0-9]{2}.*\.(pdf\|docx)$` | 29 | 22 ms |
+| `\.(xlsx\|xls)$` | 147 | 23 ms |
 
 ### SQL 查询
 
@@ -200,37 +249,37 @@ SQL 使用 `alltable` 表（PostgreSQL 只读语法）：
 
 | SQL | 结果 | 引擎耗时 |
 |---|---:|---:|
-| `SELECT COUNT(*) AS cnt FROM alltable` | 6,401,397 | 0 ms |
-| `SELECT COUNT(*) AS files FROM alltable WHERE IsDir=0` | 5,642,026 | 43 ms |
-| `SELECT COUNT(*) AS dirs FROM alltable WHERE IsDir=1` | 759,371 | 21 ms |
-| `SELECT COUNT(*) AS exe_lower FROM alltable WHERE IsDir=0 AND Ext='exe'` | 25,503 | 63 ms |
-| `SELECT COUNT(*) AS exe_ci FROM alltable WHERE IsDir=0 AND Ext ILIKE 'exe'` | 25,808 | 67 ms |
-| `SELECT COUNT(*) AS large FROM alltable WHERE IsDir=0 AND Size >= 100000000` | 5,350 | 31 ms |
-| `SELECT COUNT(*) AS report_files FROM alltable WHERE IsDir=0 AND FName LIKE '%报告%'` | 178 | 53 ms |
-| `SELECT Path, Size FROM alltable WHERE IsDir=0 ORDER BY Size DESC LIMIT 5` | 5 行 | 54 ms |
-| `SELECT FName, Size FROM alltable WHERE IsDir=0 AND Ext='exe' ORDER BY Size DESC LIMIT 5` | 5 行 | 68 ms |
-| `SELECT Ext, COUNT(*) AS cnt FROM alltable WHERE IsDir=0 AND Ext <> '' GROUP BY Ext ORDER BY cnt DESC LIMIT 8` | 8 组 | 551 ms |
+| `SELECT COUNT(*) AS cnt FROM alltable` | 6,413,892 | 0 ms |
+| `SELECT COUNT(*) AS files FROM alltable WHERE IsDir=0` | 5,654,300 | 48 ms |
+| `SELECT COUNT(*) AS dirs FROM alltable WHERE IsDir=1` | 759,592 | 24 ms |
+| `SELECT COUNT(*) AS exe_lower FROM alltable WHERE IsDir=0 AND Ext='exe'` | 25,609 | 71 ms |
+| `SELECT COUNT(*) AS exe_ci FROM alltable WHERE IsDir=0 AND Ext ILIKE 'exe'` | 25,914 | 87 ms |
+| `SELECT COUNT(*) AS large FROM alltable WHERE IsDir=0 AND Size >= 100000000` | 5,347 | 35 ms |
+| `SELECT COUNT(*) AS report_files FROM alltable WHERE IsDir=0 AND FName LIKE '%报告%'` | 179 | 66 ms |
+| `SELECT Path, Size FROM alltable WHERE IsDir=0 ORDER BY Size DESC LIMIT 5` | 5 行 | 63 ms |
+| `SELECT FName, Size FROM alltable WHERE IsDir=0 AND Ext='exe' ORDER BY Size DESC LIMIT 5` | 5 行 | 91 ms |
+| `SELECT Ext, COUNT(*) AS cnt FROM alltable WHERE IsDir=0 AND Ext <> '' GROUP BY Ext ORDER BY cnt DESC LIMIT 8` | 8 组 | 689 ms |
 
-`Ext='exe'` 区分大小写，只统计小写扩展名（25,503）；`Ext ILIKE 'exe'` 忽略大小写（25,808 个文件）；再加上 6 个以 `.exe` 命名的目录，正好等于通配符 `*.exe` / 正则 `\.exe$` 的 25,814。
+`Ext='exe'` 区分大小写，只统计小写扩展名（25,609）；`Ext ILIKE 'exe'` 忽略大小写（25,914 个文件）；再加上 6 个以 `.exe` 命名的目录，正好等于通配符 `*.exe` / 正则 `\.exe$` 的 25,920。
 
 文件数最多的 8 个扩展名（`GROUP BY Ext` 实测）：
 
 | 扩展名 | 文件数 |
 |---|---:|
-| `dat` | 1,711,299 |
-| `png` | 515,215 |
+| `dat` | 1,711,528 |
+| `png` | 515,548 |
 | `go` | 230,680 |
-| `js` | 207,742 |
-| `xml` | 179,453 |
-| `dll` | 159,254 |
-| `txt` | 158,185 |
-| `h` | 126,224 |
+| `js` | 210,274 |
+| `xml` | 179,579 |
+| `dll` | 160,602 |
+| `txt` | 158,486 |
+| `h` | 126,242 |
 
 按大小排序的前三大文件为 68.46 GB、48.27 GB、22.85 GB；`Ext='exe'` 中最大的三个为 2.64 GB、2.40 GB、1.65 GB。
 
 ### 准确性说明
 
-- `*.exe`、`*。exe`、`\.exe$` 与 SQL `FName ILIKE '%.exe'` 均命中 **25,814** 条，口径一致；
+- `*.exe`、`*。exe`、`\.exe$` 与 SQL `FName ILIKE '%.exe'` 均命中 **25,920** 条，口径一致；
 - 全角句号 `。`（U+3002）与 `.` 互认、与 `．` 不互认，通配符预筛和匹配语义保持一致；
 - 核心与回归测试全部通过，条件匹配器与通配内核差分校验 80,160 组、差异 0。
 
