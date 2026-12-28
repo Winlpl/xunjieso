@@ -43,6 +43,9 @@ bool 累加整数和(std::int64_t& 和, std::int64_t 值) noexcept {
 聚合累加器::聚合累加器(const 聚合项 &项) : m_项(项) {}
 
 bool 聚合累加器::添加(const 行取值 &行) {
+    // FILTER (WHERE ...)：条件为真才计入本聚合（UNKNOWN/假 跳过，但行仍属于该组）。
+    // 未写 FILTER 时 过滤条件 为空，空指针判断是每行一次的固定开销。
+    if (m_项.过滤条件 != nullptr && !求值(*m_项.过滤条件, 行, nullptr)) return true;
     // 自定义字段无值 = SQL NULL：所有聚合忽略 NULL（COUNT(*) 目标为星号不受影响）。
     // 返回值表示“本行是否计入组统计”：非 DISTINCT 的 NULL 行仍是组成员；
     // DISTINCT 只按新值计数（旧源空文本跳过口径），NULL 不参与去重集合。

@@ -184,6 +184,11 @@ bool 解析集合节点(const JSON值 &select, SQL查询计划 &输出, std::str
         }
     }
     // 集合根上的 LIMIT/OFFSET（PG 把分页挂在外层 SetOperation SelectStmt）。
+    if (select.取文本("limitOption") == "LIMIT_OPTION_WITH_TIES") {
+        错误 = "FETCH ... WITH TIES 暂不支持（请改用 FETCH ... ONLY 或 LIMIT）";
+        错误字节位置 = 取位置(&select);
+        return false;
+    }
     if (const JSON值 *limit = 取对象(&select, "limitCount")) {
         if (取对象(limit, "Null") == nullptr) {
             const JSON值 *常量 = 取对象(limit, "A_Const");

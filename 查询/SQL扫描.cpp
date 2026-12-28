@@ -69,21 +69,28 @@ bool 找内容命中(const SQL::谓词 &节点, std::string_view 内容, bool �
         if (节点.运算 == SQL::比较运算::模糊匹配 ||
             节点.运算 == SQL::比较运算::模糊匹配不区分大小写) {
             // 原版取模式里最长的非 %/_ 字面段定位；这里用编译期通配模式的
-            // 最长非 *? 段，语义同源。
+            // 最长非 *? 段，语义同源。编译期模式里的反斜杠是转义符（LIKE 的
+            // `\\`/`\*`/`\?` 与多字节转义），必须按字面解码后再定位，不能把
+            // 反斜杠本身当成正文、也不能把转义后的 * / ? 当成通配分隔符。
             const std::string_view 模式 = 节点.通配模式;
-            std::size_t 最好起 = 0, 最好长 = 0, 段起 = 0;
-            for (std::size_t i = 0; i <= 模式.size(); ++i) {
-                const bool 分隔 = i == 模式.size() || 模式[i] == '*' || 模式[i] == '?';
-                if (分隔) {
-                    if (i - 段起 > 最好长) {
-                        最好长 = i - 段起;
-                        最好起 = 段起;
-                    }
-                    段起 = i + 1;
+            std::string 最好段;
+            std::string 当前段;
+            for (std::size_t i = 0; i < 模式.size(); ++i) {
+                const char c = 模式[i];
+                if (c == '\\' && i + 1 < 模式.size()) {
+                    当前段.push_back(模式[++i]);
+                    continue;
                 }
+                if (c == '*' || c == '?') {
+                    if (当前段.size() > 最好段.size()) 最好段.swap(当前段);
+                    当前段.clear();
+                    continue;
+                }
+                当前段.push_back(c);
             }
-            if (最好长 == 0) return false;
-            return 查找(内容, 模式.substr(最好起, 最好长),
+            if (当前段.size() > 最好段.size()) 最好段.swap(当前段);
+            if (最好段.empty()) return false;
+            return 查找(内容, 最好段,
                        折叠标量 || 节点.运算 == SQL::比较运算::模糊匹配不区分大小写);
         }
         if ((节点.运算 == SQL::比较运算::正则匹配 ||
@@ -196,6 +203,11 @@ void 扫描一段(const SQL执行环境 &环境, 并行搜索参数 &参数, std
 }
 
 }  // namespace
+
+bool 定位SQL内容命中(const SQL::谓词 &条件, std::string_view 内容, std::size_t &命中起,
+                 std::size_t &命中长) {
+    return 找内容命中(条件, 内容, false, 命中起, 命中长);
+}
 
 // WHERE 表达式树中是否引用 文件内容 列（增量分段判据；片段开关另用可定位预检）
 bool 条件含文件内容(const SQL::谓词 &节点) {

@@ -1076,15 +1076,15 @@ SELECT * FROM alltable WHERE FileType = '视频' AND Size > '100M';
 
 | 分类 | 支持项 | 说明 |
 |------|--------|------|
-| **基础查询** | `SELECT`, `DISTINCT`, `FROM`, `WHERE`, `ORDER BY`, `LIMIT`, `OFFSET` | FROM 仅支持 `alltable`;ORDER BY 支持列名、SELECT 别名、函数;聚合查询还支持 `ORDER BY 聚合函数(...)`,须与 SELECT 中某个聚合完全一致 |
+| **基础查询** | `SELECT`, `DISTINCT`, `FROM`, `WHERE`, `ORDER BY`, `LIMIT`, `OFFSET` | FROM 仅支持 `alltable`;ORDER BY 支持列名、SELECT 别名、函数、**1 基列序号**(`ORDER BY 1`);聚合查询还支持 `ORDER BY 聚合函数(...)`,须与 SELECT 中某个聚合完全一致;用序号/别名引用 SELECT 中带 FILTER 的聚合可排序(直接写 `ORDER BY COUNT(*) FILTER(...)` 不支持) |
 | **比较运算符** | `=`, `!=`, `<>`, `>`, `<`, `>=`, `<=`, `BETWEEN`(含两端), `IS NULL`, `IS NOT NULL`, `IS [NOT] DISTINCT FROM` | 后者右侧仅支持 NULL |
 | **逻辑运算符** | `AND`, `OR`, `NOT`, `IN`(常量列表或子查询) | |
 | **模式匹配** | `LIKE`, `NOT LIKE`, `ILIKE`, `NOT ILIKE` | `%` 任意串、`_` 单字符、`\` 转义;模式无通配符时按等值处理 |
 | **正则表达式** | `~`, `~*`, `!~`, `!~*` | 带 `*` 的忽略大小写 |
-| **聚合查询** | `GROUP BY`(列、标量函数、`CASE` 表达式), `HAVING`, `COUNT()`, `SUM()`, `AVG()`, `MIN()`, `MAX()`, `COUNT(DISTINCT col)` | SELECT 可混合分组列+多个聚合;`ORDER BY` 可写分组键同构表达式或聚合函数,对不上或有歧义时改用 AS 别名排序;HAVING 复用 WHERE 谓词树,支持 `AND/OR/NOT`、聚合对聚合/列/常量、整数/浮点/文本常量（聚合支持 `COUNT/SUM/AVG/MIN/MAX`） |
+| **聚合查询** | `GROUP BY`(列、标量函数、`CASE` 表达式、**1 基列序号**), `HAVING`, `COUNT()`, `SUM()`, `AVG()`, `MIN()`, `MAX()`, `COUNT(DISTINCT col)`, 聚合 `FILTER (WHERE ...)` | SELECT 可混合分组列+多个聚合(聚合可带 `FILTER`,逐行先过滤再累加;HAVING 中不支持 FILTER;ORDER BY 直接写带 FILTER 的聚合不支持,用序号/别名引用 SELECT 中带 FILTER 的聚合可排序);`GROUP BY 1`/`ORDER BY 2` 按 SELECT 目标序号引用;`ORDER BY` 可写分组键同构表达式或聚合函数,对不上或有歧义时改用 AS 别名排序;HAVING 复用 WHERE 谓词树,支持 `AND/OR/NOT`、聚合对聚合/列/常量、整数/浮点/文本常量（聚合支持 `COUNT/SUM/AVG/MIN/MAX`） |
 | **子查询** | `IN` / `NOT IN` / `EXISTS` / `NOT EXISTS` / `op ANY` / `op ALL` | 见「子查询」一节的限制 |
 | **函数** | `LOWER()`, `UPPER()`, `LENGTH()`(字符数), `OCTET_LENGTH()`(字节数), `SUBSTRING(col, start, len)`(start 从 1 起), `MD5()`, `DATE_TRUNC(单位, 时间列)` | 可用于 WHERE 过滤和 SELECT 投影;结果只能与常量比较,不能与另一列比较 |
-| **SELECT 表达式** | 列名、上述函数、`CAST(col AS type)`, `COALESCE(col, ...)`, `NULLIF(col, ...)`, `CASE WHEN ... END` | CAST 仅支持列 → `int/integer/bigint` 或 `text/varchar`;COALESCE/NULLIF 首参必须是列;聚合查询里 SELECT 的 `DATE_TRUNC` 必须与 GROUP BY 那条完全一致(单位+时间列) |
+| **SELECT 表达式** | 列名、上述函数、`CAST(col AS type)`, `COALESCE(col, fallback)`, `NULLIF(col, fallback)`, `CASE WHEN ... END` | CAST 仅支持列 → `int/integer/bigint` 或 `text/varchar`;COALESCE/NULLIF 仅支持两个参数且首参必须是列;非聚合查询的 CASE 结果只支持常量;聚合查询里 SELECT 的 `DATE_TRUNC` 必须与 GROUP BY 那条完全一致(单位+时间列) |
 | **CTE (WITH)** | `WITH cte AS (SELECT ... FROM alltable WHERE ...) SELECT ... FROM cte` | 见「CTE」一节的限制 |
 | **时间函数** | `NOW()`, `CURRENT_TIMESTAMP`, `CURRENT_DATE`(今天零点), `INTERVAL 'N unit'`, `DATE_TRUNC(unit, time)` | 当常量直接用于时间比较;时间算术中**裸整数 = 天数**;`DATE_TRUNC(单位, 时间列)` 作用于列时可用于 SELECT/GROUP BY/ORDER BY,输出的是截断标签文本(如 `2026-11-02`) |
 | **集合操作** | `UNION [ALL]`, `INTERSECT [ALL]`, `EXCEPT [ALL]` | 实验性 |
@@ -1095,6 +1095,7 @@ SELECT * FROM alltable WHERE FileType = '视频' AND Size > '100M';
 | 分类 | 不支持项 |
 |------|----------|
 | **窗口函数** | 所有 `OVER` 用法、`WINDOW` 命名窗口 |
+| **排序 / 限量选项** | `ORDER BY ... NULLS FIRST/LAST`、`FETCH ... WITH TIES`、`WITH RECURSIVE`、GROUP BY 非整数常量、标量函数上的 `OVER`/`FILTER`（均明确报错，不静默忽略） |
 | **写操作 / DDL** | `UPDATE` / `DELETE` / `INSERT` / `CREATE` / `ALTER` / `DROP` |
 | **多表 FROM / JOIN** | `FROM t1, t2`、一切 `JOIN` 写法(含 `INNER JOIN`)——**一律编译报错**;引擎是单表模型无法在两表间配对行,父子关联用 `ParentID` / `ParentPath` / `AnyParent` 单表条件表达 |
 | **对常量 CAST** | `CAST('2025-01-01' AS int)`、`'2025-01-01'::timestamp`(CAST 只能作用于列) |

@@ -137,6 +137,8 @@ std::string SQL投影去重键(const SQL::SQL查询计划 &计划, const SQL执�
         static const std::string 空参数文本;
         const std::string &参数文本 =
             列序 < 计划.目标参数文本.size() ? 计划.目标参数文本[列序] : 空参数文本;
+        const SQL::列类型 参数列 =
+            列序 < 计划.目标参数列.size() ? 计划.目标参数列[列序] : SQL::列类型::未知;
         const SQL::目标条件分支 *分支 =
             列序 < 计划.目标条件.size() ? 计划.目标条件[列序].get() : nullptr;
         auto 加文本 = [&键](std::string_view 值) {
@@ -194,13 +196,28 @@ std::string SQL投影去重键(const SQL::SQL查询计划 &计划, const SQL执�
             case SQL::标量函数::合并空: {
                 const std::string_view 文本 = 行.取文本(列);
                 const bool 原始空 = SQL::是自定义列(列) ? 行.是空值(列) : 文本.empty();
-                加文本(原始空 ? std::string_view{参数文本} : 文本);
+                if (原始空) {
+                    if (参数列 != SQL::列类型::未知) {
+                        if (行.是空值(参数列)) 加空值();
+                        else 加文本(行.取文本(参数列));
+                    } else {
+                        加文本(参数文本);
+                    }
+                } else {
+                    加文本(文本);
+                }
                 break;
             }
             case SQL::标量函数::空值如果相等: {
                 const std::string_view 文本 = 行.取文本(列);
-                if (文本 == 参数文本) 加空值();
-                else 加文本(文本);
+                if (参数列 != SQL::列类型::未知) {
+                    if (!行.是空值(参数列) && 文本 == 行.取文本(参数列)) 加空值();
+                    else 加文本(文本);
+                } else if (文本 == 参数文本) {
+                    加空值();
+                } else {
+                    加文本(文本);
+                }
                 break;
             }
             case SQL::标量函数::条件:
@@ -274,7 +291,8 @@ bool 单一计数HAVING(const SQL::聚合计划 &计划, SQL::比较运算 &运�
         return false;
     }
     const SQL::聚合项 &被测 = 计划.聚合[static_cast<std::size_t>(条件->聚合索引)];
-    if (被测.函数 != SQL::聚合函数::计数 || !被测.目标为星号 || 被测.是否DISTINCT) {
+    if (被测.函数 != SQL::聚合函数::计数 || !被测.目标为星号 || 被测.是否DISTINCT ||
+        被测.过滤条件 != nullptr) {
         return false;
     }
     运算 = 条件->运算;
@@ -288,10 +306,18 @@ double 组聚合值(const SQL::SQL聚合分组项 &组, const std::vector<SQL::�
                 const SQL::聚合计划 &计划, const SQL::排序项 &键) {
     std::size_t 匹配 = 0;
     bool 命中 = false;
-    for (std::size_t i = 0; i < 计划.聚合.size(); ++i) {
-        const SQL::聚合项 &项 = 计划.聚合[i];
-        if (项.函数 != 键.聚合) continue;
-        if (键.聚合目标为星号 ? 项.目标为星号 : 项.目标列 == 键.聚合目标列) {
+    if (键.聚合索引 >= 0 &&
+        static_cast<std::size_t>(键.聚合索引) < 计划.聚合.size()) {
+        匹配 = static_cast<std::size_t>(键.聚合索引);
+        命中 = true;
+    } else {
+        for (std::size_t i = 0; i < 计划.聚合.size(); ++i) {
+            const SQL::聚合项 &项 = 计划.聚合[i];
+            if (项.函数 != 键.聚合) continue;
+            if (项.目标为星号 != 键.聚合目标为星号) continue;
+            if (!键.聚合目标为星号 && 项.目标列 != 键.聚合目标列) continue;
+            if (项.是否DISTINCT != 键.聚合是否DISTINCT) continue;
+            if (项.过滤条件 != nullptr) continue;
             匹配 = i;
             命中 = true;
             break;
@@ -620,7 +646,10 @@ bool 支持整数分组键(SQL::列类型 列) {
 bool 可省略聚合累加器(const SQL::聚合计划 &计划) {
     if (计划.聚合.empty() || 计划.HAVING != nullptr) return false;
     for (const SQL::聚合项 &项 : 计划.聚合) {
-        if (项.函数 != SQL::聚合函数::计数 || !项.目标为星号 || 项.是否DISTINCT) return false;
+        if (项.函数 != SQL::聚合函数::计数 || !项.目标为星号 || 项.是否DISTINCT ||
+            项.过滤条件 != nullptr) {
+            return false;
+        }
     }
     return true;
 }

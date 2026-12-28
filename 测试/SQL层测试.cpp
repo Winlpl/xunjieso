@@ -24,6 +24,7 @@
 #include "../存储/名字池.h"
 #include "../索引/父目录子链.h"
 #include "../筛选器/文件筛选器.h"
+#include "../查询/SQL执行公共.h"
 
 namespace {
 
@@ -267,6 +268,30 @@ int main() {
             }
         }
         {
+            // 文本列遇到数值/布尔字面量：旧源 设置常量值 走 取常量文本 转为十进制/true/false，
+            // 不能保留 是文本=false 让求值端拿默认空串比较（Ext = 0 曾误命中空扩展名行）。
+            const auto 谓 = 编译("SELECT * FROM alltable WHERE Ext = 0", 错误, 位置);
+            断言(谓 != nullptr && 谓->常量.是文本 && 谓->常量.文本 == "0",
+                 "文本列数值常量按旧源取常量文本折叠为文本");
+            if (谓) {
+                假行 无扩展 = 文件;
+                无扩展.扩展 = "";
+                断言(!迅捷搜::SQL::求值(*谓, 无扩展), "Ext = 0 不命中空扩展名行");
+                假行 数字扩展 = 文件;
+                数字扩展.扩展 = "0";
+                断言(迅捷搜::SQL::求值(*谓, 数字扩展), "Ext = 0 命中扩展名 '0'");
+            }
+            const auto 浮点谓 = 编译("SELECT * FROM alltable WHERE FName = 1.5", 错误, 位置);
+            断言(浮点谓 != nullptr && 浮点谓->常量.是文本 && 浮点谓->常量.文本 == "1.5",
+                 "文本列浮点常量保留 fval 十进制文本");
+            假行 浮点名 = 文件;
+            浮点名.名 = "1.5";
+            断言(浮点谓 != nullptr && 迅捷搜::SQL::求值(*浮点谓, 浮点名), "FName = 1.5 命中文件名 '1.5'");
+            const auto 布尔谓 = 编译("SELECT * FROM alltable WHERE FName = true", 错误, 位置);
+            断言(布尔谓 != nullptr && 布尔谓->常量.是文本 && 布尔谓->常量.文本 == "true",
+                 "文本列布尔常量折叠为 true/false 文本");
+        }
+        {
             // D-344：时间列数字常量曾被当成 0——PG 把超出 int32 的整数字面量落成 fval，
             // 编译常量只填 浮点、整数留 0，时间列比较只读 整数 → 任何大数字都等价 0。
             const auto 谓 = 编译("SELECT * FROM alltable WHERE ModTime = 13439836818", 错误, 位置);
@@ -436,6 +461,39 @@ int main() {
             if (谓) 断言(迅捷搜::SQL::求值(*谓, 文件), "COALESCE(空别名,x) 命中 x");
         }
         {
+            const auto 谓 = 编译("SELECT * FROM alltable WHERE COALESCE(Alias) = 'x'", 错误, 位置);
+            断言(谓 == nullptr, "WHERE COALESCE 单参数拒绝编译");
+        }
+        {
+            const auto 谓 = 编译("SELECT * FROM alltable WHERE COALESCE(Alias, 0) = '0'", 错误, 位置);
+            断言(谓 != nullptr && 谓->函数 == 迅捷搜::SQL::谓词标量函数::合并空 &&
+                     谓->参数文本 == "0",
+                 "WHERE COALESCE 数值回退按文本常量折叠");
+            if (谓) 断言(迅捷搜::SQL::求值(*谓, 文件), "COALESCE(空别名,0) 命中 0");
+        }
+        {
+            const auto 谓 = 编译("SELECT * FROM alltable WHERE NULLIF(Alias, 0) = 'x'", 错误, 位置);
+            断言(谓 != nullptr && 谓->函数 == 迅捷搜::SQL::谓词标量函数::空值如果相等 &&
+                     谓->参数文本 == "0",
+                 "WHERE NULLIF 数值第二参按文本常量折叠");
+        }
+        {
+            const auto 单参 = 编译("SELECT * FROM alltable WHERE NULLIF(Alias) = 'x'", 错误, 位置);
+            断言(单参 == nullptr, "WHERE NULLIF 单参数拒绝编译");
+            const auto 三参 = 编译("SELECT * FROM alltable WHERE NULLIF(Alias, 'a', 'b') = 'x'",
+                                   错误, 位置);
+            断言(三参 == nullptr, "WHERE NULLIF 三个参数拒绝编译");
+        }
+        {
+            const auto 谓 = 编译(
+                "SELECT * FROM alltable WHERE CASE WHEN Size > 0 THEN 1 ELSE 0 END = '1'",
+                错误, 位置);
+            断言(谓 != nullptr && 谓->函数 == 迅捷搜::SQL::谓词标量函数::条件 &&
+                     谓->参数文本 == "1" && 谓->另一文本 == "0",
+                 "WHERE CASE 数值分支按文本常量折叠");
+            if (谓) 断言(迅捷搜::SQL::求值(*谓, 文件), "CASE 数值分支命中 1");
+        }
+        {
             const auto 谓 = 编译("SELECT * FROM alltable WHERE NULLIF(FName,'a.txt') = ''", 错误, 位置);
             断言(谓 != nullptr && 谓->函数 == 迅捷搜::SQL::谓词标量函数::空值如果相等 &&
                      谓->参数文本 == "a.txt",
@@ -444,11 +502,33 @@ int main() {
             if (谓) 断言(!迅捷搜::SQL::求值(*谓, 文件), "NULLIF(FName,a.txt) 相等时谓词为假");
         }
         {
+            // NULLIF 第二参为列引用：旧源支持第二列比较；移植版若只认常量会静默当空串，
+            // 把 NULLIF(Ext, Ext) 误当成 NULLIF(Ext, '')，导致本应相等的行误命中。
+            const auto 谓 = 编译("SELECT * FROM alltable WHERE NULLIF(Ext, Ext) = 'txt'", 错误, 位置);
+            断言(谓 != nullptr && 谓->函数 == 迅捷搜::SQL::谓词标量函数::空值如果相等 &&
+                     谓->参数列有效 && 谓->参数列 == 迅捷搜::SQL::列类型::扩展名,
+                 "WHERE NULLIF 第二参列引用被识别");
+            if (谓) 断言(!迅捷搜::SQL::求值(*谓, 文件), "NULLIF(Ext,Ext) 相等时谓词为假");
+        }
+        {
+            const auto 坏 = 编译("SELECT * FROM alltable WHERE NULLIF(Ext, LOWER(FName)) = 'txt'",
+                                  错误, 位置);
+            断言(坏 == nullptr, "WHERE NULLIF 不支持的第二参表达式必须拒绝编译");
+        }
+        {
             const auto 谓 = 编译("SELECT * FROM alltable WHERE CAST(FName AS TEXT) = 'a.txt'", 错误, 位置);
             断言(谓 != nullptr && 谓->函数 == 迅捷搜::SQL::谓词标量函数::类型转换 &&
                      谓->参数2 == 2,
                  "WHERE CAST AS TEXT 编译");
             if (谓) 断言(迅捷搜::SQL::求值(*谓, 文件), "CAST(FName AS TEXT) 命中 a.txt");
+        }
+        {
+            // 文本列 CAST 成整数：SELECT 投影路径已明确拒绝（不能逐行静默取整为 0），
+            // WHERE 路径必须同口径拒绝，否则 CAST(FName AS BIGINT) = 0 会把所有文本行误命中。
+            const auto 谓 = 编译("SELECT * FROM alltable WHERE CAST(FName AS BIGINT) = 0", 错误, 位置);
+            断言(谓 == nullptr, "WHERE CAST 文本列为整数拒绝编译");
+            断言(错误.find("CAST 文本列为整数不支持") != std::string::npos,
+                 "WHERE CAST 文本列为整数错误说明与 SELECT 路径一致");
         }
         {
             const auto 谓 = 编译(
@@ -589,6 +669,30 @@ int main() {
             }
         }
         {
+            // 对应原版 列类型是否可列列比较：IsDir 只能和 IsDir 做 =/<>
+            const auto 混类 = 编译("SELECT * FROM alltable WHERE IsDir = ID", 错误, 位置);
+            断言(混类 == nullptr, "IsDir 与数值列列对列比较拒绝编译");
+            const auto 非等 = 编译("SELECT * FROM alltable WHERE IsDir < IsDir", 错误, 位置);
+            断言(非等 == nullptr, "IsDir 列对列比较只允许 = / <>");
+            const auto 同布尔 = 编译("SELECT * FROM alltable WHERE IsDir = IsDir", 错误, 位置);
+            断言(同布尔 != nullptr, "IsDir = IsDir 列对列比较允许编译");
+        }
+        {
+            // 跨时间域列对列比较：内置时间列（1970 秒）与自定义 DATE（天）/DATETIME（毫秒）
+            // 直接比原始整数会得到错误结果，必须拒绝编译。
+            迅捷搜::存储::自定义字段集 时间目录;
+            断言(时间目录.创建("D", 迅捷搜::存储::字段类型_日期), "自定义日期字段创建");
+            断言(时间目录.创建("Dt", 迅捷搜::存储::字段类型_日期时间), "自定义日期时间字段创建");
+            迅捷搜::SQL::设置自定义字段解析目录(&时间目录);
+            const auto 混时间 = 编译("SELECT * FROM alltable WHERE ModTime = Dt", 错误, 位置);
+            const auto 自混时间 = 编译("SELECT * FROM alltable WHERE Dt = D", 错误, 位置);
+            const auto 同自时间 = 编译("SELECT * FROM alltable WHERE Dt = Dt", 错误, 位置);
+            迅捷搜::SQL::设置自定义字段解析目录(nullptr);
+            断言(混时间 == nullptr, "内置时间列与自定义日期时间列对列比较拒绝编译");
+            断言(自混时间 == nullptr, "自定义 DATE 与 DATETIME 列对列比较拒绝编译");
+            断言(同自时间 != nullptr, "同类型自定义时间列对列比较允许编译");
+        }
+        {
             // 子查询结果含 NULL：NOT IN 对未命中的外部值应为 UNKNOWN（不命中），不能当 true。
             const auto 非子 = 编译(
                 "SELECT * FROM alltable WHERE FName NOT IN (SELECT FName FROM alltable WHERE FName > '')", 错误, 位置);
@@ -710,6 +814,33 @@ int main() {
             }
         }
         {
+            // IN 列表允许 NULL（三值逻辑）：NULL 不能按空串/0 当普通集合项匹配。
+            const auto 含空 = 编译("SELECT * FROM alltable WHERE Ext IN ('txt', NULL)", 错误, 位置);
+            断言(含空 != nullptr, "IN 列表含 NULL 编译成功");
+            if (含空) {
+                断言(迅捷搜::SQL::求值(*含空, 文件), "txt 命中含 NULL 的 IN");
+                假行 其它 = 文件;
+                其它.扩展 = "pdf";
+                断言(!迅捷搜::SQL::求值(*含空, 其它), "pdf 不命中含 NULL 的 IN");
+                假行 无扩展 = 文件;
+                无扩展.扩展 = "";
+                断言(!迅捷搜::SQL::求值(*含空, 无扩展), "NULL 不能当空扩展名匹配");
+            }
+            const auto 非含空 = 编译("SELECT * FROM alltable WHERE Ext NOT IN ('txt', NULL)", 错误, 位置);
+            断言(非含空 != nullptr, "NOT IN 列表含 NULL 编译成功");
+            if (非含空) {
+                假行 其它 = 文件;
+                其它.扩展 = "pdf";
+                断言(!迅捷搜::SQL::求值(*非含空, 其它), "NOT IN 含 NULL 未命中项应为 UNKNOWN 不命中");
+            }
+            const auto 整数含空 = 编译("SELECT * FROM alltable WHERE ID IN (1, NULL)", 错误, 位置);
+            断言(整数含空 != nullptr, "整数列 IN 列表含 NULL 编译成功");
+            if (整数含空) {
+                假行 零号 = 文件;
+                断言(!迅捷搜::SQL::求值(*整数含空, 零号), "ID=0 不命中 IN (1, NULL)");
+            }
+        }
+        {
             const auto 续接 = 编译("SELECT * FROM alltable WHERE FName LIKE 'a'\n'.%'", 错误, 位置);
             断言(续接 != nullptr, "换行字符串续接编译成功");
             if (续接) 断言(迅捷搜::SQL::求值(*续接, 文件), "换行续接模式 a.% 命中 a.txt");
@@ -798,6 +929,18 @@ int main() {
                 if (默认转义正) {
                     断言(迅捷搜::SQL::求值(*默认转义正, 文件), "LIKE 转义 a 命中 abc.txt");
                     断言(!迅捷搜::SQL::求值(*默认转义正, 斜杠行), "LIKE 转义 a 不命中反斜杠开头文件");
+                }
+                假行 汉字行 = 文件;
+                汉字行.名 = "a报b.txt";
+                假行 别字行 = 文件;
+                别字行.名 = "a宝b.txt";
+                const auto 转义汉字 = 编译("SELECT * FROM alltable WHERE FName LIKE '%\\报%'", 错误, 位置);
+                断言(转义汉字 != nullptr, "LIKE 默认转义后接多字节汉字编译成功");
+                if (转义汉字) {
+                    断言(迅捷搜::SQL::求值(*转义汉字, 汉字行), "LIKE 转义汉字命中 a报b.txt");
+                    断言(!迅捷搜::SQL::求值(*转义汉字, 别字行), "LIKE 转义汉字不命中 a宝b.txt");
+                }
+                {
                 const auto 悬空LIKE = 编译("SELECT * FROM alltable WHERE FName LIKE 'a\\'", 错误, 位置);
                 断言(悬空LIKE == nullptr && !错误.empty(), "LIKE 默认转义不能以悬空反斜杠结尾");
                 假行 反斜杠尾行 = 文件;
@@ -1243,6 +1386,66 @@ int main() {
                 if (自列比较.条件) {
                     断言(迅捷搜::SQL::求值(*自列比较.条件, 行), "FName = FName 恒真");
                 }
+                // AnyParent 是多值列：LOWER/UPPER 必须逐段求值，不能退化成
+                // 对 取文本(AnyParent) 的空串求值；IN 也必须按折叠后的段比较。
+                auto 判 = [&](const char *sql) {
+                    const auto 查询 = 迅捷搜::SQL::编译SQL查询(sql);
+                    return 查询.成功 && 查询.条件 != nullptr &&
+                           迅捷搜::SQL::求值(*查询.条件, 行);
+                };
+                断言(判("SELECT * FROM alltable WHERE LOWER(AnyParent) = 'a.txt'"),
+                     "AnyParent LOWER 等值命中自身名");
+                断言(判("SELECT * FROM alltable WHERE LOWER(AnyParent) = 'DOCS'"),
+                     "AnyParent LOWER 折叠后命中父目录");
+                断言(判("SELECT * FROM alltable WHERE UPPER(AnyParent) = 'A.TXT'"),
+                     "AnyParent UPPER 折叠后命中自身名");
+                断言(判("SELECT * FROM alltable WHERE LOWER(AnyParent) LIKE '%.TXT'"),
+                     "AnyParent LOWER LIKE 命中自身名");
+                断言(判("SELECT * FROM alltable WHERE UPPER(AnyParent) IN ('DOCS')"),
+                     "AnyParent UPPER IN 命中父目录");
+                断言(!判("SELECT * FROM alltable WHERE LOWER(AnyParent) = 'zzz'"),
+                     "AnyParent LOWER 等值不命中无关段");
+                const auto 列列函数 = 迅捷搜::SQL::编译SQL查询(
+                    "SELECT * FROM alltable WHERE UPPER(FName) = FName");
+                断言(!列列函数.成功 || 列列函数.条件 == nullptr ||
+                         !迅捷搜::SQL::求值(*列列函数.条件, 行),
+                     "文本列对列比较不能忽略左侧 LOWER/UPPER（a.txt 上 UPPER 不等于自身）");
+                断言(判("SELECT * FROM alltable WHERE LOWER(AnyParent) = FName"),
+                     "AnyParent LOWER 列对列命中自身名");
+                断言(!判("SELECT * FROM alltable WHERE UPPER(AnyParent) = FName"),
+                     "AnyParent UPPER 列对列折叠后不命中 a.txt");
+                const auto 列列承诺 = 迅捷搜::SQL::编译SQL查询(
+                    "SELECT * FROM alltable WHERE LENGTH(FName) = FName");
+                断言(!列列承诺.成功, "列对列比较拒绝未支持的标量函数");
+                // AnyParent 的任何文本标量函数都必须逐段求值；不能对 取文本(AnyParent)
+                // 返回的空串求值（会得到 LENGTH=0、SUBSTRING 全空等静默错值）。
+                断言(判("SELECT * FROM alltable WHERE LENGTH(AnyParent) = 5"),
+                     "AnyParent LENGTH 命中自身名 a.txt（长度 5）");
+                断言(判("SELECT * FROM alltable WHERE LENGTH(AnyParent) = 4"),
+                     "AnyParent LENGTH 命中父目录 docs（长度 4）");
+                断言(!判("SELECT * FROM alltable WHERE LENGTH(AnyParent) = 0"),
+                     "AnyParent LENGTH 不得对空串返回 0 长度");
+                断言(判("SELECT * FROM alltable WHERE SUBSTRING(AnyParent, 1, 1) = 'd'"),
+                     "AnyParent SUBSTRING 命中父目录首字符 d");
+                断言(判("SELECT * FROM alltable WHERE COALESCE(AnyParent, 'zzz') = 'docs'"),
+                     "AnyParent COALESCE 逐段命中 docs");
+                断言(判("SELECT * FROM alltable WHERE NULLIF(AnyParent, 'a.txt') = 'docs'"),
+                     "AnyParent NULLIF 逐段比较命中 docs");
+                断言(判("SELECT * FROM alltable WHERE CAST(AnyParent AS TEXT) = 'a.txt'"),
+                     "AnyParent CAST AS TEXT 命中自身名");
+                // 内置整数列的文本常量不能静默按 0 比较：PG 风格里未知文本常量按列类型解析。
+                const std::string 文本ID = std::to_string(文件);
+                const std::string ID等值SQL =
+                    "SELECT * FROM alltable WHERE ID = '" + 文本ID + "'";
+                const std::string ID集合SQL =
+                    "SELECT * FROM alltable WHERE ID IN ('" + 文本ID + "')";
+                断言(判(ID等值SQL.c_str()), "内置整数列 ID 文本常量等值命中");
+                断言(判(ID集合SQL.c_str()), "内置整数列 ID 文本常量 IN 命中");
+                断言(!判("SELECT * FROM alltable WHERE ID = 'abc'"),
+                     "内置整数列非法文本常量不得误命中");
+                const auto 整数文本编译 = 迅捷搜::SQL::编译SQL查询(
+                    "SELECT * FROM alltable WHERE ID = 'abc'");
+                断言(!整数文本编译.成功, "内置整数列非法文本常量应编译报错");
             }
         }
         {
@@ -1521,6 +1724,145 @@ int main() {
         累三.添加(行三);
         组[0] = 累三;
         断言(迅捷搜::SQL::求值(*计数计划.HAVING, 行三, &组), "3 行满足 > 2");
+
+        // HAVING 右侧文本常量也应按左侧数值聚合类型折叠，不能按文本比较空串。
+        迅捷搜::SQL::聚合计划 文本常量计划;
+        const auto h文本 =
+            迅捷搜::SQL::解析SQL("SELECT FName FROM alltable GROUP BY FName HAVING count(*) > '2'");
+        断言(迅捷搜::SQL::解析聚合(h文本.解析树JSON, 文本常量计划, 错误, 位置) &&
+                 文本常量计划.HAVING != nullptr,
+             "HAVING 数值聚合的文本数字常量解析成功");
+        if (文本常量计划.HAVING != nullptr) {
+            迅捷搜::SQL::聚合累加器 累两文本(项再计数);
+            累两文本.添加(行三);
+            累两文本.添加(行三);
+            std::vector<迅捷搜::SQL::聚合累加器> 组两文本;
+            组两文本.push_back(累两文本);
+            断言(!迅捷搜::SQL::求值(*文本常量计划.HAVING, 行三, &组两文本),
+                 "HAVING count(*) > '2'：2 行不满足");
+            组两文本[0] = 累三;
+            断言(迅捷搜::SQL::求值(*文本常量计划.HAVING, 行三, &组两文本),
+                 "HAVING count(*) > '2'：3 行满足");
+        }
+
+        // 多位数文本常量必须按整数折叠，不能做字典序文本比较（"3" > "10"）。
+        迅捷搜::SQL::聚合计划 多位计划;
+        const auto h多位 =
+            迅捷搜::SQL::解析SQL("SELECT FName FROM alltable GROUP BY FName HAVING count(*) > '10'");
+        断言(迅捷搜::SQL::解析聚合(h多位.解析树JSON, 多位计划, 错误, 位置) &&
+                 多位计划.HAVING != nullptr && 多位计划.HAVING->常量.是文本 == false &&
+                 多位计划.HAVING->常量.整数 == 10,
+             "HAVING COUNT(*) 多位数文本常量折叠为整数 10");
+        if (多位计划.HAVING != nullptr) {
+            std::vector<迅捷搜::SQL::聚合累加器> 组三多位;
+            组三多位.push_back(累三);
+            断言(!迅捷搜::SQL::求值(*多位计划.HAVING, 行三, &组三多位),
+                 "HAVING count(*) > '10'：3 行不满足（非字典序比较）");
+        }
+
+        迅捷搜::SQL::聚合计划 聚合浮点计划;
+        const auto h聚合浮点 =
+            迅捷搜::SQL::解析SQL("SELECT FName FROM alltable GROUP BY FName HAVING count(*) > 1.5");
+        断言(迅捷搜::SQL::解析聚合(h聚合浮点.解析树JSON, 聚合浮点计划, 错误, 位置) &&
+                 聚合浮点计划.HAVING != nullptr && 聚合浮点计划.HAVING->常量.是浮点,
+             "HAVING COUNT(*) 浮点常量解析成功");
+        if (聚合浮点计划.HAVING != nullptr) {
+            迅捷搜::SQL::聚合累加器 累一浮(项再计数);
+            累一浮.添加(行三);
+            std::vector<迅捷搜::SQL::聚合累加器> 组一浮;
+            组一浮.push_back(累一浮);
+            断言(!迅捷搜::SQL::求值(*聚合浮点计划.HAVING, 行三, &组一浮),
+                 "HAVING count(*) > 1.5：1 行不满足");
+            组一浮[0] = 累三;
+            断言(迅捷搜::SQL::求值(*聚合浮点计划.HAVING, 行三, &组一浮),
+                 "HAVING count(*) > 1.5：3 行满足");
+        }
+
+        迅捷搜::SQL::聚合计划 求和计划;
+        const auto h求和 = 迅捷搜::SQL::解析SQL(
+            "SELECT FName FROM alltable GROUP BY FName HAVING SUM(Size) > '500'");
+        断言(迅捷搜::SQL::解析聚合(h求和.解析树JSON, 求和计划, 错误, 位置) &&
+                 求和计划.HAVING != nullptr && 求和计划.HAVING->常量.是文本 == false &&
+                 求和计划.HAVING->常量.整数 == 500,
+             "HAVING SUM(Size) 文本数字常量折叠为整数 500");
+        if (求和计划.HAVING != nullptr) {
+            迅捷搜::SQL::聚合项 项求和;
+            项求和.函数 = 聚合函数::求和;
+            项求和.目标列 = 迅捷搜::SQL::列类型::文件大小;
+            迅捷搜::SQL::聚合累加器 累和(项求和);
+            假行 大行 = 行三;
+            大行.大小 = 1000;
+            累和.添加(大行);
+            std::vector<迅捷搜::SQL::聚合累加器> 组和;
+            组和.push_back(累和);
+            断言(迅捷搜::SQL::求值(*求和计划.HAVING, 大行, &组和),
+                 "HAVING SUM(Size) > '500'：1000 命中（非字典序比较）");
+        }
+
+        迅捷搜::SQL::聚合计划 非法计划;
+        const auto h非法 =
+            迅捷搜::SQL::解析SQL("SELECT FName FROM alltable GROUP BY FName HAVING count(*) > 'abc'");
+        断言(!迅捷搜::SQL::解析聚合(h非法.解析树JSON, 非法计划, 错误, 位置),
+             "HAVING 数值聚合的非法文本常量拒绝编译");
+        迅捷搜::SQL::聚合计划 空计划;
+        const auto h空 =
+            迅捷搜::SQL::解析SQL("SELECT FName FROM alltable GROUP BY FName HAVING count(*) > NULL");
+        断言(!迅捷搜::SQL::解析聚合(h空.解析树JSON, 空计划, 错误, 位置),
+             "HAVING 比较右侧 NULL 常量拒绝编译");
+
+        // HAVING 聚合对列：非聚合一侧列值为 NULL 时必须按 SQL 三值逻辑为 UNKNOWN，
+        // 不能拿行取值默认值比较（NULL 行取文本可能恰好等于计数文本）。
+        struct 空名行 : 假行 {
+            std::string 名值 = "1";
+            bool 是空值(迅捷搜::SQL::列类型 列) const override {
+                return 列 == 迅捷搜::SQL::列类型::文件名;
+            }
+            std::string_view 取文本(迅捷搜::SQL::列类型 列) const override {
+                return 列 == 迅捷搜::SQL::列类型::文件名 ? std::string_view{名值}
+                                                       : 假行::取文本(列);
+            }
+        };
+        迅捷搜::SQL::聚合计划 空右列计划;
+        const auto h空右列 = 迅捷搜::SQL::解析SQL(
+            "SELECT FName FROM alltable GROUP BY FName HAVING count(*) = FName");
+        断言(迅捷搜::SQL::解析聚合(h空右列.解析树JSON, 空右列计划, 错误, 位置) &&
+                 空右列计划.HAVING != nullptr,
+             "HAVING 聚合与列比较编译成功");
+        空名行 空行;
+        空行.名值 = "1";  // 计数 1 的十进制文本恰好等于该列底层默认文本
+        std::vector<迅捷搜::SQL::聚合累加器> 组一;
+        {
+            迅捷搜::SQL::聚合项 项一计数;
+            项一计数.函数 = 聚合函数::计数;
+            项一计数.目标为星号 = true;
+            迅捷搜::SQL::聚合累加器 累一(项一计数);
+            累一.添加(行三);
+            组一.push_back(累一);
+        }
+        if (空右列计划.HAVING != nullptr) {
+            断言(!迅捷搜::SQL::求值(*空右列计划.HAVING, 空行, &组一),
+                 "HAVING count(*) = 空列：NULL 传播为 UNKNOWN，不得命中");
+        }
+        迅捷搜::SQL::聚合计划 空右列非计划;
+        const auto h空右列非 = 迅捷搜::SQL::解析SQL(
+            "SELECT FName FROM alltable GROUP BY FName HAVING NOT (count(*) <> FName)");
+        断言(迅捷搜::SQL::解析聚合(h空右列非.解析树JSON, 空右列非计划, 错误, 位置) &&
+                 空右列非计划.HAVING != nullptr,
+             "HAVING NOT 聚合与列比较编译成功");
+        if (空右列非计划.HAVING != nullptr) {
+            断言(!迅捷搜::SQL::求值(*空右列非计划.HAVING, 空行, &组一),
+                 "HAVING NOT (count(*) <> 空列)：NOT UNKNOWN 仍为 UNKNOWN，不得命中");
+        }
+        迅捷搜::SQL::聚合计划 左列空聚合计划;
+        const auto h左列空聚合 = 迅捷搜::SQL::解析SQL(
+            "SELECT FName FROM alltable GROUP BY FName HAVING FName = count(*)");
+        断言(迅捷搜::SQL::解析聚合(h左列空聚合.解析树JSON, 左列空聚合计划, 错误, 位置) &&
+                 左列空聚合计划.HAVING != nullptr,
+             "HAVING 列与聚合反向比较编译成功");
+        if (左列空聚合计划.HAVING != nullptr) {
+            断言(!迅捷搜::SQL::求值(*左列空聚合计划.HAVING, 空行, &组一),
+                 "HAVING 空列 = count(*)：NULL 传播为 UNKNOWN，不得命中");
+        }
     }
 
     // ==================== 6-6c：集合操作 ====================
@@ -1553,10 +1895,11 @@ int main() {
         断言(计划.右计划 != nullptr && 计划.右计划->集合操作 == 集合操作类型::交集,
              "INTERSECT 优先级高于 UNION");
 
-        // 集合节点上的 ORDER BY 序号仍按旧源口径拒绝（ORDER BY 数组要列类型）
+        // 集合节点上的 ORDER BY 序号按最左叶子目标列解析（已支持）
         const bool o = 迅捷搜::SQL::解析查询计划(
             "SELECT FName FROM alltable UNION ALL SELECT FName FROM alltable ORDER BY 1", 计划, 错误, 位置);
-        断言(!o, "UNION 上 ORDER BY 序号拒绝");
+        断言(o && 计划.排序.size() == 1 && 计划.排序[0].列 == 迅捷搜::SQL::列类型::文件名,
+             "UNION 上 ORDER BY 1 映射最左列 FName");
 
         // D-476：DISTINCT ON (列...) 不是整行 DISTINCT，执行层无保留首行语义，解析期拒绝。
         const bool dOn = 迅捷搜::SQL::解析查询计划(
@@ -1989,6 +2332,21 @@ int main() {
         断言(查询.目标列名[0] == "s" && 查询.目标列名[1] == "c" &&
                  查询.目标列名[2] == "n",
              "SUBSTRING/COALESCE/NULLIF 输出别名");
+        {
+            const bool 列参解析 = 迅捷搜::SQL::解析查询计划(
+                "SELECT COALESCE(Alias, FName) AS c, NULLIF(FName, Ext) AS n FROM alltable",
+                查询, 错误, 位置);
+            断言(列参解析 && 查询.目标参数列.size() == 2 &&
+                     查询.目标参数列[0] == 列类型::文件名 &&
+                     查询.目标参数列[1] == 列类型::扩展名,
+                 "SELECT COALESCE/NULLIF 第二参列引用映射");
+            断言(!迅捷搜::SQL::解析查询计划(
+                     "SELECT COALESCE(Alias, LOWER(FName)) FROM alltable", 查询, 错误, 位置),
+                 "SELECT COALESCE 不支持的第二参表达式必须拒绝");
+            断言(!迅捷搜::SQL::解析查询计划(
+                     "SELECT NULLIF(FName, LOWER(FName)) FROM alltable", 查询, 错误, 位置),
+                 "SELECT NULLIF 不支持的第二参表达式必须拒绝");
+        }
 
         // ORDER BY SUBSTRING / COALESCE（旧源：只认 args[0].ColumnRef，不解析参数——
         // 函数值在排序中被丢弃，键=名字池名次）
@@ -2020,6 +2378,14 @@ int main() {
                  查询.目标函数[0] == 迅捷搜::SQL::标量函数::类型转换 &&
                  查询.目标参数2[0] == 1,
              "CAST(Size AS BIGINT) 目标映射");
+        const bool 转换Int解析 = 迅捷搜::SQL::解析查询计划(
+            "SELECT CAST(Size AS int) AS s FROM alltable", 查询, 错误, 位置);
+        断言(转换Int解析 && 查询.目标函数[0] == 迅捷搜::SQL::标量函数::类型转换 &&
+                 查询.目标参数2[0] == 1,
+             "CAST(Size AS int) 目标映射为整数（与 WHERE 路径同口径）");
+        const bool 转换非法解析 = 迅捷搜::SQL::解析查询计划(
+            "SELECT CAST(Size AS BOOLEAN) AS s FROM alltable", 查询, 错误, 位置);
+        断言(!转换非法解析, "CAST 不支持的目标类型必须拒绝编译（不能静默当文本转换）");
     }
 
     // ==================== 6-7：SQL 高亮（LIKE 模式 → 命中片段）====================
@@ -2106,6 +2472,22 @@ int main() {
         if (显式谓词) {
             const auto 片段 = 迅捷搜::SQL::条件高亮片段(*显式谓词, "a%b");
             断言(!片段.empty(), "SQL LIKE 条件高亮：显式 ESCAPE 字面百分号有片段");
+        }
+        auto 小写谓词 = 编译(
+            "SELECT * FROM alltable WHERE LOWER(Fname) LIKE '%report%'", 错误, 位置);
+        断言(小写谓词 != nullptr, "LOWER(FName) LIKE 编译成功");
+        if (小写谓词) {
+            const auto 片段 = 迅捷搜::SQL::条件高亮片段(*小写谓词, "Report.TXT");
+            断言(!片段.empty() && 片段[0].起点 == 0 && 片段[0].长度 == 6,
+                 "SQL LIKE 条件高亮：LOWER 折叠比较在原文大写处也产出片段");
+        }
+        auto 大写谓词 = 编译(
+            "SELECT * FROM alltable WHERE UPPER(Fname) LIKE '%REPORT%'", 错误, 位置);
+        断言(大写谓词 != nullptr, "UPPER(FName) LIKE 编译成功");
+        if (大写谓词) {
+            const auto 片段 = 迅捷搜::SQL::条件高亮片段(*大写谓词, "report.txt");
+            断言(!片段.empty() && 片段[0].起点 == 0 && 片段[0].长度 == 6,
+                 "SQL LIKE 条件高亮：UPPER 折叠比较在原文小写处也产出片段");
         }
     }
 
@@ -2228,6 +2610,600 @@ int main() {
         断言(整数文本.成功 && 整数文本.条件 != nullptr &&
                  整数文本.条件->常量.整数 == 123,
              "D-414 纯整数文本 Size='123' 正常折叠");
+    }
+
+    // ---- SQL 内容片段定位：LIKE 编译模式的转义必须按字面解码 ----
+    {
+        auto 取条件 = [](const char *SQL) {
+            auto 查询 = 迅捷搜::SQL::编译SQL查询(SQL);
+            if (!查询.成功) return std::unique_ptr<迅捷搜::SQL::谓词>{};
+            return std::move(查询.条件);
+        };
+        std::size_t 起 = 0, 长 = 0;
+        const auto 星 = 取条件(R"(SELECT * FROM alltable WHERE FileContent LIKE '%a\*b%')");
+        断言(星 != nullptr, "内容定位：转义星号 LIKE 编译成功");
+        if (星 != nullptr) {
+            const std::string 正文 = "xxa*bxx";
+            起 = 长 = 0;
+            const bool 找到 = 迅捷搜::查询::定位SQL内容命中(*星, 正文, 起, 长);
+            断言(找到 && 起 == 2 && 长 == 3, "内容定位：转义星号按字面命中 a*b");
+        }
+        const auto 汉字 = 取条件(R"(SELECT * FROM alltable WHERE FileContent LIKE '%\报%')");
+        断言(汉字 != nullptr, "内容定位：转义汉字 LIKE 编译成功");
+        if (汉字 != nullptr) {
+            const std::string 正文 = "a报b";
+            起 = 长 = 0;
+            断言(迅捷搜::查询::定位SQL内容命中(*汉字, 正文, 起, 长) && 起 == 1 && 长 == 3,
+                 "内容定位：转义汉字按完整字面命中 报");
+        }
+        const auto 路径 = 取条件(R"(SELECT * FROM alltable WHERE FileContent LIKE '%D:\\Work%')");
+        断言(路径 != nullptr, "内容定位：路径双反斜杠 LIKE 编译成功");
+        if (路径 != nullptr) {
+            const std::string 正文 = R"(C:\x\D:\Work\a.txt)";
+            起 = 长 = 0;
+            断言(迅捷搜::查询::定位SQL内容命中(*路径, 正文, 起, 长) && 起 == 5 && 长 == 7,
+                 "内容定位：路径中转义反斜杠还原为单个字面反斜杠");
+        }
+        const auto 忽略 = 取条件(R"(SELECT * FROM alltable WHERE FileContent ILIKE '%a\*b%')");
+        断言(忽略 != nullptr, "内容定位：ILIKE 转义星号编译成功");
+        if (忽略 != nullptr) {
+            const std::string 正文 = "xxA*Bxx";
+            起 = 长 = 0;
+            断言(迅捷搜::查询::定位SQL内容命中(*忽略, 正文, 起, 长) && 起 == 2 && 长 == 3,
+                 "内容定位：ILIKE 转义星号按大小写不敏感命中");
+        }
+    }
+
+    // ---- 标准 SQL：GROUP BY/ORDER BY 序号、聚合 FILTER 与静默项门禁 ----
+    {
+        using 迅捷搜::SQL::列类型;
+        using 迅捷搜::SQL::聚合函数;
+        using 迅捷搜::SQL::聚合计划;
+        using 迅捷搜::SQL::SQL查询计划;
+        using 迅捷搜::SQL::表达式节点类型;
+        std::string 错误;
+        int 位置 = -1;
+
+        // GROUP BY 序号映射到 SELECT 目标表达式（不再是常量分组）
+        {
+            const auto r = 迅捷搜::SQL::解析SQL(
+                "SELECT Ext, COUNT(*) FROM alltable GROUP BY 1");
+            聚合计划 计划;
+            断言(迅捷搜::SQL::解析聚合(r.解析树JSON, 计划, 错误, 位置),
+                 "GROUP BY 1 解析成功");
+            断言(计划.分组.size() == 1 && 计划.分组[0].是裸列() &&
+                     计划.分组[0].列 == 列类型::扩展名,
+                 "GROUP BY 1 → 分组键为 SELECT 第 1 项 Ext（非常量）");
+            断言(计划.输出列.size() == 2 &&
+                     计划.输出列[0].种类 == 迅捷搜::SQL::聚合输出列种类::分组键 &&
+                     计划.输出列[1].种类 == 迅捷搜::SQL::聚合输出列种类::聚合,
+                 "GROUP BY 1 输出列仍为分组键+聚合");
+        }
+        {
+            const auto r = 迅捷搜::SQL::解析SQL(
+                "SELECT Ext, COUNT(*) FROM alltable GROUP BY 2");
+            聚合计划 计划;
+            断言(!迅捷搜::SQL::解析聚合(r.解析树JSON, 计划, 错误, 位置),
+                 "GROUP BY 2 指向聚合函数拒绝");
+            断言(错误.find("聚合函数") != std::string::npos,
+                 "GROUP BY 聚合序号错误说明");
+        }
+        {
+            const auto r = 迅捷搜::SQL::解析SQL(
+                "SELECT Ext, COUNT(*) FROM alltable GROUP BY 0");
+            聚合计划 计划;
+            断言(!迅捷搜::SQL::解析聚合(r.解析树JSON, 计划, 错误, 位置),
+                 "GROUP BY 0 拒绝");
+        }
+        {
+            const auto r = 迅捷搜::SQL::解析SQL(
+                "SELECT Ext, COUNT(*) FROM alltable GROUP BY 1.5");
+            聚合计划 计划;
+            断言(!迅捷搜::SQL::解析聚合(r.解析树JSON, 计划, 错误, 位置),
+                 "GROUP BY 非整数常量 1.5 拒绝");
+            const auto r2 = 迅捷搜::SQL::解析SQL(
+                "SELECT Ext, COUNT(*) FROM alltable GROUP BY 'x'");
+            聚合计划 计划2;
+            断言(!迅捷搜::SQL::解析聚合(r2.解析树JSON, 计划2, 错误, 位置),
+                 "GROUP BY 字符串常量拒绝");
+            // 整值浮点（1.0 / 1e0）在 PG AST 落 fval，不能因为“整值”被当成列序号
+            for (const char *sql : {"SELECT Ext, COUNT(*) FROM alltable GROUP BY 1.0",
+                                    "SELECT Ext, COUNT(*) FROM alltable GROUP BY 2.0",
+                                    "SELECT Ext, COUNT(*) FROM alltable GROUP BY 1e0"}) {
+                const auto 浮点解析 = 迅捷搜::SQL::解析SQL(sql);
+                聚合计划 浮点计划;
+                断言(!迅捷搜::SQL::解析聚合(浮点解析.解析树JSON, 浮点计划, 错误, 位置),
+                     "GROUP BY 整值浮点不作为列序号");
+            }
+            for (const char *sql : {"SELECT FName, Size FROM alltable ORDER BY 1.0",
+                                    "SELECT FName, Size FROM alltable ORDER BY 2e0 DESC"}) {
+                SQL查询计划 浮点排序;
+                断言(!迅捷搜::SQL::解析查询计划(sql, 浮点排序, 错误, 位置),
+                     "ORDER BY 整值浮点不作为列序号");
+            }
+        }
+        {
+            const auto r = 迅捷搜::SQL::解析SQL(
+                "SELECT Ext, COUNT(*) FROM alltable GROUP BY 3");
+            聚合计划 计划;
+            断言(!迅捷搜::SQL::解析聚合(r.解析树JSON, 计划, 错误, 位置),
+                 "GROUP BY 越界序号拒绝");
+        }
+        // 嵌套分组表达式序号：GROUP BY 1 指向标量表达式 DATE_TRUNC
+        {
+            const auto r = 迅捷搜::SQL::解析SQL(
+                "SELECT DATE_TRUNC('day', ModTime), COUNT(*) FROM alltable GROUP BY 1");
+            聚合计划 计划;
+            断言(迅捷搜::SQL::解析聚合(r.解析树JSON, 计划, 错误, 位置),
+                 "GROUP BY 1 指向标量表达式解析成功");
+            断言(计划.分组.size() == 1 &&
+                     计划.分组[0].函数 == 迅捷搜::SQL::分组函数::DATE_TRUNC,
+                 "GROUP BY 1 映射 DATE_TRUNC 分组键");
+        }
+
+        // ORDER BY 序号：非聚合列 / DESC / 聚合列 / 别名
+        {
+            SQL查询计划 查询;
+            const bool 好 = 迅捷搜::SQL::解析查询计划(
+                "SELECT FName, Size FROM alltable ORDER BY 2 DESC", 查询, 错误, 位置);
+            断言(好, "ORDER BY 2 非聚合解析成功");
+            断言(查询.排序.size() == 1 && 查询.排序[0].列 == 列类型::文件大小 &&
+                      !查询.排序[0].升序,
+                 "ORDER BY 2 DESC → Size 降序");
+        }
+        {
+            SQL查询计划 查询;
+            const bool 好 = 迅捷搜::SQL::解析查询计划(
+                "SELECT Ext, COUNT(*) AS c FROM alltable GROUP BY Ext ORDER BY 2 DESC",
+                查询, 错误, 位置);
+            断言(好, "ORDER BY 2 聚合解析成功");
+            断言(查询.排序.size() == 1 && 查询.排序[0].按聚合值 &&
+                     查询.排序[0].聚合 == 聚合函数::计数 && 查询.排序[0].聚合目标为星号 &&
+                      !查询.排序[0].升序,
+                 "ORDER BY 2 DESC → COUNT(*) 降序");
+        }
+        {
+            SQL查询计划 查询;
+            const bool 好 = 迅捷搜::SQL::解析查询计划(
+                "SELECT FName AS n FROM alltable ORDER BY 1 DESC", 查询, 错误, 位置);
+            断言(好 && 查询.排序.size() == 1 && 查询.排序[0].列 == 列类型::文件名 &&
+                      !查询.排序[0].升序,
+                 "ORDER BY 1 映射 SELECT 别名目标列");
+        }
+        {
+            SQL查询计划 查询;
+            断言(!迅捷搜::SQL::解析查询计划(
+                      "SELECT FName FROM alltable ORDER BY 0", 查询, 错误, 位置),
+                 "ORDER BY 0 拒绝");
+            断言(!迅捷搜::SQL::解析查询计划(
+                      "SELECT FName FROM alltable ORDER BY 2", 查询, 错误, 位置),
+                 "ORDER BY 越界序号拒绝");
+        }
+
+        // 聚合 FILTER (WHERE ...)：解析为聚合项过滤谓词，输出列不丢
+        {
+            const auto r = 迅捷搜::SQL::解析SQL(
+                "SELECT COUNT(*) FILTER (WHERE Size > 0) AS c FROM alltable");
+            聚合计划 计划;
+            断言(迅捷搜::SQL::解析聚合(r.解析树JSON, 计划, 错误, 位置),
+                 "FILTER 全局聚合解析成功");
+            断言(计划.聚合.size() == 1 && 计划.聚合[0].过滤条件 != nullptr &&
+                     计划.聚合[0].函数 == 聚合函数::计数 && 计划.聚合[0].目标为星号,
+                 "FILTER 条件挂到聚合项");
+            断言(计划.输出列.size() == 1 && 计划.输出列[0].种类 ==
+                     迅捷搜::SQL::聚合输出列种类::聚合 && 计划.输出列[0].索引 == 0 &&
+                     计划.输出列[0].名称 == "c",
+                 "FILTER 聚合输出列保持索引/别名");
+        }
+        {
+            const auto r = 迅捷搜::SQL::解析SQL(
+                "SELECT Ext, COUNT(*) FILTER (WHERE Size > 0) AS c, "
+                "SUM(Size) FILTER (WHERE Size < 500) AS s FROM alltable GROUP BY Ext");
+            聚合计划 计划;
+            断言(迅捷搜::SQL::解析聚合(r.解析树JSON, 计划, 错误, 位置),
+                 "FILTER 分组多聚合解析成功");
+            断言(计划.聚合.size() == 2 && 计划.聚合[0].过滤条件 != nullptr &&
+                     计划.聚合[1].过滤条件 != nullptr && 计划.聚合[1].函数 == 聚合函数::求和,
+                 "多个 FILTER 聚合各自保留过滤谓词");
+            断言(计划.输出列.size() == 3 &&
+                     计划.输出列[1].种类 == 迅捷搜::SQL::聚合输出列种类::聚合 &&
+                     计划.输出列[1].索引 == 0 && 计划.输出列[2].索引 == 1,
+                 "分组+FILTER 聚合输出列按目标顺序绑定索引");
+        }
+        {
+            const auto r = 迅捷搜::SQL::解析SQL(
+                "SELECT COUNT(DISTINCT Ext) FILTER (WHERE Size > 0) FROM alltable");
+            聚合计划 计划;
+            断言(迅捷搜::SQL::解析聚合(r.解析树JSON, 计划, 错误, 位置) &&
+                     计划.聚合.size() == 1 && 计划.聚合[0].是否DISTINCT &&
+                     计划.聚合[0].过滤条件 != nullptr,
+                 "DISTINCT + FILTER 解析成功");
+        }
+        {
+            const auto r = 迅捷搜::SQL::解析SQL(
+                "SELECT COUNT(*) FILTER (WHERE Foo > 0) FROM alltable");
+            聚合计划 计划;
+            断言(!迅捷搜::SQL::解析聚合(r.解析树JSON, 计划, 错误, 位置),
+                 "FILTER 条件未知列拒绝");
+            断言(错误.find("FILTER 条件不支持") != std::string::npos,
+                 "FILTER 错误说明");
+        }
+        {
+            const auto r = 迅捷搜::SQL::解析SQL(
+                "SELECT COUNT(*), COUNT(*) FROM alltable");
+            聚合计划 计划;
+            断言(迅捷搜::SQL::解析聚合(r.解析树JSON, 计划, 错误, 位置),
+                 "重复聚合目标解析成功");
+            断言(计划.聚合.size() == 2 && 计划.输出列.size() == 2 &&
+                     计划.输出列[0].索引 == 0 && 计划.输出列[1].索引 == 1,
+                 "重复聚合目标一一对应两个输出列");
+        }
+
+        // HAVING / ORDER BY 的 FILTER / OVER 明确拒绝
+        {
+            const auto r = 迅捷搜::SQL::解析SQL(
+                "SELECT Ext, COUNT(*) FROM alltable GROUP BY Ext "
+                "HAVING COUNT(*) FILTER (WHERE Size > 0) > 1");
+            聚合计划 计划;
+            断言(!迅捷搜::SQL::解析聚合(r.解析树JSON, 计划, 错误, 位置),
+                 "HAVING 聚合 FILTER 拒绝");
+            断言(错误.find("HAVING") != std::string::npos, "HAVING FILTER 错误说明");
+        }
+        {
+            SQL查询计划 查询;
+            断言(!迅捷搜::SQL::解析查询计划(
+                      "SELECT Ext, COUNT(*) FROM alltable GROUP BY Ext "
+                      "ORDER BY COUNT(*) FILTER (WHERE Size > 0)",
+                     查询, 错误, 位置),
+                 "ORDER BY 聚合 FILTER 拒绝");
+            const auto r = 迅捷搜::SQL::解析SQL(
+                "SELECT Ext, COUNT(*) FROM alltable GROUP BY Ext "
+                "ORDER BY COUNT(*) FILTER (WHERE Size > 0)");
+            聚合计划 计划;
+            断言(!迅捷搜::SQL::解析聚合(r.解析树JSON, 计划, 错误, 位置),
+                 "直接解析聚合时 ORDER BY 聚合 FILTER 同样拒绝");
+        }
+        {
+            const auto r = 迅捷搜::SQL::解析SQL(
+                "SELECT MAX(Size) OVER () FROM alltable");
+            聚合计划 计划;
+            断言(!迅捷搜::SQL::解析聚合(r.解析树JSON, 计划, 错误, 位置),
+                 "窗口函数 OVER 拒绝");
+            断言(错误.find("OVER") != std::string::npos, "OVER 错误说明");
+        }
+        {
+            const auto r = 迅捷搜::SQL::解析SQL(
+                "SELECT FName, SUM(Size) OVER (PARTITION BY Ext) FROM alltable");
+            聚合计划 计划;
+            断言(!迅捷搜::SQL::解析聚合(r.解析树JSON, 计划, 错误, 位置),
+                 "带 PARTITION 的窗口函数 OVER 拒绝");
+        }
+        {
+            SQL查询计划 查询;
+            断言(!迅捷搜::SQL::解析查询计划(
+                      "SELECT FName FROM alltable ORDER BY SUM(Size) OVER ()",
+                     查询, 错误, 位置),
+                 "ORDER BY 窗口函数 OVER 拒绝");
+        }
+        {
+            SQL查询计划 查询;
+            断言(!迅捷搜::SQL::解析查询计划(
+                      "WITH x AS (SELECT COUNT(*) FILTER (WHERE Size > 0) AS c FROM alltable) "
+                      "SELECT FName FROM x",
+                     查询, 错误, 位置),
+                 "CTE 目标聚合 FILTER 拒绝");
+            断言(错误.find("FILTER") != std::string::npos, "CTE FILTER 错误说明");
+        }
+        {
+            SQL查询计划 查询;
+            断言(!迅捷搜::SQL::解析查询计划(
+                      "WITH x AS (SELECT COUNT(*) AS c FROM alltable) SELECT FName FROM x",
+                     查询, 错误, 位置),
+                 "CTE 目标聚合拒绝");
+            断言(错误.find("聚合") != std::string::npos, "CTE 聚合错误说明");
+        }
+        {
+            SQL查询计划 查询;
+            断言(!迅捷搜::SQL::解析查询计划(
+                      "WITH x AS (SELECT *, COUNT(*) AS c FROM alltable) SELECT FName FROM x",
+                     查询, 错误, 位置),
+                 "CTE 星号混合聚合拒绝");
+        }
+        {
+            const char *sql =
+                "SELECT Ext, COUNT(alltable.Size) AS c FROM alltable GROUP BY Ext ORDER BY c";
+            SQL查询计划 查询;
+            聚合计划 计划;
+            const auto r = 迅捷搜::SQL::解析SQL(sql);
+            断言(迅捷搜::SQL::解析查询计划(sql, 查询, 错误, 位置),
+                 "ORDER BY 聚合别名限定列名 计划解析成功");
+            断言(迅捷搜::SQL::解析聚合(r.解析树JSON, 计划, 错误, 位置),
+                 "ORDER BY 聚合别名限定列名 聚合解析成功");
+            int 绑定位置 = -1;
+            断言(迅捷搜::SQL::绑定聚合排序键(查询.排序, 计划, 错误, 绑定位置),
+                 "ORDER BY 聚合别名限定列名 绑定成功");
+            断言(查询.排序.size() == 1 && 查询.排序[0].按聚合值 &&
+                     查询.排序[0].聚合索引 == 0,
+                 "ORDER BY 聚合别名限定列名 绑定索引 0");
+        }
+        {
+            SQL查询计划 查询;
+            断言(!迅捷搜::SQL::解析查询计划(
+                      "WITH RECURSIVE x AS (SELECT FName FROM alltable) SELECT FName FROM x",
+                     查询, 错误, 位置),
+                 "WITH RECURSIVE 拒绝");
+            断言(错误.find("RECURSIVE") != std::string::npos,
+                 "WITH RECURSIVE 错误说明");
+        }
+        {
+            SQL查询计划 查询;
+            断言(!迅捷搜::SQL::解析查询计划(
+                      "SELECT FName FROM alltable ORDER BY Size FETCH FIRST 5 ROWS WITH TIES",
+                     查询, 错误, 位置),
+                 "FETCH ... WITH TIES 拒绝");
+            断言(错误.find("WITH TIES") != std::string::npos,
+                 "WITH TIES 错误说明");
+        }
+        {
+            SQL查询计划 查询;
+            断言(!迅捷搜::SQL::解析查询计划(
+                      "SELECT FName FROM alltable ORDER BY Size USING >",
+                     查询, 错误, 位置),
+                 "ORDER BY USING 排序运算符拒绝");
+            断言(错误.find("USING") != std::string::npos, "ORDER BY USING 错误说明");
+        }
+        {
+            SQL查询计划 查询;
+            断言(!迅捷搜::SQL::解析查询计划(
+                      "SELECT FName FROM alltable ORDER BY FName NULLS FIRST",
+                     查询, 错误, 位置),
+                 "ORDER BY NULLS FIRST 拒绝");
+            断言(!迅捷搜::SQL::解析查询计划(
+                      "SELECT FName FROM alltable ORDER BY FName DESC NULLS LAST",
+                     查询, 错误, 位置),
+                 "ORDER BY NULLS LAST 拒绝");
+        }
+        {
+            SQL查询计划 查询;
+            断言(!迅捷搜::SQL::解析查询计划(
+                      "SELECT CASE WHEN IsDir = 1 THEN FName ELSE 'x' END FROM alltable",
+                     查询, 错误, 位置),
+                 "投影 CASE 非常量 THEN 拒绝");
+            断言(错误.find("常量结果") != std::string::npos,
+                 "投影 CASE 非常量错误说明");
+            const auto w = 迅捷搜::SQL::编译SQL查询(
+                "SELECT FName FROM alltable WHERE "
+                "CASE WHEN IsDir = 1 THEN FName ELSE 'x' END = 'x'");
+            断言(!w.成功, "WHERE CASE 非常量 THEN 拒绝");
+        }
+        {
+            SQL查询计划 查询;
+            断言(!迅捷搜::SQL::解析查询计划(
+                      "SELECT COALESCE(FName, 'a', 'b') FROM alltable",
+                     查询, 错误, 位置),
+                 "投影 COALESCE 三参数拒绝");
+            const auto w = 迅捷搜::SQL::编译SQL查询(
+                "SELECT FName FROM alltable WHERE COALESCE(FName, 'a', 'b') = 'a'");
+            断言(!w.成功, "WHERE COALESCE 三参数拒绝");
+        }
+        // 集合查询根上的 ORDER BY 序号（结果列 = 最左叶子目标列）
+        {
+            SQL查询计划 查询;
+            断言(迅捷搜::SQL::解析查询计划(
+                      "SELECT FName FROM alltable UNION ALL "
+                      "SELECT FName FROM alltable ORDER BY 1",
+                     查询, 错误, 位置),
+                 "UNION 根 ORDER BY 1 解析成功");
+            断言(查询.排序.size() == 1 && 查询.排序[0].列 == 列类型::文件名,
+                 "UNION 根 ORDER BY 1 → 第 1 列 FName");
+            断言(迅捷搜::SQL::解析查询计划(
+                      "SELECT FName, Size FROM alltable UNION ALL "
+                      "SELECT FName, Size FROM alltable ORDER BY 2 DESC",
+                     查询, 错误, 位置),
+                 "UNION 根 ORDER BY 2 DESC 解析成功");
+            断言(查询.排序.size() == 1 && 查询.排序[0].列 == 列类型::文件大小 &&
+                      !查询.排序[0].升序,
+                 "UNION 根 ORDER BY 2 DESC → Size 降序");
+            断言(!迅捷搜::SQL::解析查询计划(
+                      "SELECT FName FROM alltable UNION ALL "
+                      "SELECT FName FROM alltable ORDER BY 3",
+                     查询, 错误, 位置),
+                 "UNION 根 ORDER BY 越界拒绝");
+            断言(!迅捷搜::SQL::解析查询计划(
+                      "SELECT FName FROM alltable UNION ALL "
+                      "SELECT FName FROM alltable ORDER BY 1 "
+                      "FETCH FIRST 2 ROWS WITH TIES",
+                     查询, 错误, 位置),
+                 "UNION 根 FETCH ... WITH TIES 拒绝");
+        }
+        // 标量函数上的 OVER/FILTER 不能静默忽略
+        {
+            SQL查询计划 查询;
+            断言(!迅捷搜::SQL::解析查询计划(
+                      "SELECT LOWER(FName) OVER () FROM alltable", 查询, 错误, 位置),
+                 "SELECT 标量函数 OVER 拒绝");
+            断言(!迅捷搜::SQL::解析查询计划(
+                      "SELECT LOWER(FName) FILTER (WHERE Size > 0) FROM alltable",
+                     查询, 错误, 位置),
+                 "SELECT 标量函数 FILTER 拒绝");
+            const auto w = 迅捷搜::SQL::编译SQL查询(
+                "SELECT FName FROM alltable WHERE LOWER(FName) OVER () = 'a'");
+            断言(!w.成功, "WHERE 标量函数 OVER 拒绝");
+            const auto r = 迅捷搜::SQL::解析SQL(
+                "SELECT LOWER(FName) OVER () FROM alltable GROUP BY LOWER(FName) OVER ()");
+            聚合计划 计划;
+            断言(!迅捷搜::SQL::解析聚合(r.解析树JSON, 计划, 错误, 位置),
+                 "GROUP BY 标量函数 OVER 拒绝");
+            const auto r2 = 迅捷搜::SQL::解析SQL(
+                "SELECT COALESCE(FName, 'a', 'b') FROM alltable GROUP BY 1");
+            聚合计划 计划2;
+            断言(!迅捷搜::SQL::解析聚合(r2.解析树JSON, 计划2, 错误, 位置),
+                 "GROUP BY 表达式 COALESCE 三参数拒绝");
+        }
+        // CASE 常量分支仍可用；GROUP BY 序号 + 多键
+        {
+            SQL查询计划 查询;
+            断言(迅捷搜::SQL::解析查询计划(
+                      "SELECT CASE WHEN IsDir = 1 THEN 'd' ELSE 'f' END FROM alltable",
+                     查询, 错误, 位置),
+                 "投影 CASE 常量分支（ELSE）可用");
+            断言(迅捷搜::SQL::解析查询计划(
+                      "SELECT CASE WHEN IsDir = 1 THEN 'd' END FROM alltable",
+                     查询, 错误, 位置),
+                 "投影 CASE 常量分支（省略 ELSE）可用");
+            const auto w = 迅捷搜::SQL::编译SQL查询(
+                "SELECT FName FROM alltable WHERE "
+                "CASE WHEN IsDir = 1 THEN 'd' ELSE 'f' END = 'd'");
+            断言(w.成功, "WHERE CASE 常量分支可用");
+            const auto r = 迅捷搜::SQL::解析SQL(
+                "SELECT Ext, IsDir, COUNT(*) FROM alltable GROUP BY 1, 2");
+            聚合计划 计划;
+            断言(迅捷搜::SQL::解析聚合(r.解析树JSON, 计划, 错误, 位置),
+                 "GROUP BY 1, 2 多序号解析成功");
+            断言(计划.分组.size() == 2 && 计划.分组[0].是裸列() &&
+                     计划.分组[0].列 == 列类型::扩展名 &&
+                     计划.分组[1].是裸列() && 计划.分组[1].列 == 列类型::是否为目录,
+                 "GROUP BY 1, 2 映射 Ext/IsDir");
+        }
+        // 聚合排序键精确绑定：DISTINCT / FILTER 不得误配到第一个同函数同列的聚合
+        {
+            const auto r = 迅捷搜::SQL::解析SQL(
+                "SELECT Ext, COUNT(Size), COUNT(DISTINCT Size) FROM alltable "
+                "GROUP BY Ext ORDER BY COUNT(DISTINCT Size) DESC");
+            SQL查询计划 查询;
+            聚合计划 计划;
+            断言(迅捷搜::SQL::解析查询计划(
+                     "SELECT Ext, COUNT(Size), COUNT(DISTINCT Size) FROM alltable "
+                     "GROUP BY Ext ORDER BY COUNT(DISTINCT Size) DESC",
+                     查询, 错误, 位置),
+                 "COUNT(DISTINCT) 排序计划解析成功");
+            断言(迅捷搜::SQL::解析聚合(r.解析树JSON, 计划, 错误, 位置),
+                 "COUNT(DISTINCT) 排序聚合解析成功");
+            int 绑定位置 = -1;
+            断言(迅捷搜::SQL::绑定聚合排序键(查询.排序, 计划, 错误, 绑定位置),
+                 "COUNT(DISTINCT) 排序绑定成功");
+            断言(计划.聚合.size() == 2 && 查询.排序.size() == 1 &&
+                     查询.排序[0].聚合是否DISTINCT && 查询.排序[0].聚合索引 == 1 &&
+                     计划.聚合[1].是否DISTINCT,
+                 "ORDER BY COUNT(DISTINCT Size) 精确绑定索引 1");
+        }
+        {
+            const auto r = 迅捷搜::SQL::解析SQL(
+                "SELECT Ext, COUNT(*) FILTER (WHERE Size < 100) AS c FROM alltable "
+                "GROUP BY Ext ORDER BY COUNT(*) DESC");
+            SQL查询计划 查询;
+            聚合计划 计划;
+            断言(迅捷搜::SQL::解析查询计划(
+                     "SELECT Ext, COUNT(*) FILTER (WHERE Size < 100) AS c FROM alltable "
+                     "GROUP BY Ext ORDER BY COUNT(*) DESC",
+                     查询, 错误, 位置),
+                 "FILTER+无名 COUNT(*) 排序计划解析成功");
+            断言(迅捷搜::SQL::解析聚合(r.解析树JSON, 计划, 错误, 位置),
+                 "FILTER+无名 COUNT(*) 排序聚合解析成功");
+            int 绑定位置 = -1;
+            断言(迅捷搜::SQL::绑定聚合排序键(查询.排序, 计划, 错误, 绑定位置),
+                 "FILTER+无名 COUNT(*) 排序绑定成功");
+            断言(计划.聚合.size() == 2 && 计划.聚合[0].过滤条件 != nullptr &&
+                     计划.聚合[1].过滤条件 == nullptr && 查询.排序.size() == 1 &&
+                     查询.排序[0].聚合索引 == 1,
+                 "无名 ORDER BY COUNT(*) 绑定未过滤聚合索引 1（不抢过滤聚合）");
+        }
+        // 序号 / 别名直接指向带 FILTER 的 SELECT 聚合可排序，并绑定到对应聚合下标
+        {
+            const char *sql =
+                "SELECT Ext, COUNT(*) FILTER (WHERE Size < 100) AS c FROM alltable "
+                "GROUP BY Ext ORDER BY 2 DESC";
+            const auto r = 迅捷搜::SQL::解析SQL(sql);
+            SQL查询计划 查询;
+            聚合计划 计划;
+            断言(迅捷搜::SQL::解析查询计划(sql, 查询, 错误, 位置),
+                 "FILTER 目标 ORDER BY 1 计划解析成功");
+            断言(迅捷搜::SQL::解析聚合(r.解析树JSON, 计划, 错误, 位置),
+                 "FILTER 目标 ORDER BY 1 聚合解析成功");
+            int 绑定位置 = -1;
+            断言(迅捷搜::SQL::绑定聚合排序键(查询.排序, 计划, 错误, 绑定位置),
+                 "FILTER 目标 ORDER BY 2 绑定成功");
+            断言(查询.排序.size() == 1 && 查询.排序[0].按聚合值 &&
+                     查询.排序[0].聚合目标序号 == 0 && 查询.排序[0].聚合索引 == 0,
+                 "ORDER BY 2 绑定 FILTER 聚合索引 0");
+        }
+        {
+            const char *sql =
+                "SELECT Ext, COUNT(*) FILTER (WHERE Size < 100) AS c FROM alltable "
+                "GROUP BY Ext ORDER BY c DESC";
+            const auto r = 迅捷搜::SQL::解析SQL(sql);
+            SQL查询计划 查询;
+            聚合计划 计划;
+            断言(迅捷搜::SQL::解析查询计划(sql, 查询, 错误, 位置),
+                 "FILTER 目标 ORDER BY 别名 计划解析成功");
+            断言(迅捷搜::SQL::解析聚合(r.解析树JSON, 计划, 错误, 位置),
+                 "FILTER 目标 ORDER BY 别名 聚合解析成功");
+            int 绑定位置 = -1;
+            断言(迅捷搜::SQL::绑定聚合排序键(查询.排序, 计划, 错误, 绑定位置),
+                 "FILTER 目标 ORDER BY 别名 绑定成功");
+            断言(查询.排序.size() == 1 && 查询.排序[0].按聚合值 &&
+                     查询.排序[0].聚合目标序号 == 0 && 查询.排序[0].聚合索引 == 0,
+                 "ORDER BY 别名绑定 FILTER 聚合索引 0");
+        }
+        {
+            const char *sql =
+                "SELECT Ext, COUNT(*) FILTER (WHERE Size >= 300) AS big, "
+                "COUNT(*) FILTER (WHERE Size < 100) AS small FROM alltable "
+                "GROUP BY Ext ORDER BY 3 DESC";
+            const auto r = 迅捷搜::SQL::解析SQL(sql);
+            SQL查询计划 查询;
+            聚合计划 计划;
+            断言(迅捷搜::SQL::解析查询计划(sql, 查询, 错误, 位置),
+                 "双 FILTER 聚合 ORDER BY 3 计划解析成功");
+            断言(迅捷搜::SQL::解析聚合(r.解析树JSON, 计划, 错误, 位置),
+                 "双 FILTER 聚合 ORDER BY 3 聚合解析成功");
+            int 绑定位置 = -1;
+            断言(迅捷搜::SQL::绑定聚合排序键(查询.排序, 计划, 错误, 绑定位置),
+                 "双 FILTER 聚合 ORDER BY 3 绑定成功");
+            断言(计划.聚合.size() == 2 && 查询.排序.size() == 1 &&
+                     查询.排序[0].聚合目标序号 == 1 && 查询.排序[0].聚合索引 == 1,
+                 "ORDER BY 3 精确绑定第二个 FILTER 聚合索引 1");
+        }
+        // 无 GROUP BY 的聚合查询 ORDER BY 序号
+        {
+            SQL查询计划 查询;
+            断言(迅捷搜::SQL::解析查询计划(
+                      "SELECT COUNT(*), MIN(Size) FROM alltable ORDER BY 2 DESC",
+                     查询, 错误, 位置),
+                 "聚合查询 ORDER BY 序号解析成功");
+            断言(查询.排序.size() == 1 && 查询.排序[0].按聚合值 &&
+                     查询.排序[0].聚合 == 聚合函数::最小 && !查询.排序[0].升序,
+                 "聚合查询 ORDER BY 2 DESC → MIN(Size) 降序");
+        }
+        // 聚合查询里非分组标量目标不能被静默丢弃；同表达式出现在 GROUP BY 时仍可正常输出
+        {
+            const char *sql =
+                "SELECT Ext, LOWER(FName) AS lower_name FROM alltable GROUP BY Ext";
+            const auto r = 迅捷搜::SQL::解析SQL(sql);
+            SQL查询计划 查询;
+            聚合计划 计划;
+            断言(迅捷搜::SQL::解析查询计划(sql, 查询, 错误, 位置),
+                 "聚合非分组标量目标计划解析成功");
+            错误.clear();
+            位置 = -1;
+            断言(!迅捷搜::SQL::解析聚合(r.解析树JSON, 计划, 错误, 位置),
+                 "聚合非分组标量目标明确拒绝（不静默丢列）");
+            断言(错误.find("GROUP BY") != std::string::npos,
+                 "聚合非分组标量目标错误提示指向 GROUP BY");
+        }
+        {
+            const char *sql =
+                "SELECT LOWER(FName) AS lower_name, COUNT(*) AS c FROM alltable "
+                "GROUP BY LOWER(FName)";
+            const auto r = 迅捷搜::SQL::解析SQL(sql);
+            聚合计划 计划;
+            断言(迅捷搜::SQL::解析聚合(r.解析树JSON, 计划, 错误, 位置) &&
+                     计划.输出列.size() == 2 &&
+                     计划.输出列[0].种类 == 迅捷搜::SQL::聚合输出列种类::分组键 &&
+                     计划.输出列[0].名称 == "lower_name" &&
+                     计划.输出列[1].种类 == 迅捷搜::SQL::聚合输出列种类::聚合,
+                 "分组键标量表达式仍正常输出为分组键列");
+        }
     }
 
     std::printf("=== SQL 层测试：%d 项断言，%d 项失败 ===\n", g_断言, g_失败);

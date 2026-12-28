@@ -55,14 +55,18 @@ bool 路径前段含连续分隔符(std::string_view 路径前段, char 分隔) 
 // 路径锚点为目录前缀、余下模式为 "* + 纯 ASCII 无通配后缀"（如 C:\Windows\*.dll）时，
 // 锚子树内行匹配等价于文件名匹配 "*后缀"：前导 * 可吸收任意目录层，后缀不含分隔符/通配符，
 // 匹配结果只由文件名结尾决定。返回归一后的 "*后缀"；不满足则返回空串（不走快速判定）。
-std::string 提取路径尾部等价模式(std::string_view 搜索内容, std::string& 后缀输出) {
+std::string 提取路径尾部等价模式(std::string_view 搜索内容, char 或符号, char 且符号,
+                                std::string& 后缀输出) {
     后缀输出.clear();
-    if (搜索内容.empty() || 搜索内容.find('|') != std::string_view::npos) return {};
+    if (搜索内容.empty() || 搜索内容.find('"') != std::string_view::npos ||
+        搜索内容.find(或符号) != std::string_view::npos) {
+        return {};
+    }
     bool 在引号内 = false;
     for (const char 字符 : 搜索内容) {
         if (字符 == '"') {
             在引号内 = !在引号内;
-        } else if (字符 == ' ' && !在引号内) {
+        } else if (字符 == 且符号 && !在引号内) {
             return {};
         }
     }
@@ -123,18 +127,18 @@ bool 建立路径候选位图(const 搜索环境& 环境, const 并行搜索参�
         搜索内容.find_first_of(分隔符集) == std::string_view::npos) {
         return false;
     }
-    if (搜索内容.find('|') != std::string_view::npos) {
+    if (搜索内容.find(查询参数.m_设置快照.或) != std::string_view::npos) {
         return false;  // 条件或：不是单一字面路径
     }
-    // P0(F1)：未加引号的空格是「且」运算符（数据类型:158 __且=' '、匹配算法:104-106
+    // P0(F1)：未加引号的且符号是「且」运算符（默认空格；数据类型:158、匹配算法:104-106
     // 按且拆条件）——带且的词不是单一字面路径。如「c:\program files\*」原版拆成
     // ["c:\program","files\*"] 两条件、第二条件要求路径以 files\ 开头 → 恒 0 命中；
-    // 若整串当锚定路径会误放整棵 Program Files 子树。引号内的空格是字面量，不算。
+    // 若整串当锚定路径会误放整棵 Program Files 子树。引号内的分隔符是字面量，不算。
     bool 在引号内 = false;
     for (const char 字符 : 搜索内容) {
         if (字符 == '"') {
             在引号内 = !在引号内;
-        } else if (字符 == ' ' && !在引号内) {
+        } else if (字符 == 查询参数.m_设置快照.且 && !在引号内) {
             return false;
         }
     }
@@ -812,8 +816,9 @@ bool 搜索函数(const 搜索环境 &环境, std::string_view 搜索内容, std
                 if (!路径候选全命中 &&
                     (查询参数.m_通配掩码 & 匹配::掩码_英文缩写) == 0) {
                     // 英文缩写可跨目录词首匹配，不能只拿文件名判尾部后缀；该掩码下走全路径精判。
-                    行参.路径尾部模式 =
-                        提取路径尾部等价模式(搜索内容, 行参.路径尾部后缀);
+                    行参.路径尾部模式 = 提取路径尾部等价模式(
+                        搜索内容, 查询参数.m_设置快照.或, 查询参数.m_设置快照.且,
+                        行参.路径尾部后缀);
                     行参.路径尾部掩码 = 查询参数.m_通配掩码;
                 }
             }

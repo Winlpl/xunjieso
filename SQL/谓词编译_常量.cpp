@@ -128,11 +128,13 @@ bool 编译常量(const JSON值 &aConst, 常量值 &出, std::string &错误) {
         出.整数 = (数 != nullptr && 数->类型 == JSON类型::数字)
                       ? static_cast<std::int64_t>(数->数字)
                       : 0;
+        出.文本 = std::to_string(出.整数);
         return true;
     }
     if (const JSON值 *fval = aConst.取("fval")) {
         出.是文本 = false;
         const std::string 数{fval->取文本("fval")};
+        出.文本 = 数;
         // D-344：PostgreSQL 把超出 int32 范围的整数字面量落成 Float 节点（fval 是十进制文本，
         // 如 ModTime = 13439836818）。纯整数文本必须折回 int64，否则 整数 保持 0，
         // 时间列比较只读 常量.整数 → 大数字常量退化为 0（实测 =0 / >0 等同全表）。
@@ -163,6 +165,7 @@ bool 编译常量(const JSON值 &aConst, 常量值 &出, std::string &错误) {
         出.整数 = 0;
         const JSON值 *真 = bval->取("boolval");
         出.整数 = (真 != nullptr && 真->布尔) ? 1 : 0;
+        出.文本 = 出.整数 != 0 ? "true" : "false";
         return true;
     }
     if (aConst.取("isnull") != nullptr) {
@@ -263,6 +266,17 @@ bool 按列折叠常量(列类型 列, 常量值 &常量, std::string &错误) {
     if (常量.是空值) {
         错误 = "比较右侧不能是 NULL（请用 IS NULL / IS NOT NULL）";
         return false;
+    }
+    if (是否文本列(列)) {
+        // 旧源 设置常量值 对文本列统一走 取常量文本：数字字面量转十进制文本、布尔转 true/false。
+        // 编译常量 已把原始字面量文本写入 常量.文本；这里只负责切回文本态，避免求值端
+        // 读未使用的空串把 `Ext = 0` 误当成 `Ext = ''`。
+        if (!常量.是文本) {
+            常量.是文本 = true;
+            常量.是浮点 = false;
+            常量.浮点 = 0.0;
+        }
+        return true;
     }
     if (是自定义列(列)) {
         const std::int32_t 类型 = 自定义列类型值(列);
@@ -375,6 +389,19 @@ bool 按列折叠常量(列类型 列, 常量值 &常量, std::string &错误) {
         常量.整数 = 数值;
         常量.是文本 = false;
         return true;
+    }
+    // 其余内置非文本列（ID、ParentID、文件编号、Depth、Tree*/Child* 等整数/计数列）：
+    // 文本常量必须按整数严格解析并折叠，不能保留 是文本 让求值端拿未赋值的 常量.整数（恒 0）比较。
+    if (列 != 列类型::未知 && !是否文本列(列)) {
+        std::int64_t 值 = 0;
+        const auto 结果 = std::from_chars(常量.文本.data(),
+                                          常量.文本.data() + 常量.文本.size(), 值);
+        if (结果.ec != std::errc() || 结果.ptr != 常量.文本.data() + 常量.文本.size()) {
+            错误 = "整数常量不是合法数值: " + 常量.文本;
+            return false;
+        }
+        常量.整数 = 值;
+        常量.是文本 = false;
     }
     return true;
 }

@@ -139,14 +139,9 @@ bool SQL后处理聚合(并行搜索参数 &参数, const SQL执行环境 &环�
             缓存.按聚合值 = 键.按聚合值;
             std::size_t 匹配聚合 = 参数.m_SQL聚合.聚合.size();
             if (缓存.按聚合值) {
-                for (std::size_t a = 0; a < 参数.m_SQL聚合.聚合.size(); ++a) {
-                    const SQL::聚合项 &项 = 参数.m_SQL聚合.聚合[a];
-                    if (项.函数 != 键.聚合) continue;
-                    if (键.聚合目标为星号 ? 项.目标为星号
-                                          : 项.目标列 == 键.聚合目标列) {
-                        匹配聚合 = a;
-                        break;
-                    }
+                if (键.聚合索引 >= 0 &&
+                    static_cast<std::size_t>(键.聚合索引) < 参数.m_SQL聚合.聚合.size()) {
+                    匹配聚合 = static_cast<std::size_t>(键.聚合索引);
                 }
                 if (匹配聚合 < 参数.m_SQL聚合.聚合.size() &&
                     聚合项为文本(参数.m_SQL聚合.聚合[匹配聚合])) {

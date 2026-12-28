@@ -144,6 +144,43 @@ void 测SQL高亮() {
              "SQL LIKE _ 单字符通配命中");
         断言(提取SQL高亮("reportx", "WHERE Name LIKE 'rep_rt'").empty(),
              "SQL LIKE _ 模式整串锚定不命中多字符");
+        auto 小写折叠 = 提取SQL高亮("Report.TXT", "WHERE LOWER(Name) LIKE '%report%'");
+        断言区间数(小写折叠, 1, "SQL LOWER(Name) LIKE 在原文大写处也高亮");
+        断言区间(小写折叠, 0, 0, 6, "SQL LOWER(Name) LIKE 区间");
+        auto 大写折叠 = 提取SQL高亮("report.txt", "WHERE UPPER(Name) LIKE '%REPORT%'");
+        断言区间数(大写折叠, 1, "SQL UPPER(Name) LIKE 在原文小写处也高亮");
+        断言区间(大写折叠, 0, 0, 6, "SQL UPPER(Name) LIKE 区间");
+        auto 小写相等 = 提取SQL高亮("Report.txt", "WHERE LOWER(Name) = 'report.txt'");
+        断言区间数(小写相等, 1, "SQL LOWER(Name) = 在原文大写处也高亮");
+        断言区间(小写相等, 0, 0, 10, "SQL LOWER(Name) = 区间");
+        auto 大写相等 = 提取SQL高亮("report.txt", "WHERE UPPER(Name) = 'REPORT.TXT'");
+        断言区间数(大写相等, 1, "SQL UPPER(Name) = 在原文小写处也高亮");
+        断言区间(大写相等, 0, 0, 10, "SQL UPPER(Name) = 区间");
+        auto 包裹相等 = 提取SQL高亮("Report.txt", "WHERE LOWER(Name) = ('report.txt')");
+        断言区间数(包裹相等, 1, "SQL LOWER(Name) = ('...') 括号包裹字面量也高亮");
+        auto 小写IN = 提取SQL高亮("Report.txt", "WHERE LOWER(Name) IN ('report.txt', 'other')");
+        断言区间数(小写IN, 1, "SQL LOWER(Name) IN 字面量与原文大小写不同也高亮");
+        断言区间(小写IN, 0, 0, 10, "SQL LOWER(Name) IN 区间");
+        auto 小写IN后项 = 提取SQL高亮("Report.txt", "WHERE LOWER(Name) IN ('other', 'report.txt')");
+        断言区间数(小写IN后项, 1, "SQL LOWER(Name) IN 第二项也按折叠比较高亮");
+        断言区间(小写IN后项, 0, 0, 10, "SQL LOWER(Name) IN 第二项区间");
+        auto 小写正则 = 提取SQL高亮("REPORT.txt", "WHERE LOWER(Name) ~ '^report'");
+        断言区间数(小写正则, 1, "SQL LOWER(Name) ~ 正则在原文大写处也高亮");
+        断言区间(小写正则, 0, 0, 6, "SQL LOWER(Name) ~ 正则区间");
+        auto 大写正则 = 提取SQL高亮("report.txt", "WHERE UPPER(Name) ~ '^REPORT'");
+        断言区间数(大写正则, 1, "SQL UPPER(Name) ~ 正则在原文小写处也高亮");
+        断言区间(大写正则, 0, 0, 6, "SQL UPPER(Name) ~ 正则区间");
+        auto 小写区间 = 提取SQL高亮("Report.TXT", "WHERE LOWER(Name) BETWEEN 'report' AND 'zzz'");
+        断言区间数(小写区间, 1, "SQL LOWER(Name) BETWEEN 在原文大写处也高亮");
+        断言区间(小写区间, 0, 0, 6, "SQL LOWER(Name) BETWEEN 区间");
+        auto 大写区间 = 提取SQL高亮("report.txt", "WHERE UPPER(Name) BETWEEN 'REPORT' AND 'ZZZ'");
+        断言区间数(大写区间, 1, "SQL UPPER(Name) BETWEEN 在原文小写处也高亮");
+        断言区间(大写区间, 0, 0, 6, "SQL UPPER(Name) BETWEEN 区间");
+        auto 小写区间后界 = 提取SQL高亮("Report.TXT", "WHERE LOWER(Name) BETWEEN 'aaa' AND 'report.txt'");
+        断言区间数(小写区间后界, 1, "SQL LOWER(Name) BETWEEN 后界在原文大写处也高亮");
+        断言区间(小写区间后界, 0, 0, 10, "SQL LOWER(Name) BETWEEN 后界区间");
+        auto 对称区间 = 提取SQL高亮("Report.TXT", "WHERE LOWER(Name) BETWEEN SYMMETRIC 'report' AND 'zzz'");
+        断言区间数(对称区间, 1, "SQL LOWER(Name) BETWEEN SYMMETRIC 在原文大写处也高亮");
     }
     {
         auto 默认转义 = 提取SQL高亮("a%b", "WHERE Name LIKE 'a\\%b'");
@@ -517,6 +554,22 @@ void 测通配高亮() {
         auto 全角空 = 通配高亮片段(中文文本, "\xE3\x80\x80报告\xE3\x80\x80", '|', ' ', true, 掩码);
         断言区间数(全角空, 1, "通配 全角空格首尾被裁掉后命中");
         断言区间(全角空, 0, 7, 6, "通配 全角空格裁剪后区间");
+    }
+    {
+        // 英文缩写命中必须产出高亮区间（此前缩写命中但片段为空）
+        constexpr std::uint32_t 缩写掩码 = 掩码_问号 | 掩码_星号 | 掩码_英文缩写;
+        const std::string 文本 = "DeepSeek Harness.exe";
+        auto 缩写 = 通配高亮片段(文本, "dsh", '|', ' ', true, 缩写掩码);
+        断言区间数(缩写, 3, "通配 英文缩写 dsh 命中 3 段");
+        断言区间(缩写, 0, 0, 1, "通配 英文缩写第 1 段 D");
+        断言区间(缩写, 1, 4, 1, "通配 英文缩写第 2 段 S");
+        断言区间(缩写, 2, 9, 1, "通配 英文缩写第 3 段 H");
+        auto 连吃 = 通配高亮片段(文本, "desh", '|', ' ', true, 缩写掩码);
+        断言区间数(连吃, 3, "通配 英文缩写 desh 连吃命中 3 段");
+        断言区间(连吃, 0, 0, 2, "通配 英文缩写连吃首段 De");
+        auto 尾段 = 通配高亮片段(文本, "dsh*.exe", '|', ' ', true, 缩写掩码);
+        断言区间数(尾段, 4, "通配 英文缩写加尾段 .exe 命中 4 段");
+        断言区间(尾段, 3, 16, 4, "通配 英文缩写尾段 .exe 区间");
     }
 }
 

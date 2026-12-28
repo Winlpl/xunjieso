@@ -26,6 +26,11 @@ bool 执行已放弃(const SQL执行环境 &环境, const 并行搜索参数 &�
 // WHERE 谓词树是否引用 文件内容 列；扫描分段与聚合前置判定共用。
 bool 条件含文件内容(const SQL::谓词 &节点);
 
+// 在正文中定位 WHERE 谓词树可高亮的命中区间（FileContent 的等于/LIKE/正则）；
+// 返回 false 表示谓词不含可定位内容命中。SQL 片段推送与回归测试共用这一份定位口径。
+bool 定位SQL内容命中(const SQL::谓词 &条件, std::string_view 内容, std::size_t &命中起,
+                 std::size_t &命中长);
+
 // 集合操作（UNION / INTERSECT / EXCEPT）分支合并与左分支投影重建；实现见 SQL集合查询.cpp。
 bool 执行集合查询(并行搜索参数 &参数, const SQL执行环境 &环境,
                   const std::vector<std::int32_t> &候选ID数组,

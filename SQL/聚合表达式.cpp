@@ -165,6 +165,14 @@ bool 编译标量表达式_内部(const JSON值 &节点, 标量表达式 &输出
 bool 编译函数表达式(const JSON值 &节点, 标量表达式 &输出, std::string &错误) {
     const JSON值 *fc = 取对象(&节点, "FuncCall");
     if (fc == nullptr) return false;
+    if (取对象(fc, "over") != nullptr) {
+        错误 = "窗口函数 OVER 暂不支持";
+        return false;
+    }
+    if (取对象(fc, "agg_filter") != nullptr) {
+        错误 = "标量函数不支持 FILTER";
+        return false;
+    }
     const std::string_view 名 = 取函数名末段(fc);
     输出 = 标量表达式{};
     输出.类型 = 表达式节点类型::函数;
@@ -230,6 +238,10 @@ bool 编译函数表达式(const JSON值 &节点, 标量表达式 &输出, std::
         const JSON值 *args = 取对象(fc, "args");
         if (args == nullptr || args->类型 != JSON类型::数组 || args->数组.empty()) {
             错误 = "COALESCE 缺少参数";
+            return false;
+        }
+        if (args->数组.size() > 2) {
+            错误 = "COALESCE 暂只支持两个参数";
             return false;
         }
         for (const JSON值 &参数节点 : args->数组) {
@@ -351,8 +363,12 @@ bool 编译标量表达式_内部(const JSON值 &节点, 标量表达式 &输出
         输出.类型 = 表达式节点类型::函数;
         输出.函数 = 标量函数::合并空;
         const JSON值 *args = 取对象(合并, "args");
-        if (args == nullptr || args->类型 != JSON类型::数组 || args->数组.empty()) {
-            错误 = "COALESCE 缺少参数";
+        if (args == nullptr || args->类型 != JSON类型::数组 || args->数组.size() < 2) {
+            错误 = "COALESCE 至少需要两个参数";
+            return false;
+        }
+        if (args->数组.size() > 2) {
+            错误 = "COALESCE 暂只支持两个参数";
             return false;
         }
         for (const JSON值 &参数节点 : args->数组) {

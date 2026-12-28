@@ -58,6 +58,7 @@ bool 解析投影目标(const JSON值 &select, SQL查询计划 &输出, std::str
                         输出.目标参数1.push_back(0);
                         输出.目标参数2.push_back(0);
                         输出.目标参数文本.emplace_back();
+                        输出.目标参数列.push_back(列类型::未知);
                         输出.目标条件.emplace_back();
                     }
                     continue;
@@ -76,10 +77,21 @@ bool 解析投影目标(const JSON值 &select, SQL查询计划 &输出, std::str
                         错误字节位置 = 取位置(val);
                         return false;
                     }
+                    if (取对象(函数节点, "over") != nullptr) {
+                        错误 = "窗口函数 OVER 暂不支持";
+                        错误字节位置 = 取位置(val);
+                        return false;
+                    }
+                    if (取对象(函数节点, "agg_filter") != nullptr) {
+                        错误 = "标量函数不支持 FILTER";
+                        错误字节位置 = 取位置(val);
+                        return false;
+                    }
                     列类型 列 = 列类型::未知;
                     std::int64_t 参数1 = 0;
                     std::int64_t 参数2 = 0;
                     std::string 参数文本;
+                    列类型 参数列 = 列类型::未知;
                     if (函数 == 标量函数::日期截断) {
                         if (!取日期截断参数(函数节点, 列, 参数1)) {
                             错误 = "DATE_TRUNC 参数不支持";
@@ -116,8 +128,25 @@ bool 解析投影目标(const JSON值 &select, SQL查询计划 &输出, std::str
                             错误字节位置 = 取位置(val);
                             return false;
                         }
-                        const JSON值 *第二 = 取对象(取函数参数(函数节点, 1), "A_Const");
-                        if (第二 != nullptr) 参数文本 = 取常量文本(第二);
+                        const JSON值 *第二节点 = 取函数参数(函数节点, 1);
+                        if (第二节点 == nullptr) {
+                            错误 = "COALESCE/NULLIF 缺少第二参数";
+                            错误字节位置 = 取位置(val);
+                            return false;
+                        }
+                        if (const JSON值 *第二 = 取对象(第二节点, "A_Const")) {
+                            参数文本 = 取常量文本(第二);
+                        } else if (取函数第列(函数节点, 1, 参数列)) {
+                            if (!是否文本列(参数列) || 参数列 == 列类型::任何父名称) {
+                                错误 = "COALESCE/NULLIF 第二参数列仅支持单值文本列";
+                                错误字节位置 = 取位置(val);
+                                return false;
+                            }
+                        } else {
+                            错误 = "COALESCE/NULLIF 第二参数不支持";
+                            错误字节位置 = 取位置(val);
+                            return false;
+                        }
                     } else if (函数 == 标量函数::大写 && !取函数首列(函数节点, 列)) {
                         // UPPER(SUBSTRING(文本列,1,1))：@分组:首字母 的 SELECT/ORDER BY 形态。
                         // 投影值仍按“首字符再大写”的口径填（参数2=取几个字符），
@@ -172,6 +201,7 @@ bool 解析投影目标(const JSON值 &select, SQL查询计划 &输出, std::str
                     输出.目标参数1.push_back(参数1);
                     输出.目标参数2.push_back(参数2);
                     输出.目标参数文本.push_back(std::move(参数文本));
+                    输出.目标参数列.push_back(参数列);
                     输出.目标条件.emplace_back();
                 } else {
                     // 常量投影（SELECT 1 AS c）：当前执行层没有“不读文件、按行数生成常量”
@@ -212,6 +242,20 @@ bool 解析投影目标(const JSON值 &select, SQL查询计划 &输出, std::str
                             错误字节位置 = 条件位置;
                             return false;
                         }
+                        if (!聚合分组查询) {
+                            const JSON值 *结果节点 = 取对象(第一条件, "result");
+                            if (结果节点 != nullptr && 取对象(结果节点, "A_Const") == nullptr) {
+                                错误 = "CASE WHEN THEN 只支持常量结果（非聚合查询）";
+                                错误字节位置 = 取位置(结果节点);
+                                return false;
+                            }
+                            const JSON值 *否则节点 = 取对象(条件表达式, "defresult");
+                            if (否则节点 != nullptr && 取对象(否则节点, "A_Const") == nullptr) {
+                                错误 = "CASE WHEN ELSE 只支持常量结果（非聚合查询）";
+                                错误字节位置 = 取位置(否则节点);
+                                return false;
+                            }
+                        }
                         分支->当值 = 取常量文本值(取对象(取对象(第一条件, "result"), "A_Const"));
                         const JSON值 *否则 =
                             取对象(取对象(条件表达式, "defresult"), "A_Const");
@@ -224,6 +268,7 @@ bool 解析投影目标(const JSON值 &select, SQL查询计划 &输出, std::str
                         输出.目标参数1.push_back(0);
                         输出.目标参数2.push_back(0);
                         输出.目标参数文本.emplace_back();
+                        输出.目标参数列.push_back(列类型::未知);
                         输出.目标条件.push_back(std::move(分支));
                         continue;
                     }
@@ -246,7 +291,18 @@ bool 解析投影目标(const JSON值 &select, SQL查询计划 &输出, std::str
                         const bool 转整数 =
                             目标类型 == "bigint" || 目标类型 == "int8" ||
                             目标类型 == "integer" || 目标类型 == "int4" ||
-                            目标类型 == "smallint" || 目标类型 == "int2";
+                            目标类型 == "smallint" || 目标类型 == "int2" ||
+                            目标类型 == "int" || 目标类型 == "int64";
+                        const bool 转文本 =
+                            目标类型 == "text" || 目标类型 == "varchar" ||
+                            目标类型 == "character" || 目标类型 == "char" ||
+                            目标类型 == "bpchar" || 目标类型 == "nvarchar";
+                        if (!转整数 && !转文本) {
+                            错误 = "CAST 目标类型不支持: ";
+                            错误 += 目标类型;
+                            错误字节位置 = 取位置(val);
+                            return false;
+                        }
                         if (转整数 && 是否文本列(列)) {
                             // 文本列转整数需要逐值解析，解析失败必须报错；当前实现会
                             // 统一返回 0，等于把非法转换静默成合法值。这里先明确拒绝。
@@ -265,6 +321,7 @@ bool 解析投影目标(const JSON值 &select, SQL查询计划 &输出, std::str
                         输出.目标参数1.push_back(0);
                         输出.目标参数2.push_back(转整数 ? 1 : 2);
                         输出.目标参数文本.emplace_back();
+                        输出.目标参数列.push_back(列类型::未知);
                         输出.目标条件.emplace_back();
                         continue;
                     }
@@ -275,15 +332,45 @@ bool 解析投影目标(const JSON值 &select, SQL查询计划 &输出, std::str
                     标量函数 函数 = 标量函数::无;
                     列类型 列 = 列类型::未知;
                     std::string 参数文本;
+                    列类型 参数列 = 列类型::未知;
                     if (合并 != nullptr) {
                         函数 = 标量函数::合并空;
+                        const JSON值 *合并参数 = 取对象(合并, "args");
+                        if (合并参数 == nullptr || 合并参数->类型 != JSON类型::数组 ||
+                            合并参数->数组.size() < 2) {
+                            错误 = "COALESCE 至少需要两个参数";
+                            错误字节位置 = 取位置(val);
+                            return false;
+                        }
+                        if (合并参数->数组.size() > 2) {
+                            错误 = "COALESCE 暂只支持两个参数";
+                            错误字节位置 = 取位置(val);
+                            return false;
+                        }
                         if (!取函数第列(合并, 0, 列)) {
                             错误 = "COALESCE 缺少有效列参数";
                             错误字节位置 = 取位置(val);
                             return false;
                         }
-                        const JSON值 *第二 = 取对象(取函数参数(合并, 1), "A_Const");
-                        if (第二 != nullptr) 参数文本 = 取常量文本值(第二);
+                        const JSON值 *第二节点 = 取函数参数(合并, 1);
+                        if (第二节点 == nullptr) {
+                            错误 = "COALESCE 缺少第二参数";
+                            错误字节位置 = 取位置(val);
+                            return false;
+                        }
+                        if (const JSON值 *第二 = 取对象(第二节点, "A_Const")) {
+                            参数文本 = 取常量文本值(第二);
+                        } else if (取函数第列(合并, 1, 参数列)) {
+                            if (!是否文本列(参数列) || 参数列 == 列类型::任何父名称) {
+                                错误 = "COALESCE 第二参数列仅支持单值文本列";
+                                错误字节位置 = 取位置(val);
+                                return false;
+                            }
+                        } else {
+                            错误 = "COALESCE 第二参数不支持";
+                            错误字节位置 = 取位置(val);
+                            return false;
+                        }
                     } else if (空值 != nullptr &&
                                空值->取文本("kind") == "AEXPR_NULLIF") {
                         函数 = 标量函数::空值如果相等;
@@ -293,8 +380,25 @@ bool 解析投影目标(const JSON值 &select, SQL查询计划 &输出, std::str
                             错误字节位置 = 取位置(val);
                             return false;
                         }
-                        const JSON值 *右 = 取对象(取对象(空值, "rexpr"), "A_Const");
-                        if (右 != nullptr) 参数文本 = 取常量文本值(右);
+                        const JSON值 *右节点 = 取对象(空值, "rexpr");
+                        if (右节点 == nullptr) {
+                            错误 = "NULLIF 缺少第二参数";
+                            错误字节位置 = 取位置(val);
+                            return false;
+                        }
+                        if (const JSON值 *右 = 取对象(右节点, "A_Const")) {
+                            参数文本 = 取常量文本值(右);
+                        } else if (取列引用类型(右节点, 参数列)) {
+                            if (!是否文本列(参数列) || 参数列 == 列类型::任何父名称) {
+                                错误 = "NULLIF 第二参数列仅支持单值文本列";
+                                错误字节位置 = 取位置(val);
+                                return false;
+                            }
+                        } else {
+                            错误 = "NULLIF 第二参数不支持";
+                            错误字节位置 = 取位置(val);
+                            return false;
+                        }
                     }
                     if (函数 == 标量函数::无) {
                         /* 走到这里 = 没有命中任何受支持的投影形态（算术运算、一元负号、
@@ -330,7 +434,8 @@ bool 解析投影目标(const JSON值 &select, SQL查询计划 &输出, std::str
                         函数 == 标量函数::合并空 ? "COALESCE(" : "NULLIF(";
                     默认名 += 列类型到列名(列);
                     默认名 += ',';
-                    默认名 += 参数文本;
+                    默认名 += 参数列 != 列类型::未知 ? std::string(列类型到列名(参数列))
+                                                        : 参数文本;
                     默认名 += ')';
                     const std::string_view 别名 =
                         res != nullptr ? res->取文本("name") : std::string_view{};
@@ -340,6 +445,7 @@ bool 解析投影目标(const JSON值 &select, SQL查询计划 &输出, std::str
                     输出.目标参数1.push_back(0);
                     输出.目标参数2.push_back(0);
                     输出.目标参数文本.push_back(std::move(参数文本));
+                    输出.目标参数列.push_back(参数列);
                     输出.目标条件.emplace_back();
                 }
             }

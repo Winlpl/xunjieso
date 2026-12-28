@@ -62,6 +62,41 @@ bool 绑定聚合排序键(std::vector<排序项> &排序, const 聚合计划 &�
     const bool 有分组 = !聚合.分组.empty();
     for (排序项 &项 : 排序) {
         if (项.按聚合值) {
+            // 精确绑定到 聚合计划.聚合[]：按函数+目标列+星号+DISTINCT 查找；普通
+            // 无名 ORDER BY 聚合必须是无 FILTER 的聚合（避免带 FILTER 的 SELECT 聚合
+            // 被误配）；ORDER BY 序号/别名直接指向 SELECT 目标聚合时走精确下标，
+            // 允许该目标带 FILTER。
+            项.聚合索引 = -1;
+            if (项.聚合目标序号 >= 0) {
+                if (项.聚合目标序号 < static_cast<int>(聚合.聚合.size())) {
+                    const 聚合项 &项2 = 聚合.聚合[项.聚合目标序号];
+                    if (项2.函数 == 项.聚合 &&
+                        项2.目标为星号 == 项.聚合目标为星号 &&
+                        (项.聚合目标为星号 || 项2.目标列 == 项.聚合目标列) &&
+                        项2.是否DISTINCT == 项.聚合是否DISTINCT) {
+                        项.聚合索引 = 项.聚合目标序号;
+                        continue;
+                    }
+                }
+                错误 = "ORDER BY 序号/别名引用的 SELECT 聚合无法绑定";
+                错误字节位置 = -1;
+                return false;
+            }
+            for (std::size_t i = 0; i < 聚合.聚合.size(); ++i) {
+                const 聚合项 &项2 = 聚合.聚合[i];
+                if (项2.函数 != 项.聚合) continue;
+                if (项2.目标为星号 != 项.聚合目标为星号) continue;
+                if (!项.聚合目标为星号 && 项2.目标列 != 项.聚合目标列) continue;
+                if (项2.是否DISTINCT != 项.聚合是否DISTINCT) continue;
+                if (项2.过滤条件 != nullptr) continue;
+                项.聚合索引 = static_cast<int>(i);
+                break;
+            }
+            if (项.聚合索引 < 0) {
+                错误 = "ORDER BY 聚合函数未找到对应的 SELECT/聚合计划项";
+                错误字节位置 = -1;
+                return false;
+            }
             continue;
         }
         const bool 截断项 = (项.函数 == 标量函数::日期截断);

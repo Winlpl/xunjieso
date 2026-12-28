@@ -10,23 +10,114 @@ namespace 查询计划内部 {
 
 bool 解析排序与限量(const JSON值 &select, SQL查询计划 &输出, std::string &错误,
                    int &错误字节位置) {
+    if (select.取文本("limitOption") == "LIMIT_OPTION_WITH_TIES") {
+        错误 = "FETCH ... WITH TIES 暂不支持（请改用 FETCH ... ONLY 或 LIMIT）";
+        错误字节位置 = -1;
+        return false;
+    }
     // ORDER BY
     if (const JSON值 *sorts = 取对象(&select, "sortClause")) {
         if (sorts->类型 == JSON类型::数组) {
+            // 目标列表第 目标下标 项若为聚合函数，返回它是 SELECT 目标中的第几个聚合
+            // （0 基，与 聚合计划.聚合[] 前 N 项顺序一致）；否则 -1。
+            auto 计算目标聚合序号 = [](const JSON值 *targets, std::size_t 目标下标) -> int {
+                if (targets == nullptr || targets->类型 != JSON类型::数组 ||
+                    目标下标 >= targets->数组.size()) {
+                    return -1;
+                }
+                int 计数 = 0;
+                for (std::size_t i = 0; i <= 目标下标; ++i) {
+                    const JSON值 *res = 取对象(&targets->数组[i], "ResTarget");
+                    const JSON值 *val = res != nullptr ? 取对象(res, "val") : nullptr;
+                    const JSON值 *f = val != nullptr ? 取对象(val, "FuncCall") : nullptr;
+                    if (f == nullptr) continue;
+                    const 聚合函数 fn = 函数名到聚合函数(取函数名末段(f));
+                    if (fn == 聚合函数::无) continue;
+                    if (i == 目标下标) return 计数;
+                    ++计数;
+                }
+                return -1;
+            };
             for (const JSON值 &项 : sorts->数组) {
+                int 排序目标聚合序号 = -1;
                 const JSON值 *sortBy = 取对象(&项, "SortBy");
+                const std::string_view 空值排序 = sortBy != nullptr
+                                                      ? sortBy->取文本("sortby_nulls")
+                                                      : std::string_view{};
+                if (空值排序 == "SORTBY_NULLS_FIRST" || 空值排序 == "SORTBY_NULLS_LAST") {
+                    错误 = "ORDER BY NULLS FIRST/LAST 暂不支持";
+                    错误字节位置 = 取位置(sortBy);
+                    return false;
+                }
+                if (const JSON值 *使用运算符 = 取对象(sortBy, "useOp");
+                    使用运算符 != nullptr && 使用运算符->类型 == JSON类型::数组 &&
+                    !使用运算符->数组.empty()) {
+                    错误 = "ORDER BY ... USING 排序运算符暂不支持";
+                    错误字节位置 = 取位置(sortBy);
+                    return false;
+                }
                 const JSON值 *node = 取对象(sortBy, "node");
                 if (node == nullptr) {
                     错误 = "ORDER BY 节点缺失";
                     return false;
+                }
+                // 标准 SQL 位置排序：ORDER BY 1/2 = SELECT 第 N 个目标表达式。
+                // 解析期映射回目标表达式，复用现有排序列/聚合/别名路径，运行期零额外开销。
+                if (const JSON值 *序号常量 = 取对象(node, "A_Const")) {
+                    std::int64_t 序号 = 0;
+                    // 只有真正的整数常量（ival）才是位置引用；1.0 / 1e0 在 PG AST 里落
+                    // fval，不能因为“整值浮点”被误当成 ORDER BY 1 静默按第 1 列排序。
+                    if (取对象(序号常量, "ival") != nullptr && 取常量整数(序号常量, 序号)) {
+                        // 集合查询（UNION/INTERSECT/EXCEPT）根 SelectStmt 没有 targetList，
+                        // 标准 SQL 的 ORDER BY 1 指向结果集第 1 列 → 取最左叶子分支目标列表。
+                        const JSON值 *目标选择 = &select;
+                        while (const JSON值 *左支 = 取对象(目标选择, "larg")) {
+                            目标选择 = 左支;
+                        }
+                        const JSON值 *targets = 取对象(目标选择, "targetList");
+                        if (序号 <= 0) {
+                            错误 = "ORDER BY 序号必须大于0";
+                            错误字节位置 = 取位置(node);
+                            return false;
+                        }
+                        if (targets == nullptr || targets->类型 != JSON类型::数组 ||
+                            序号 > static_cast<std::int64_t>(targets->数组.size())) {
+                            错误 = "ORDER BY 序号超出 SELECT 列数";
+                            错误字节位置 = 取位置(node);
+                            return false;
+                        }
+                        const JSON值 *目标 = 取对象(&targets->数组[序号 - 1], "ResTarget");
+                        const JSON值 *目标值 = 目标 != nullptr ? 取对象(目标, "val") : nullptr;
+                        if (目标值 == nullptr) {
+                            错误 = "ORDER BY 序号无法解析目标表达式";
+                            错误字节位置 = 取位置(node);
+                            return false;
+                        }
+                        if (取对象(目标值, "FuncCall") != nullptr) {
+                            排序目标聚合序号 = 计算目标聚合序号(targets, static_cast<std::size_t>(序号 - 1));
+                        }
+                        node = 目标值;
+                    }
                 }
                 const JSON值 *col = 取对象(node, "ColumnRef");
                 if (col == nullptr) {
                     // ORDER BY 聚合值（旧源 聚合ORDER按聚合值）：ORDER BY count(*) DESC
                     const JSON值 *fc = 取对象(node, "FuncCall");
                     if (fc != nullptr) {
+                        if (取对象(fc, "over") != nullptr) {
+                            错误 = "ORDER BY 不支持窗口函数 OVER";
+                            错误字节位置 = 取位置(node);
+                            return false;
+                        }
                         const std::string_view 函名 = 取函数名末段(fc);
                         const 聚合函数 函数 = 函数名到聚合函数(函名);
+                        if (取对象(fc, "agg_filter") != nullptr &&
+                            (函数 == 聚合函数::无 || 排序目标聚合序号 < 0)) {
+                            错误 = 函数 == 聚合函数::无 ? "ORDER BY 标量函数不支持 FILTER"
+                                                     : "ORDER BY 聚合不支持 FILTER";
+                            错误字节位置 = 取位置(node);
+                            return false;
+                        }
                         if (函数 == 聚合函数::无) {
                             // ORDER BY 标量函数（旧源 vpkg_SQL编译.cpp:4246-4319）：只要求
                             // args[0].ColumnRef 存在且列名可识别——不解析任何参数。
@@ -91,6 +182,8 @@ bool 解析排序与限量(const JSON值 &select, SQL查询计划 &输出, std::
                         新项.按聚合值 = true;
                         新项.聚合 = 函数;
                         新项.聚合目标为星号 = 取对象(fc, "agg_star") != nullptr;
+                        新项.聚合是否DISTINCT = 取对象(fc, "agg_distinct") != nullptr;
+                        新项.聚合目标序号 = 排序目标聚合序号;
                         if (!新项.聚合目标为星号) {
                             const JSON值 *args = 取对象(fc, "args");
                             const JSON值 *第一 = (args != nullptr && args->类型 == JSON类型::数组 &&
@@ -138,7 +231,8 @@ bool 解析排序与限量(const JSON值 &select, SQL查询计划 &输出, std::
                     const JSON值 *targets = 取对象(&select, "targetList");
                     bool 已解析别名 = false;
                     if (targets != nullptr && targets->类型 == JSON类型::数组) {
-                        for (const JSON值 &目标 : targets->数组) {
+                        for (std::size_t 目标序 = 0; 目标序 < targets->数组.size(); ++目标序) {
+                            const JSON值 &目标 = targets->数组[目标序];
                             const JSON值 *res = 取对象(&目标, "ResTarget");
                             if (res == nullptr) continue;
                             const JSON值 *别名 = 取对象(res, "name");
@@ -169,7 +263,21 @@ bool 解析排序与限量(const JSON值 &select, SQL查询计划 &输出, std::
                             }
                             const JSON值 *目标函数 = 取对象(val, "FuncCall");
                             if (目标函数 == nullptr) continue;
+                            if (取对象(目标函数, "over") != nullptr) {
+                                错误 = "ORDER BY 不支持窗口函数 OVER";
+                                错误字节位置 = 取位置(col);
+                                return false;
+                            }
                             const 聚合函数 聚合 = 函数名到聚合函数(取函数名末段(目标函数));
+                            const int 别名目标聚合序号 =
+                                聚合 == 聚合函数::无 ? -1 : 计算目标聚合序号(targets, 目标序);
+                            if (取对象(目标函数, "agg_filter") != nullptr &&
+                                (聚合 == 聚合函数::无 || 别名目标聚合序号 < 0)) {
+                                错误 = 聚合 == 聚合函数::无 ? "ORDER BY 标量函数不支持 FILTER"
+                                                         : "ORDER BY 聚合不支持 FILTER";
+                                错误字节位置 = 取位置(col);
+                                return false;
+                            }
                             if (聚合 == 聚合函数::无) {
                                 // D-343：ORDER BY DATE_TRUNC 的 SELECT 别名（AS 天）。
                                 // 与直接写 DATE_TRUNC('day',列) 同路：解析期先收下，绑定期再对分组键。
@@ -195,6 +303,8 @@ bool 解析排序与限量(const JSON值 &select, SQL查询计划 &输出, std::
                             别名项.按聚合值 = true;
                             别名项.聚合 = 聚合;
                             别名项.聚合目标为星号 = 取对象(目标函数, "agg_star") != nullptr;
+                            别名项.聚合是否DISTINCT = 取对象(目标函数, "agg_distinct") != nullptr;
+                            别名项.聚合目标序号 = 别名目标聚合序号;
                             if (!别名项.聚合目标为星号) {
                                 const JSON值 *args = 取对象(目标函数, "args");
                                 const JSON值 *第一 =
@@ -204,7 +314,7 @@ bool 解析排序与限量(const JSON值 &select, SQL查询计划 &输出, std::
                                 const JSON值 *fields2 = 取对象(第一, "fields");
                                 const JSON值 *名2 =
                                     (fields2 != nullptr && fields2->类型 == JSON类型::数组 && !fields2->数组.empty())
-                                        ? 取对象(&fields2->数组[0], "String")
+                                        ? 取对象(&fields2->数组.back(), "String")
                                         : nullptr;
                                 const std::string_view 列文本 =
                                     (名2 != nullptr) ? 名2->取文本("sval") : std::string_view{};

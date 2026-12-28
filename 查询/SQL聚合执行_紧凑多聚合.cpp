@@ -357,10 +357,18 @@ bool 聚合_紧凑多聚合(聚合执行上下文& c) {
         }
     };
     auto 取聚合号 = [&](const SQL::排序项 &键) -> std::size_t {
+        if (键.聚合索引 >= 0 &&
+            static_cast<std::size_t>(键.聚合索引) < 参数.m_SQL聚合.聚合.size()) {
+            return static_cast<std::size_t>(键.聚合索引);
+        }
         for (std::size_t a = 0; a < 聚合数; ++a) {
             const SQL::聚合项 &项 = 参数.m_SQL聚合.聚合[a];
             if (项.函数 != 键.聚合) continue;
-            if (键.聚合目标为星号 ? 项.目标为星号 : 项.目标列 == 键.聚合目标列) return a;
+            if (项.目标为星号 != 键.聚合目标为星号) continue;
+            if (!键.聚合目标为星号 && 项.目标列 != 键.聚合目标列) continue;
+            if (项.是否DISTINCT != 键.聚合是否DISTINCT) continue;
+            if (项.过滤条件 != nullptr) continue;
+            return a;
         }
         return 0;
     };

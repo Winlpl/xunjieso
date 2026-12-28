@@ -550,6 +550,9 @@ void SQL填充输出列(并行搜索参数 &参数, const SQL执行环境 &环�
             const std::string &参数文本 =
                 列序 < 计划.目标参数文本.size() ? 计划.目标参数文本[列序]
                                                 : 空参数文本;
+            const SQL::列类型 参数列 =
+                列序 < 计划.目标参数列.size() ? 计划.目标参数列[列序]
+                                               : SQL::列类型::未知;
             const SQL::目标条件分支 *条件分支 =
                 列序 < 计划.目标条件.size() ? 计划.目标条件[列序].get() : nullptr;
             const std::string 列名 = 列序 < 计划.目标列名.size()
@@ -605,13 +608,29 @@ void SQL填充输出列(并行搜索参数 &参数, const SQL执行环境 &环�
                         const std::string_view 文本 = 行.取文本(列);
                         // 自定义字符串空串是合法值，只有真正的 NULL 才回退参数文本。
                         const bool 原始空 = SQL::是自定义列(列) ? 行.是空值(列) : 文本.empty();
-                        输出表.字段值数组[列号].emplace_back(
-                            原始空 ? 参数文本 : std::string{文本});
+                        if (!原始空) {
+                            输出表.字段值数组[列号].emplace_back(std::string{文本});
+                        } else if (参数列 != SQL::列类型::未知) {
+                            if (行.是空值(参数列)) {
+                                输出表.字段值数组[列号].emplace_back(SQL::SQL空值{});
+                            } else {
+                                输出表.字段值数组[列号].emplace_back(
+                                    std::string(行.取文本(参数列)));
+                            }
+                        } else {
+                            输出表.字段值数组[列号].emplace_back(参数文本);
+                        }
                         break;
                     }
                     case SQL::标量函数::空值如果相等: {
                         const std::string_view 文本 = 行.取文本(列);
-                        if (文本 == 参数文本) {
+                        bool 相等 = false;
+                        if (参数列 != SQL::列类型::未知) {
+                            相等 = !行.是空值(参数列) && 文本 == 行.取文本(参数列);
+                        } else {
+                            相等 = 文本 == 参数文本;
+                        }
+                        if (相等) {
                             输出表.字段值数组[列号].emplace_back(SQL::SQL空值{});
                         } else {
                             输出表.字段值数组[列号].emplace_back(std::string{文本});

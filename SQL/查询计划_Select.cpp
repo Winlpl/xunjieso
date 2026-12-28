@@ -27,6 +27,11 @@ bool 解析Select节点(const JSON值 &select, SQL查询计划 &输出, std::str
     std::unique_ptr<谓词> CTE条件;
     std::string_view CTE名称;
     if (const JSON值 *with节 = 取对象(&select, "withClause")) {
+        if (with节->取布尔("recursive", false)) {
+            错误 = "不支持 WITH RECURSIVE 递归CTE";
+            错误字节位置 = 取位置(with节);
+            return false;
+        }
         const JSON值 *ctes = 取对象(with节, "ctes");
         if (ctes == nullptr || ctes->类型 != JSON类型::数组 || ctes->数组.empty()) {
             错误 = "WITH 缺少 CTE";
@@ -120,47 +125,44 @@ bool 解析Select节点(const JSON值 &select, SQL查询计划 &输出, std::str
             错误字节位置 = 取位置(cte目标 != nullptr ? cte目标 : 子Select);
             return false;
         }
-        bool 首目标星号 = false;
-        if (const JSON值 *首 = 取对象(&cte目标->数组[0], "ResTarget")) {
-            if (const JSON值 *值 = 取对象(首, "val"); 值 != nullptr) {
-                if (const JSON值 *列 = 取对象(值, "ColumnRef")) {
-                    const JSON值 *字段 = 取对象(列, "fields");
-                    if (字段 != nullptr && 字段->类型 == JSON类型::数组 && !字段->数组.empty() &&
-                        取对象(&字段->数组[0], "A_Star") != nullptr) {
-                        首目标星号 = true;
-                    }
-                }
-            }
-        }
-        if (!首目标星号) {
-            for (std::size_t i = 0; i < cte目标->数组.size(); ++i) {
-                const std::string 路径 =
-                    "withClause.ctes[0].CommonTableExpr.ctequery.SelectStmt.targetList[" +
-                    std::to_string(i) + "].ResTarget.val";
-                const JSON值 *目标 = 取对象(&cte目标->数组[i], "ResTarget");
-                const JSON值 *值 = 目标 != nullptr ? 取对象(目标, "val") : nullptr;
-                if (值 == nullptr) {
-                    错误 = "CTE目标类型不支持，节点路径: " + 路径;
-                    错误字节位置 = 取位置(目标);
-                    return false;
-                }
-                if (取对象(值, "ColumnRef") != nullptr) continue;
-                if (const JSON值 *函数 = 取对象(值, "FuncCall")) {
-                    if (取对象(函数, "over") != nullptr) {
-                        错误 = "CTE不支持窗口函数OVER，节点路径: " + 路径 + ".FuncCall.over";
-                        错误字节位置 = 取位置(取对象(函数, "over"));
-                        return false;
-                    }
-                    continue;
-                }
-                if (取对象(值, "CaseExpr") != nullptr || 取对象(值, "TypeCast") != nullptr ||
-                    取对象(值, "CoalesceExpr") != nullptr || 取对象(值, "A_Expr") != nullptr) {
-                    continue;
-                }
+        for (std::size_t i = 0; i < cte目标->数组.size(); ++i) {
+            const std::string 路径 =
+                "withClause.ctes[0].CommonTableExpr.ctequery.SelectStmt.targetList[" +
+                std::to_string(i) + "].ResTarget.val";
+            const JSON值 *目标 = 取对象(&cte目标->数组[i], "ResTarget");
+            const JSON值 *值 = 目标 != nullptr ? 取对象(目标, "val") : nullptr;
+            if (值 == nullptr) {
                 错误 = "CTE目标类型不支持，节点路径: " + 路径;
-                错误字节位置 = 取位置(值);
+                错误字节位置 = 取位置(目标);
                 return false;
             }
+            if (取对象(值, "A_Star") != nullptr) continue;
+            if (取对象(值, "ColumnRef") != nullptr) continue;
+            if (const JSON值 *函数 = 取对象(值, "FuncCall")) {
+                if (取对象(函数, "over") != nullptr) {
+                    错误 = "CTE不支持窗口函数OVER，节点路径: " + 路径 + ".FuncCall.over";
+                    错误字节位置 = 取位置(取对象(函数, "over"));
+                    return false;
+                }
+                if (取对象(函数, "agg_filter") != nullptr) {
+                    错误 = "CTE不支持聚合FILTER，节点路径: " + 路径 + ".FuncCall.agg_filter";
+                    错误字节位置 = 取位置(取对象(函数, "agg_filter"));
+                    return false;
+                }
+                if (函数名到聚合函数(取函数名末段(函数)) != 聚合函数::无) {
+                    错误 = "CTE不支持聚合函数（CTE仅展开为行过滤），节点路径: " + 路径;
+                    错误字节位置 = 取位置(函数);
+                    return false;
+                }
+                continue;
+            }
+            if (取对象(值, "CaseExpr") != nullptr || 取对象(值, "TypeCast") != nullptr ||
+                取对象(值, "CoalesceExpr") != nullptr || 取对象(值, "A_Expr") != nullptr) {
+                continue;
+            }
+            错误 = "CTE目标类型不支持，节点路径: " + 路径;
+            错误字节位置 = 取位置(值);
+            return false;
         }
         SQL查询计划 子计划;
         if (!解析Select节点(*子Select, 子计划, 错误, 错误字节位置)) {

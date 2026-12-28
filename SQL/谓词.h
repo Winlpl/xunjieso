@@ -103,11 +103,14 @@ enum class 聚合函数 : std::uint8_t {
     最大长度, 最小长度, 最大长度文件, 最小长度文件
 };
 
+struct 谓词;
+
 struct 聚合项 {
     聚合函数 函数 = 聚合函数::无;
     列类型 目标列 = 列类型::未知;
     bool 目标为星号 = false;  // count(*)
     bool 是否DISTINCT = false;
+    std::shared_ptr<谓词> 过滤条件;  // FILTER (WHERE ...)：逐行先判条件，命中才累加
     std::string 别名;  // AS 别名；缺省用函数名
     int 位置 = -1;     // AST location（字节偏移）
 };

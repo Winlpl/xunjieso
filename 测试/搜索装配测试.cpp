@@ -1144,12 +1144,16 @@ int main() {
                 "LENGTH 非文本列必须编译失败");
             初始化失败("SELECT COALESCE(size, 0) FROM alltable",
                 "COALESCE 非文本列必须编译失败");
+            初始化失败("SELECT COALESCE(fname) FROM alltable",
+                "COALESCE 单参数投影必须编译失败");
             初始化失败("SELECT NULLIF(size, 0) FROM alltable",
                 "NULLIF 非文本列必须编译失败");
             初始化失败("SELECT fname FROM alltable WHERE LOWER(size) = 'x'",
                 "WHERE LOWER 非文本列必须编译失败");
             初始化失败("SELECT fname FROM alltable WHERE COALESCE(size, 0) = 1",
                 "WHERE COALESCE 非文本列必须编译失败");
+            初始化失败("SELECT fname FROM alltable WHERE COALESCE(fname) = 'a.txt'",
+                "WHERE COALESCE 单参数必须编译失败");
         }
         // D-478：显式候选预切片（无 WHERE/ORDER/DISTINCT + LIMIT）同样必须剔除悬空 ID，
         // 偏移量按有效候选计，不能把已释放行输出成幽灵结果或错位分页。
@@ -1420,6 +1424,78 @@ int main() {
             }
         }
 
+        // SELECT COALESCE/NULLIF 第二参为列：投影必须按第二列实际值求值，不能忽略列参数。
+        {
+            并行搜索参数 参数;
+            std::string 错误;
+            初始化输入 装配输入;
+            装配输入.搜索内容 =
+                "SELECT COALESCE(Alias, FName), NULLIF(FName, FName), NULLIF(FName, Ext) "
+                "FROM alltable WHERE FName = 'a.txt'";
+            装配输入.设置 = &设置;
+            装配输入.指定类型 = 搜索类型::SQL语句;
+            断言(参数.初始化(装配输入, 错误), "COALESCE/NULLIF 第二列投影 SQL 装配");
+            std::vector<std::int32_t> 返回;
+            SQL::SQL输出列表 输出;
+            std::string 执行错误;
+            断言(查询SQL语句(参数, 环境, 候选, 返回, 输出, 执行错误),
+                 "COALESCE/NULLIF 第二列投影执行成功");
+            断言(返回.size() == 1 && 输出.字段值数组.size() == 3 &&
+                     输出.字段值数组[0].size() == 1,
+                 "COALESCE/NULLIF 第二列投影输出一行三列");
+            if (返回.size() == 1 && 输出.字段值数组.size() == 3 &&
+                输出.字段值数组[0].size() == 1 && 输出.字段值数组[1].size() == 1 &&
+                输出.字段值数组[2].size() == 1) {
+                断言(std::holds_alternative<std::string>(输出.字段值数组[0][0]) &&
+                         std::get<std::string>(输出.字段值数组[0][0]) == "a.txt",
+                     "COALESCE(Alias,FName) 空别名回退到 FName");
+                断言(std::holds_alternative<SQL::SQL空值>(输出.字段值数组[1][0]),
+                     "NULLIF(FName,FName) 相等投影为 SQL NULL");
+                断言(std::holds_alternative<std::string>(输出.字段值数组[2][0]) &&
+                         std::get<std::string>(输出.字段值数组[2][0]) == "a.txt",
+                     "NULLIF(FName,Ext) 不相等投影为 FName");
+            }
+        }
+        {
+            并行搜索参数 参数;
+            std::string 错误;
+            初始化输入 装配输入;
+            装配输入.搜索内容 =
+                "SELECT FName FROM alltable WHERE NULLIF(FName, FName) = 'a.txt'";
+            装配输入.设置 = &设置;
+            装配输入.指定类型 = 搜索类型::SQL语句;
+            断言(参数.初始化(装配输入, 错误), "WHERE NULLIF 第二列 SQL 装配");
+            std::vector<std::int32_t> 返回;
+            SQL::SQL输出列表 输出;
+            std::string 执行错误;
+            断言(查询SQL语句(参数, 环境, 候选, 返回, 输出, 执行错误),
+                 "WHERE NULLIF 第二列执行成功");
+            断言(返回.empty(), "WHERE NULLIF(FName,FName) 相等时整行不命中");
+        }
+        {
+            并行搜索参数 参数;
+            std::string 错误;
+            初始化输入 装配输入;
+            装配输入.搜索内容 = "SELECT DISTINCT COALESCE(Alias, FName) FROM alltable";
+            装配输入.设置 = &设置;
+            装配输入.指定类型 = 搜索类型::SQL语句;
+            断言(参数.初始化(装配输入, 错误), "DISTINCT COALESCE 第二列 SQL 装配");
+            std::vector<std::int32_t> 返回;
+            SQL::SQL输出列表 输出;
+            std::string 执行错误;
+            断言(查询SQL语句(参数, 环境, 候选, 返回, 输出, 执行错误),
+                 "DISTINCT COALESCE 第二列执行成功");
+            断言(返回.size() == 4 && 输出.字段值数组.size() == 1 &&
+                     输出.字段值数组[0].size() == 4,
+                 "DISTINCT 按 COALESCE 第二列真实值去重保留四行");
+            if (返回.size() == 4 && 输出.字段值数组.size() == 1 &&
+                输出.字段值数组[0].size() == 4 &&
+                std::holds_alternative<std::string>(输出.字段值数组[0][0])) {
+                断言(std::get<std::string>(输出.字段值数组[0][0]) == "a.txt",
+                     "DISTINCT COALESCE 输出 a.txt 而非全空串");
+            }
+        }
+
         // 宿主紧凑分组视图：分组照常，22 项组统计不再逐组累加（省 184B/组）
         {
             并行搜索参数 参数;
@@ -1490,6 +1566,304 @@ int main() {
             断言(输出.分组数组[0].组统计[SQL::分组统计项::空文件数] == 1, "空文件 1 个（d.log）");
         }
 
+        // ---- 标准 SQL：GROUP BY/ORDER BY 序号、聚合 FILTER 的端到端执行 ----
+        {
+            auto 取整数 = [](const SQL::SQL字段值 &值) -> std::int64_t {
+                if (const auto *长 = std::get_if<std::int64_t>(&值)) return *长;
+                if (const auto *短 = std::get_if<std::int32_t>(&值)) return *短;
+                return -999;
+            };
+            // GROUP BY 序号：按 SELECT 第 1 项 ext 分组（txt/doc/log 三组，txt 两个）
+            {
+                std::vector<std::int32_t> 返回;
+                SQL::SQL输出列表 输出;
+                断言(跑SQL取输出("SELECT ext, COUNT(*) FROM alltable GROUP BY 1", 返回, 输出),
+                    "GROUP BY 1 执行成功");
+                断言(输出.分组数组.size() == 3, "GROUP BY 1 → 三组（txt/doc/log）");
+                std::int64_t 总数 = 0;
+                std::int64_t 文本组计数 = 0;
+                for (const auto &组 : 输出.分组数组) {
+                    总数 += 组.计数;
+                    if (组.分组键文本 == "txt") 文本组计数 = 组.计数;
+                }
+                断言(总数 == 4 && 文本组计数 == 2, "GROUP BY 1 分组计数正确");
+            }
+            // ORDER BY 序号：非聚合列、聚合值、GROUP BY 序号组合
+            {
+                std::vector<std::int32_t> 返回;
+                SQL::SQL输出列表 输出;
+                断言(跑SQL取输出("SELECT fname, size FROM alltable ORDER BY 2 DESC LIMIT 2",
+                                返回, 输出),
+                    "ORDER BY 2 非聚合执行成功");
+                断言(返回.size() == 2 && 返回[0] == 候选[0] && 返回[1] == 候选[2],
+                    "ORDER BY 2 DESC → a.txt(500)/c.txt(300)");
+                断言(跑SQL取输出("SELECT fname FROM alltable ORDER BY 1 DESC LIMIT 1",
+                                返回, 输出),
+                    "ORDER BY 1 非聚合执行成功");
+                断言(返回.size() == 1 && 返回[0] == 候选[3], "ORDER BY 1 DESC → d.log");
+                断言(跑SQL取输出(
+                        "SELECT ext, COUNT(*) FROM alltable GROUP BY ext ORDER BY 2 DESC, 1 ASC",
+                        返回, 输出),
+                    "ORDER BY 2 聚合执行成功");
+                断言(输出.分组数组.size() == 3 &&
+                         输出.分组数组[0].分组键文本 == "txt" &&
+                         输出.分组数组[0].计数 == 2 &&
+                         输出.分组数组[1].分组键文本 == "doc" &&
+                         输出.分组数组[2].分组键文本 == "log",
+                    "ORDER BY 2 DESC,1 ASC → txt(2)/doc(1)/log(1)");
+            }
+            // 全局 COUNT(*) FILTER：过滤后计数、全不命中仍返回 0 一行
+            {
+                std::vector<std::int32_t> 返回;
+                SQL::SQL输出列表 输出;
+                断言(跑SQL取输出(
+                        "SELECT COUNT(*) FILTER (WHERE size > 0) AS c FROM alltable",
+                        返回, 输出),
+                    "全局 COUNT(*) FILTER 执行成功");
+                断言(输出.分组数组.size() == 1 && 输出.分组数组[0].计数 == 3,
+                    "FILTER size>0 → 3（排除 d.log 的 0 字节）");
+                断言(!输出.字段值数组.empty() && !输出.字段值数组[0].empty() &&
+                         取整数(输出.字段值数组[0][0]) == 3,
+                    "FILTER 输出字段值 = 3");
+                断言(跑SQL取输出(
+                        "SELECT COUNT(*) FILTER (WHERE size > 9999) AS c FROM alltable",
+                        返回, 输出),
+                    "FILTER 全不命中执行成功");
+                断言(输出.分组数组.size() == 1 && 输出.分组数组[0].计数 == 0,
+                    "FILTER 全不命中 → COUNT=0");
+                // 全局混合：SUM/AVG/LIKE 条件 FILTER + 未过滤 COUNT(*)
+                断言(跑SQL取输出(
+                        "SELECT SUM(size) FILTER (WHERE size > 0) AS s, "
+                        "COUNT(*) FILTER (WHERE fname LIKE '%.txt') AS t, "
+                        "AVG(size) FILTER (WHERE size >= 300) AS a, "
+                        "COUNT(*) AS total FROM alltable",
+                        返回, 输出),
+                    "全局多聚合混合 FILTER 执行成功");
+                if (输出.字段值数组.size() == 4 && 输出.字段值数组[0].size() == 1 &&
+                    输出.字段值数组[1].size() == 1 && 输出.字段值数组[2].size() == 1 &&
+                    输出.字段值数组[3].size() == 1) {
+                    断言(取整数(输出.字段值数组[0][0]) == 900, "SUM FILTER size>0 = 900");
+                    断言(取整数(输出.字段值数组[1][0]) == 2, "COUNT FILTER LIKE %.txt = 2");
+                    断言(取整数(输出.字段值数组[2][0]) == 400, "AVG FILTER size>=300 = 400");
+                    断言(取整数(输出.字段值数组[3][0]) == 4, "未过滤 COUNT(*) = 4");
+                }
+                // FILTER (WHERE TRUE/FALSE) 常量布尔条件
+                断言(跑SQL取输出(
+                        "SELECT COUNT(*) FILTER (WHERE TRUE) AS t, "
+                        "COUNT(*) FILTER (WHERE FALSE) AS f FROM alltable",
+                        返回, 输出),
+                    "FILTER TRUE/FALSE 执行成功");
+                if (输出.字段值数组.size() == 2 && 输出.字段值数组[0].size() == 1 &&
+                    输出.字段值数组[1].size() == 1) {
+                    断言(取整数(输出.字段值数组[0][0]) == 4 &&
+                             取整数(输出.字段值数组[1][0]) == 0,
+                        "FILTER TRUE=4 / FALSE=0");
+                }
+            }
+            {
+                // 全库候选（空数组 + m_SQL空候选表示全库=true）会命中无 WHERE 全局
+                // COUNT(*) 记录数快路径；带 FILTER 时绝不能被快路径当成全表总数。
+                并行搜索参数 全库参数;
+                std::string 全库装配错误;
+                初始化输入 全库输入;
+                全库输入.搜索内容 = "SELECT COUNT(*) FILTER (WHERE size > 0) AS c FROM alltable";
+                全库输入.设置 = &设置;
+                全库输入.指定类型 = 搜索类型::SQL语句;
+                断言(全库参数.初始化(全库输入, 全库装配错误),
+                    "全库候选 FILTER 快路径装配");
+                全库参数.m_SQL空候选表示全库 = true;
+                std::vector<std::int32_t> 全库返回;
+                SQL::SQL输出列表 全库输出;
+                std::string 全库执行错误;
+                断言(查询SQL语句(全库参数, 环境, {}, 全库返回, 全库输出, 全库执行错误),
+                    "全库候选 FILTER 快路径执行");
+                断言(!全库输出.字段值数组.empty() && !全库输出.字段值数组[0].empty() &&
+                         取整数(全库输出.字段值数组[0][0]) == 3,
+                    "全库快路径不得绕过 FILTER：size>0 计数=3（非全表 4）");
+            }
+            // 分组 FILTER 多聚合 + HAVING 与 FILTER 并存
+            {
+                std::vector<std::int32_t> 返回;
+                SQL::SQL输出列表 输出;
+                断言(跑SQL取输出(
+                        "SELECT ext, COUNT(*) FILTER (WHERE size >= 300) AS c, "
+                        "SUM(size) FILTER (WHERE size < 500) AS s "
+                        "FROM alltable GROUP BY ext ORDER BY 1",
+                        返回, 输出),
+                    "分组双 FILTER 执行成功");
+                断言(输出.分组数组.size() == 3 &&
+                         输出.分组数组[0].分组键文本 == "doc" &&
+                         输出.分组数组[1].分组键文本 == "log" &&
+                         输出.分组数组[2].分组键文本 == "txt",
+                    "分组 FILTER 排序 doc/log/txt");
+                断言(输出.字段值数组.size() == 3 && 输出.字段值数组[0].size() == 4 &&
+                         输出.字段值数组[1].size() == 4 && 输出.字段值数组[2].size() == 4,
+                    "分组 FILTER 输出三列（4 个成员行）");
+                if (输出.分组数组.size() == 3 && 输出.分组数组[0].聚合值数组.size() == 2 &&
+                    输出.分组数组[1].聚合值数组.size() == 2 &&
+                    输出.分组数组[2].聚合值数组.size() == 2) {
+                    断言(输出.分组数组[0].聚合值数组[0] == 0 &&
+                             输出.分组数组[0].聚合值数组[1] == 100,
+                        "doc 组：COUNT FILTER=0，SUM FILTER=100");
+                    断言(输出.分组数组[1].聚合值数组[0] == 0 &&
+                             输出.分组数组[1].聚合值数组[1] == 0,
+                        "log 组：COUNT FILTER=0，SUM FILTER=0");
+                    断言(输出.分组数组[2].聚合值数组[0] == 2 &&
+                             输出.分组数组[2].聚合值数组[1] == 300,
+                        "txt 组：COUNT FILTER(size>=300)=2，SUM FILTER(size<500)=300");
+                }
+                // 同时有过滤/未过滤聚合：紧凑多聚合必须回退，不能把未过滤值套到全部
+                断言(跑SQL取输出(
+                        "SELECT ext, COUNT(*) AS total, "
+                        "SUM(size) FILTER (WHERE size > 0) AS s "
+                        "FROM alltable GROUP BY ext ORDER BY 1",
+                        返回, 输出),
+                    "混合过滤/未过滤聚合执行成功");
+                断言(输出.字段值数组.size() == 3 && 输出.字段值数组[0].size() == 4 &&
+                         输出.字段值数组[1].size() == 4 && 输出.字段值数组[2].size() == 4,
+                    "混合聚合输出三列（4 个成员行）");
+                if (输出.分组数组.size() == 3 && 输出.分组数组[0].聚合值数组.size() == 2 &&
+                    输出.分组数组[1].聚合值数组.size() == 2 &&
+                    输出.分组数组[2].聚合值数组.size() == 2) {
+                    断言(输出.分组数组[0].聚合值数组[0] == 1 &&
+                             输出.分组数组[0].聚合值数组[1] == 100,
+                        "doc 组 total=1 sum=100");
+                    断言(输出.分组数组[1].聚合值数组[0] == 1 &&
+                             输出.分组数组[1].聚合值数组[1] == 0,
+                        "log 组 total=1 sum=0（过滤掉 0 字节）");
+                    断言(输出.分组数组[2].聚合值数组[0] == 2 &&
+                             输出.分组数组[2].聚合值数组[1] == 800,
+                        "txt 组 total=2 sum=800");
+                }
+                // HAVING COUNT(*) 未过滤（total=2）与 SELECT COUNT(*) FILTER 独立求值
+                断言(跑SQL取输出(
+                        "SELECT ext, COUNT(*) FILTER (WHERE size > 0) AS c "
+                        "FROM alltable GROUP BY 1 HAVING COUNT(*) > 1 ORDER BY 1",
+                        返回, 输出),
+                    "HAVING 未过滤 + SELECT FILTER 成功");
+                断言(输出.分组数组.size() == 1 && 输出.分组数组[0].分组键文本 == "txt",
+                    "HAVING COUNT(*)>1 只保留 txt 组");
+                if (输出.分组数组.size() == 1 && !输出.分组数组[0].聚合值数组.empty()) {
+                    断言(输出.分组数组[0].聚合值数组[0] == 2, "txt 组 FILTER 计数=2");
+                }
+            }
+            // 带 FILTER 的 SELECT 聚合不能抢走无名 ORDER BY COUNT(*) 的排序绑定：
+            // SELECT 过滤条件是 size<100（仅 log 组命中 1 行），ORDER BY COUNT(*) 是未过滤
+            // 总数（txt=2, doc=1, log=1）→ 首组必须是 txt，而不是被过滤值误导成 log。
+            {
+                std::vector<std::int32_t> 返回;
+                SQL::SQL输出列表 输出;
+                断言(跑SQL取输出(
+                        "SELECT ext, COUNT(*) FILTER (WHERE size < 100) AS c "
+                        "FROM alltable GROUP BY ext ORDER BY COUNT(*) DESC",
+                        返回, 输出),
+                    "FILTER + 无名 ORDER BY COUNT(*) 执行成功");
+                断言(输出.分组数组.size() == 3 &&
+                         输出.分组数组[0].分组键文本 == "txt",
+                    "无名 ORDER BY COUNT(*) 按未过滤总数排序 → 首组 txt(2)");
+                // 序号 / 别名直接引用带 FILTER 的 SELECT 聚合：按过滤值排序
+                断言(跑SQL取输出(
+                        "SELECT ext, COUNT(*) FILTER (WHERE size < 100) AS c "
+                        "FROM alltable GROUP BY ext ORDER BY 2 DESC",
+                        返回, 输出),
+                    "FILTER 目标 ORDER BY 2 执行成功");
+                断言(输出.分组数组.size() == 3 &&
+                         输出.分组数组[0].分组键文本 == "log",
+                    "ORDER BY 2 按过滤计数排序 → 首组 log(1)");
+                断言(跑SQL取输出(
+                        "SELECT ext, COUNT(*) FILTER (WHERE size < 100) AS c "
+                        "FROM alltable GROUP BY ext ORDER BY c DESC",
+                        返回, 输出),
+                    "FILTER 目标 ORDER BY 别名执行成功");
+                断言(输出.分组数组.size() == 3 &&
+                         输出.分组数组[0].分组键文本 == "log",
+                    "ORDER BY 别名按过滤计数排序 → 首组 log(1)");
+                // 两个不同 FILTER 聚合：ORDER BY 2 必须精确绑定第二个过滤聚合
+                断言(跑SQL取输出(
+                        "SELECT ext, COUNT(*) FILTER (WHERE size >= 300) AS big, "
+                        "COUNT(*) FILTER (WHERE size < 100) AS small "
+                        "FROM alltable GROUP BY ext ORDER BY 3 DESC",
+                        返回, 输出),
+                    "双 FILTER 聚合 ORDER BY 3 执行成功");
+                断言(输出.分组数组.size() == 3 &&
+                         输出.分组数组[0].分组键文本 == "log" &&
+                         输出.分组数组[0].聚合值数组.size() == 2 &&
+                         输出.分组数组[0].聚合值数组[0] == 0 &&
+                         输出.分组数组[0].聚合值数组[1] == 1,
+                    "ORDER BY 3 按第二个 FILTER 聚合排序 → 首组 log(big=0,small=1)");
+            }
+            // FILTER 与 DISTINCT 组合、重复聚合目标输出列映射
+            {
+                std::vector<std::int32_t> 返回;
+                SQL::SQL输出列表 输出;
+                断言(跑SQL取输出(
+                        "SELECT COUNT(DISTINCT ext) FILTER (WHERE size > 0) AS c "
+                        "FROM alltable",
+                        返回, 输出),
+                    "COUNT(DISTINCT) FILTER 执行成功");
+                断言(输出.分组数组.size() == 1 && 输出.分组数组[0].计数 == 2,
+                    "DISTINCT ext + size>0 → 2（doc/txt，排除 log）");
+                断言(跑SQL取输出("SELECT COUNT(*), COUNT(*) FROM alltable", 返回, 输出),
+                    "重复聚合目标执行成功");
+                断言(输出.字段值数组.size() == 2 && 输出.字段值数组[0].size() == 1 &&
+                         输出.字段值数组[1].size() == 1 &&
+                         取整数(输出.字段值数组[0][0]) == 4 &&
+                         取整数(输出.字段值数组[1][0]) == 4,
+                    "重复 COUNT(*) 输出两列均为 4");
+            }
+        }
+
+        // 集合根 ORDER BY 序号、GROUP BY 序号+CASE、无 GROUP BY 聚合 ORDER BY 序号
+        {
+            std::vector<std::int32_t> 返回;
+            SQL::SQL输出列表 输出;
+            断言(跑SQL取输出(
+                    "SELECT fname, size FROM alltable UNION ALL "
+                    "SELECT fname, size FROM alltable ORDER BY 2 DESC LIMIT 2",
+                    返回, 输出),
+                "UNION ALL ORDER BY 2 DESC 执行成功");
+            断言(返回.size() == 2 && 返回[0] == 候选[0] && 返回[1] == 候选[0],
+                "UNION ALL ORDER BY 2 DESC → a.txt(500) 两行在前");
+            断言(跑SQL取输出(
+                    "SELECT fname FROM alltable UNION ALL "
+                    "SELECT fname FROM alltable ORDER BY 1 DESC LIMIT 1",
+                    返回, 输出),
+                "UNION ALL ORDER BY 1 DESC 执行成功");
+            断言(返回.size() == 1 && 返回[0] == 候选[3], "UNION ALL ORDER BY 1 → d.log");
+
+            断言(跑SQL取输出(
+                    "SELECT ext, COUNT(*) FROM alltable GROUP BY 1 ORDER BY 1", 返回, 输出),
+                "GROUP BY 1 + ORDER BY 1 执行成功");
+            断言(输出.分组数组.size() == 3 && 输出.分组数组[0].分组键文本 == "doc" &&
+                     输出.分组数组[1].分组键文本 == "log" &&
+                     输出.分组数组[2].分组键文本 == "txt",
+                "GROUP BY 1 + ORDER BY 1 → doc/log/txt");
+
+            断言(跑SQL取输出(
+                    "SELECT CASE WHEN size >= 300 THEN 'big' ELSE 'small' END AS k, "
+                    "COUNT(*) FROM alltable GROUP BY k",
+                    返回, 输出),
+                "分组 CASE 非聚合分支表达式执行成功");
+            {
+                std::int64_t big计数 = -1;
+                std::int64_t small计数 = -1;
+                for (const auto &组 : 输出.分组数组) {
+                    if (组.分组键文本 == "big") big计数 = 组.计数;
+                    if (组.分组键文本 == "small") small计数 = 组.计数;
+                }
+                断言(输出.分组数组.size() == 2 && big计数 == 2 && small计数 == 2,
+                    "分组 CASE → big(2)/small(2)");
+            }
+
+            断言(跑SQL取输出(
+                    "SELECT COUNT(*), MIN(size) FROM alltable ORDER BY 2 DESC", 返回, 输出),
+                "无 GROUP BY 聚合 ORDER BY 2 DESC 执行成功");
+            断言(输出.分组数组.size() == 1 && 输出.分组数组[0].计数 == 4 &&
+                     输出.分组数组[0].聚合值数组.size() == 2 &&
+                     输出.分组数组[0].聚合值数组[1] == 0,
+                "全局 COUNT=4 / MIN(size)=0 排序正常");
+        }
+
         // 索引窄化：id IN (…) + 悬空候选剔除
         {
             并行搜索参数 参数;
@@ -1522,6 +1896,26 @@ int main() {
             std::string 执行错误;
             断言(!查询SQL语句(参数, 环境, 候选, 返回, 输出, 执行错误), "编译失败早退");
             断言(!执行错误.empty() && 返回.empty(), "错误信息回传、结果清空");
+        }
+
+        // 聚合查询的非分组标量目标必须明确报错，不能静默少返回列
+        {
+            并行搜索参数 参数;
+            std::string 错误;
+            初始化输入 装配输入;
+            装配输入.搜索内容 =
+                "SELECT ext, LOWER(fname) AS lower_name FROM alltable GROUP BY ext";
+            装配输入.设置 = &设置;
+            装配输入.指定类型 = 搜索类型::SQL语句;
+            断言(!参数.初始化(装配输入, 错误), "聚合非分组标量目标装配期明确拒绝");
+            断言(错误.find("GROUP BY") != std::string::npos,
+                "聚合非分组标量目标装配错误指向 GROUP BY");
+            std::vector<std::int32_t> 返回;
+            SQL::SQL输出列表 输出;
+            std::string 执行错误;
+            断言(!查询SQL语句(参数, 环境, 候选, 返回, 输出, 执行错误) &&
+                     返回.empty(),
+                "聚合非分组标量目标初始化失败后不返回结果");
         }
 
         // 全库候选（空候选 + 默认 m_SQL空候选表示全库）索引窄化：
@@ -3332,6 +3726,10 @@ int main() {
         // 英文缩写掩码夹具：扩展名白名单内的 .zip 文件。
         const std::int32_t 缩写正常包 = 加行("normal.zip", 窗口目录, false);
         const std::int32_t 无关文件 = 加行("dummy.dat", 根ID, false);
+        const std::int32_t 锚外文件 = 加行("outside.bin", 根ID, false);
+        // 自定义分隔符夹具：路径字形包含另一目录名前缀（Windows.old 含 Windows）。
+        const std::int32_t 旧系统目录 = 加行("Windows.old", 根ID, true);
+        const std::int32_t 旧系统Dll = 加行("old.dll", 旧系统目录, false);
 
         auto 拼 = [&](std::initializer_list<const char *> 段) {
             std::string 出 = 根名;
@@ -3343,7 +3741,8 @@ int main() {
         };
         std::vector<std::int32_t> 真行{窗口目录, 直接文件, 直接Dll, 大写Dll, 子目录,
                                         嵌套Dll, 嵌套Txt, 文目录,   文Txt,   文Log,
-                                        全角目录, 全角Dll,  全角Txt, 缩写正常包, 无关文件};
+                                        全角目录, 全角Dll,  全角Txt, 缩写正常包, 无关文件,
+                                        锚外文件, 旧系统目录, 旧系统Dll};
         std::map<std::int32_t, std::string> 完整路径;
         for (const std::int32_t ID : 真行) {
             std::string 路径;
@@ -3477,6 +3876,37 @@ int main() {
             断言(std::binary_search(实际.begin(), 实际.end(), 文Txt) &&
                        std::binary_search(实际.begin(), 实际.end(), 文Log),
                    "路径 /w/**：拼音容错目录内文件未被位图漏掉");
+        }
+        {
+            // 用户可自定义且/或符号：路径预筛与尾部快路径必须按配置的符号判断是否单一字面路径，
+            // 不能写死默认的 `|` / 空格。自定义或符号把另一分支命中的锚外文件带回来。
+            搜索设置 自定义或 = 设置;
+            自定义或.或 = ';';
+            const auto [实际或, 预期或] =
+                跑查询用设置(拼({"Windows"}) + 分隔符 + "*.dll;*.bin", 自定义或);
+            断言(实际或 == 预期或, "路径：自定义或符号下与全路径精判一致");
+            断言(std::binary_search(预期或.begin(), 预期或.end(), 锚外文件) &&
+                       std::binary_search(实际或.begin(), 实际或.end(), 锚外文件),
+                   "路径：自定义或符号的另一分支必须命中锚外 outside.bin");
+
+            // 自定义且符号为路径分隔符时，各段是且条件而非单一路径前缀；
+            // 锚点子树预筛不得把满足全部且条件的锚外文件（Windows.old\old.dll）漏掉。
+            搜索设置 自定义且 = 设置;
+            自定义且.且 = 分隔符;
+            const auto [实际且, 预期且] =
+                跑查询用设置(拼({"Windows"}) + 分隔符 + "*.dll", 自定义且);
+            断言(实际且 == 预期且, "路径：自定义且符号下与全路径精判一致");
+            断言(std::binary_search(预期且.begin(), 预期且.end(), 旧系统Dll) &&
+                       std::binary_search(实际且.begin(), 实际且.end(), 旧系统Dll),
+                   "路径：自定义且符号下锚外旧系统目录的 old.dll 不得漏掉");
+        }
+        {
+            // 引号只影响分隔符语义，条件解析会剥掉引号：路径尾部快路径不得把引号当字面后缀。
+            const auto [实际引号, 预期引号] =
+                跑查询(拼({"Windows"}) + 分隔符 + "*\".dll\"");
+            断言(实际引号 == 预期引号, "路径 *\".dll\"：引号包裹后缀时与全路径精判一致");
+            断言(!预期引号.empty() && !实际引号.empty(),
+                   "路径 *\".dll\"：引号不应成为文件名结尾字面量导致漏报");
         }
         {
             // 重复路径分隔符不是等价路径：规范化只统一分隔符方向，不合并连续分隔符。

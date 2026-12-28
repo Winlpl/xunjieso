@@ -156,6 +156,14 @@ bool 正则是否匹配(const 谓词 &p, std::string_view 文本) {
     return 命中;
 }
 
+// P2：LOWER/UPPER 的 ASCII 折叠口径（SQL 编译期折叠常量与运行期折叠列值共用）。
+void 折叠ASCII文本(std::string &文本, bool 小写) noexcept {
+    for (char &字符 : 文本) {
+        if (字符 >= 'A' && 字符 <= 'Z' && 小写) 字符 = static_cast<char>(字符 + 32);
+        else if (字符 >= 'a' && 字符 <= 'z' && !小写) 字符 = static_cast<char>(字符 - 32);
+    }
+}
+
 bool 求值文本值(const 谓词 &p, const 行取值 &行, std::string_view 值) {
     if (p.运算 == 比较运算::正则匹配 || p.运算 == 比较运算::正则匹配不区分大小写 ||
         p.运算 == 比较运算::正则不匹配 || p.运算 == 比较运算::正则不匹配不区分大小写) {
@@ -205,14 +213,24 @@ bool 求值列列比较(const 谓词 &p, const 行取值 &行) {
         return 判运算(比较整数值(行.取整数(左列), 右值), p.运算);
     }
     // AnyParent 是多值列：两侧都按「自身名 + 父链」逐段比，任一配对成立即命中。
+    // 左侧 LOWER/UPPER 在比较前按同一 ASCII 口径折叠。
+    const bool 折叠左 = (p.函数 == 谓词标量函数::小写 || p.函数 == 谓词标量函数::大写);
+    const bool 左小写 = p.函数 == 谓词标量函数::小写;
+    const auto 比较文本 = [&](std::string_view 左, std::string_view 右) {
+        if (折叠左) {
+            std::string 折叠(左.data(), 左.size());
+            折叠ASCII文本(折叠, 左小写);
+            return 判运算(比较文本值(折叠, 右), p.运算);
+        }
+        return 判运算(比较文本值(左, 右), p.运算);
+    };
     if (左列 == 列类型::任何父名称 || 右列 == 列类型::任何父名称) {
         bool 命中 = false;
         if (左列 == 列类型::任何父名称 && 右列 == 列类型::任何父名称) {
             行.遍历文本(左列, [&](std::string_view 左段) {
                 if (命中 || 左段.empty()) return;
                 行.遍历文本(右列, [&](std::string_view 右段) {
-                    if (!命中 && !右段.empty() &&
-                        判运算(比较文本值(左段, 右段), p.运算)) {
+                    if (!命中 && !右段.empty() && 比较文本(左段, 右段)) {
                         命中 = true;
                     }
                 });
@@ -220,21 +238,21 @@ bool 求值列列比较(const 谓词 &p, const 行取值 &行) {
         } else if (左列 == 列类型::任何父名称) {
             const std::string_view 右值 = 行.取文本(右列);
             行.遍历文本(左列, [&](std::string_view 左段) {
-                if (!命中 && !左段.empty() && 判运算(比较文本值(左段, 右值), p.运算)) {
+                if (!命中 && !左段.empty() && 比较文本(左段, 右值)) {
                     命中 = true;
                 }
             });
         } else {
             const std::string_view 左值 = 行.取文本(左列);
             行.遍历文本(右列, [&](std::string_view 右段) {
-                if (!命中 && !右段.empty() && 判运算(比较文本值(左值, 右段), p.运算)) {
+                if (!命中 && !右段.empty() && 比较文本(左值, 右段)) {
                     命中 = true;
                 }
             });
         }
         return 命中;
     }
-    return 判运算(比较文本值(行.取文本(左列), 行.取文本(右列)), p.运算);
+    return 比较文本(行.取文本(左列), 行.取文本(右列));
 }
 
 namespace {
@@ -264,6 +282,9 @@ bool 聚合比较含空结果(const 谓词 &p, const std::vector<聚合累加器
 // HAVING 聚合比较：左右操作数可以是聚合累加器、列或常量。
 bool 求值聚合比较(const 谓词 &p, const 行取值 &行,
                   const std::vector<聚合累加器> *组累加器) {
+    // 非聚合一侧的列操作数同样遵循 SQL NULL 传播（聚合侧的空结果已在外层/下方判定）。
+    if (!p.是聚合 && p.列 != 列类型::未知 && 行.是空值(p.列)) return false;
+    if (p.右列有效 && 行.是空值(p.右列)) return false;
     auto 取累加 = [&](int 索引) -> const 聚合累加器 * {
         if (组累加器 == nullptr || 索引 < 0 ||
             索引 >= static_cast<int>(组累加器->size())) {
@@ -326,13 +347,15 @@ bool 求值聚合比较(const 谓词 &p, const 行取值 &行,
     }
 
     常量值 右值;
-    右值.整数 = 右累加 != nullptr
-                    ? 右累加->取整数()
-                    : (p.右列有效
-                           ? (是否时间列(p.右列) && !是自定义时间列(p.右列)
-                                  ? 行.取时间秒(p.右列)
-                                  : 行.取整数(p.右列))
-                           : p.常量.整数);
+    if (右累加 != nullptr) {
+        右值.整数 = 右累加->取整数();
+    } else if (p.右列有效) {
+        右值.整数 = 是否时间列(p.右列) && !是自定义时间列(p.右列)
+                        ? 行.取时间秒(p.右列)
+                        : 行.取整数(p.右列);
+    } else {
+        右值 = p.常量;  // 保留浮点/文本标记，避免整数值比较丢掉 0.5 这类小数常量
+    }
     const std::int64_t 左值 =
         左累加 != nullptr ? 左累加->取整数()
                           : (!p.是聚合 && p.列 != 列类型::未知 ? 行.取整数(p.列)
@@ -376,23 +399,12 @@ bool 求值比较(const 谓词 &p, const 行取值 &行,
             default: break;
         }
     }
-    // AnyParent：旧源 SQL查询:833-891 逐段比较「自身名 + 全部父级名」，
-    // 任一段满足即可，不是拿父路径整串比。
-    if (列 == 列类型::任何父名称 && p.函数 == 谓词标量函数::无) {
-        bool 命中 = false;
-        行.遍历文本(列, [&](std::string_view 段) {
-            if (!命中 && 求值文本值(p, 行, 段)) {
-                命中 = true;
-            }
-        });
-        return 命中;
-    }
-    if (p.函数 != 谓词标量函数::无) {
-        const bool 列为空 = 行.是空值(列);
+    // 文本标量函数的单值求值：普通文本列传列值；AnyParent 多值列对每一段
+    // 调用同一口径，任一段命中即可（不能落到 取文本(AnyParent) 的空串）。
+    const auto 求值标量文本 = [&](std::string_view 原始, bool 列为空) -> bool {
         if (列为空 && p.函数 != 谓词标量函数::合并空 && p.函数 != 谓词标量函数::条件) {
             return false;  // 标量函数遇 NULL 传播为 NULL（三值逻辑由调用方判 UNKNOWN）
         }
-        const std::string_view 原始 = 行.取文本(列);
         if ((p.函数 == 谓词标量函数::小写 || p.函数 == 谓词标量函数::大写) &&
             (p.运算 == 比较运算::模糊匹配 || p.运算 == 比较运算::模糊匹配不区分大小写)) {
             // LIKE 常量在编译期已按 LOWER/UPPER 折叠；直接对原始文本做 ASCII
@@ -452,17 +464,18 @@ bool 求值比较(const 谓词 &p, const 行取值 &行,
         } else if (p.函数 == 谓词标量函数::空值如果相等) {
             // P2-36 / 旧源：NULLIF(a,b) 相等时结果是 NULL，任何比较恒假；
             // 不得拿空串顶替 NULL 参与后续比较。
-            if (原始 == p.参数文本) {
+            // 第二参为列引用时逐行取该列文本比较；第二列本身为 NULL 时
+            // a = NULL 为 UNKNOWN，NULLIF 返回 a，不能误判为相等。
+            if (p.参数列有效) {
+                if (!行.是空值(p.参数列) && 原始 == 行.取文本(p.参数列)) return false;
+            } else if (原始 == p.参数文本) {
                 return false;
             }
             变换.assign(原始.data(), 原始.size());
         } else {
             变换.assign(原始.data(), 原始.size());
             const bool 小写 = p.函数 == 谓词标量函数::小写;
-            for (char &字符 : 变换) {
-                if (字符 >= 'A' && 字符 <= 'Z' && 小写) 字符 = static_cast<char>(字符 + 32);
-                else if (字符 >= 'a' && 字符 <= 'z' && !小写) 字符 = static_cast<char>(字符 - 32);
-            }
+            折叠ASCII文本(变换, 小写);
         }
         if (p.运算 == 比较运算::正则匹配 || p.运算 == 比较运算::正则匹配不区分大小写 ||
             p.运算 == 比较运算::正则不匹配 || p.运算 == 比较运算::正则不匹配不区分大小写) {
@@ -477,6 +490,33 @@ bool 求值比较(const 谓词 &p, const 行取值 &行,
             return 迅捷搜::匹配::通配是否匹配(变换, p.通配模式, 掩码);
         }
         return 判运算(比较文本值(变换, p.常量.文本), p.运算);
+    };
+    // AnyParent：旧源 SQL查询:833-891 逐段比较「自身名 + 全部父级名」，
+    // 任一段满足即可，不是拿父路径整串比。
+    if (列 == 列类型::任何父名称 && p.函数 == 谓词标量函数::无) {
+        bool 命中 = false;
+        行.遍历文本(列, [&](std::string_view 段) {
+            if (!命中 && 求值文本值(p, 行, 段)) {
+                命中 = true;
+            }
+        });
+        return 命中;
+    }
+    // AnyParent 是多值列：所有文本标量函数（LOWER/UPPER/LENGTH/MD5/SUBSTRING/
+    // COALESCE/NULLIF/CAST 等）都必须逐段求值。不能落到下方 `行.取文本(列)`
+    // 的通用分支——该列按契约没有单值文本（返回空串），否则静默返回错值。
+    if (列 == 列类型::任何父名称 && p.函数 != 谓词标量函数::无) {
+        if (行.是空值(列)) return false;
+        bool 命中 = false;
+        行.遍历文本(列, [&](std::string_view 段) {
+            if (!命中 && 求值标量文本(段, false)) {
+                命中 = true;
+            }
+        });
+        return 命中;
+    }
+    if (p.函数 != 谓词标量函数::无) {
+        return 求值标量文本(行.取文本(列), 行.是空值(列));
     }
     if (是否文本列(列)) {
         if (p.运算 == 比较运算::模糊匹配 || p.运算 == 比较运算::模糊匹配不区分大小写) {
@@ -524,6 +564,7 @@ bool 求值集合(const 谓词 &p, const 行取值 &行) {
         const bool 单精度 = 是自定义列(列) && 自定义列类型值(列) == 存储::字段类型_单精度;
         if (单精度) 值 = static_cast<float>(值);
         for (const 常量值 &常量 : p.常量列表) {
+            if (常量.是空值) continue;  // NULL 留给外层三值逻辑判 UNKNOWN
             double 右 = 0.0;
             if (常量转双精度(常量, 右)) {
                 if (单精度) 右 = static_cast<float>(右);
@@ -534,13 +575,28 @@ bool 求值集合(const 谓词 &p, const 行取值 &行) {
     }
     if (是否文本列(列)) {
         if (列 == 列类型::任何父名称) {
+            // IN 常量在编译期已按 LOWER/UPPER 折叠；多值列逐段应用同一折叠后再比。
+            const bool 需折叠 = (p.函数 == 谓词标量函数::小写 || p.函数 == 谓词标量函数::大写);
+            const bool 小写 = p.函数 == 谓词标量函数::小写;
             bool 命中 = false;
             行.遍历文本(列, [&](std::string_view 段) {
-                if (命中) {
+                if (命中) return;
+                std::string 变换;
+                std::string_view 值 = 段;
+                if (需折叠) {
+                    变换.assign(段.data(), 段.size());
+                    折叠ASCII文本(变换, 小写);
+                    值 = 变换;
+                }
+                if (!p.文本IN有序.empty()) {
+                    if (std::binary_search(p.文本IN有序.begin(), p.文本IN有序.end(), 值)) {
+                        命中 = true;
+                    }
                     return;
                 }
                 for (const 常量值 &常量 : p.常量列表) {
-                    if (段 == 常量.文本) {
+                    if (常量.是空值) continue;
+                    if (值 == 常量.文本) {
                         命中 = true;
                         return;
                     }
@@ -553,11 +609,7 @@ bool 求值集合(const 谓词 &p, const 行取值 &行) {
         if (p.函数 == 谓词标量函数::小写 || p.函数 == 谓词标量函数::大写) {
             // 与比较路径同一口径：先对列值做 LOWER/UPPER，再与已折叠的常量比。
             变换.assign(值.data(), 值.size());
-            const bool 小写 = p.函数 == 谓词标量函数::小写;
-            for (char &字符 : 变换) {
-                if (字符 >= 'A' && 字符 <= 'Z' && 小写) 字符 = static_cast<char>(字符 + 32);
-                else if (字符 >= 'a' && 字符 <= 'z' && !小写) 字符 = static_cast<char>(字符 - 32);
-            }
+            折叠ASCII文本(变换, p.函数 == 谓词标量函数::小写);
             值 = 变换;
         }
         if (!p.文本IN有序.empty()) {
@@ -565,6 +617,7 @@ bool 求值集合(const 谓词 &p, const 行取值 &行) {
             return std::binary_search(p.文本IN有序.begin(), p.文本IN有序.end(), 值);
         }
         for (const 常量值 &常量 : p.常量列表) {
+            if (常量.是空值) continue;
             if (值 == 常量.文本) {
                 return true;
             }
@@ -575,6 +628,7 @@ bool 求值集合(const 谓词 &p, const 行取值 &行) {
         const bool 自定义时间 = 是自定义时间列(列);
         const std::int64_t 值秒 = 自定义时间 ? 行.取整数(列) : 行.取时间秒(列);
         for (const 常量值 &常量 : p.常量列表) {
+            if (常量.是空值) continue;
             std::int64_t 常量秒 = 常量.整数;
             if (常量.是文本) {
                 const bool 解析成功 = 自定义时间 ? 解析自定义时间文本(列, 常量.文本, 常量秒)
@@ -589,6 +643,7 @@ bool 求值集合(const 谓词 &p, const 行取值 &行) {
     }
     const std::int64_t 值 = 行.取整数(列);
     for (const 常量值 &常量 : p.常量列表) {
+        if (常量.是空值) continue;
         if (比较整数值(值, 常量) == 0) {
             return true;
         }
@@ -1138,6 +1193,10 @@ int 求值三值(const 谓词 &条件, const 行取值 &行,
         case 谓词类型::比较: {
             if (条件.是聚合 || 条件.右是聚合) {
                 if (聚合比较含空结果(条件, 组累加器)) return -1;
+                // 聚合一侧的空结果已判；另一侧若是普通列，同样必须按 NULL 传播为
+                // UNKNOWN，否则 NOT / OR 组合会把 NULL 行误当真/假。
+                if (!条件.是聚合 && 条件.列 != 列类型::未知 && 行.是空值(条件.列)) return -1;
+                if (条件.右列有效 && 行.是空值(条件.右列)) return -1;
             } else {
                 if (条件.右列有效) {
                     if (行.是空值(条件.列) || 行.是空值(条件.右列)) return -1;

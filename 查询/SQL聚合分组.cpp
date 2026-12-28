@@ -223,7 +223,7 @@ bool SQL执行聚合分组(并行搜索参数 &参数, const SQL执行环境 &�
                           计数索引 == 0 && 计划.聚合.size() == 1;
         if (HAVING可紧凑计数 &&
             (计划.聚合[0].函数 != SQL::聚合函数::计数 || !计划.聚合[0].目标为星号 ||
-             计划.聚合[0].是否DISTINCT)) {
+             计划.聚合[0].是否DISTINCT || 计划.聚合[0].过滤条件 != nullptr)) {
             HAVING可紧凑计数 = false;
         }
     }
@@ -242,9 +242,18 @@ bool SQL执行聚合分组(并行搜索参数 &参数, const SQL执行环境 &�
     }
     auto 排序键匹配单一聚合 = [&](const SQL::排序项 &键) {
         if (!键.按聚合值) return !SQL::是否文本列(键.列);
+        if (键.聚合索引 >= 0 &&
+            static_cast<std::size_t>(键.聚合索引) < 参数.m_SQL聚合.聚合.size()) {
+            const SQL::聚合项 &项 = 参数.m_SQL聚合.聚合[static_cast<std::size_t>(键.聚合索引)];
+            return 项.过滤条件 == nullptr && 项.是否DISTINCT == 键.聚合是否DISTINCT;
+        }
         for (const SQL::聚合项 &项 : 参数.m_SQL聚合.聚合) {
             if (项.函数 != 键.聚合) continue;
-            if (键.聚合目标为星号 ? 项.目标为星号 : 项.目标列 == 键.聚合目标列) return true;
+            if (项.目标为星号 != 键.聚合目标为星号) continue;
+            if (!键.聚合目标为星号 && 项.目标列 != 键.聚合目标列) continue;
+            if (项.是否DISTINCT != 键.聚合是否DISTINCT) continue;
+            if (项.过滤条件 != nullptr) continue;
+            return true;
         }
         return false;
     };
@@ -276,11 +285,13 @@ bool SQL执行聚合分组(并行搜索参数 &参数, const SQL执行环境 &�
         (参数.m_SQL聚合.聚合[0].函数 == SQL::聚合函数::计数
              ? 参数.m_SQL聚合.聚合[0].目标为星号
              : 目标可紧凑整数聚合(参数.m_SQL聚合.聚合[0])) &&
-        !参数.m_SQL聚合.聚合[0].是否DISTINCT;
+        !参数.m_SQL聚合.聚合[0].是否DISTINCT &&
+        参数.m_SQL聚合.聚合[0].过滤条件 == nullptr;
     bool 多聚合可紧凑 = 参数.m_SQL聚合.聚合.size() >= 2 && 参数.m_SQL聚合.聚合.size() <= 4;
     if (多聚合可紧凑) {
         for (const SQL::聚合项 &项 : 参数.m_SQL聚合.聚合) {
             if (项.函数 == SQL::聚合函数::无 || 项.是否DISTINCT ||
+                项.过滤条件 != nullptr ||
                 (项.函数 == SQL::聚合函数::计数 ? !项.目标为星号 : 项.目标为星号) ||
                 是长度聚合(项.函数)) {
                 多聚合可紧凑 = false;
@@ -339,6 +350,10 @@ bool SQL执行聚合分组(并行搜索参数 &参数, const SQL执行环境 &�
     if (!分组读正文) {
         for (const SQL::聚合项 &项 : 计划.聚合) {
             if (!项.目标为星号 && 项.目标列 == SQL::列类型::文件内容) {
+                分组读正文 = true;
+                break;
+            }
+            if (项.过滤条件 != nullptr && 条件含文件内容(*项.过滤条件)) {
                 分组读正文 = true;
                 break;
             }

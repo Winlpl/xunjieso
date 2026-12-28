@@ -35,6 +35,15 @@ struct 排序项 {
     聚合函数 聚合 = 聚合函数::无;
     列类型 聚合目标列 = 列类型::未知;
     bool 聚合目标为星号 = false;
+    bool 聚合是否DISTINCT = false;
+    // 聚合计划解析后由 绑定聚合排序键 填：精确命中的 聚合计划.聚合[] 下标。
+    // 必须逐项匹配 DISTINCT/过滤条件，不能只按函数+列找第一个（否则带 FILTER 的
+    // SELECT 聚合会抢走无名 ORDER BY COUNT(*) 的绑定）。
+    int 聚合索引 = -1;
+    // ORDER BY 1 / ORDER BY 别名指向 SELECT 目标聚合时，记录它在 SELECT 聚合目标中的
+    // 顺序下标（0 基，对应 聚合计划.聚合[] 的前 N 项）；-1 = 非序号/别名引用。
+    // 只有这种直接引用才允许指向带 FILTER 的 SELECT 聚合排序。
+    int 聚合目标序号 = -1;
     // ORDER BY 标量函数（length(FName)/lower(FName)）；无=直接列值
     标量函数 函数 = 标量函数::无;
     // DATE_TRUNC 的单位（时间截断单位 的底层整数）
@@ -76,6 +85,8 @@ struct SQL查询计划 {
     std::vector<std::int64_t> 目标参数2;
     // 与 目标列 等长：COALESCE/NULLIF 的常量参数
     std::vector<std::string> 目标参数文本;
+    // 与 目标列 等长：COALESCE/NULLIF 第二参为列引用时的列类型（未知=用常量参数）
+    std::vector<列类型> 目标参数列;
     // 与 目标列 等长：CASE WHEN 分支；非 CASE 目标为 nullptr
     std::vector<std::unique_ptr<目标条件分支>> 目标条件;
     // SELECT DISTINCT：旧源 SQL查询 是否DISTINCT
