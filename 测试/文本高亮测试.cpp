@@ -212,6 +212,33 @@ void 测SQL高亮() {
         auto E代理对LIKE = 提取SQL高亮("😀.txt", "WHERE Name LIKE E'%\\uD83D\\uDE00%'");
         断言区间数(E代理对LIKE, 1, "SQL E 字符串 LIKE 代理对命中");
         断言区间(E代理对LIKE, 0, 0, 4, "SQL E 字符串 LIKE 代理对区间");
+        auto U六位代理对 = 提取SQL高亮("😀.txt", "WHERE Name = U&'\\+00D83D\\+00DE00.txt'");
+        断言区间数(U六位代理对, 1, "SQL U& 六位转义双代理对命中");
+        断言区间(U六位代理对, 0, 0, 8, "SQL U& 六位转义双代理对区间");
+        auto U六加四代理对 = 提取SQL高亮("😀.txt", "WHERE Name = U&'\\+00D83D\\DE00.txt'");
+        断言区间数(U六加四代理对, 1, "SQL U& 六位高代理+四位低代理命中");
+        断言区间(U六加四代理对, 0, 0, 8, "SQL U& 六位高代理+四位低代理区间");
+        auto U四加六代理对 = 提取SQL高亮("😀.txt", "WHERE Name = U&'\\D83D\\+00DE00.txt'");
+        断言区间数(U四加六代理对, 1, "SQL U& 四位高代理+六位低代理命中");
+        断言区间(U四加六代理对, 0, 0, 8, "SQL U& 四位高代理+六位低代理区间");
+        auto U自定义转义代理对 = 提取SQL高亮("😀.txt", "WHERE Name = U&'!+00D83D!DE00.txt' UESCAPE '!'");
+        断言区间数(U自定义转义代理对, 1, "SQL U& 自定义转义符六加四代理对命中");
+        断言区间(U自定义转义代理对, 0, 0, 8, "SQL U& 自定义转义符六加四代理对区间");
+        auto U自定义转义四加六 = 提取SQL高亮("😀.txt", "WHERE Name = U&'!D83D!+00DE00.txt' UESCAPE '!'");
+        断言区间数(U自定义转义四加六, 1, "SQL U& 自定义转义符四加六代理对命中");
+        断言区间(U自定义转义四加六, 0, 0, 8, "SQL U& 自定义转义符四加六代理对区间");
+        auto U代理对LIKE = 提取SQL高亮("😀.txt", "WHERE Name LIKE U&'%\\+00D83D\\+00DE00%'");
+        断言区间数(U代理对LIKE, 1, "SQL U& LIKE 六位代理对命中");
+        断言区间(U代理对LIKE, 0, 0, 4, "SQL U& LIKE 六位代理对区间");
+        auto U续接尾部UESCAPE = 提取SQL高亮("Wei.xin.exe", "WHERE Name = U&'Wei!002exin'\n'.exe' UESCAPE '!'");
+        断言区间数(U续接尾部UESCAPE, 1, "SQL U& 续接后尾部 UESCAPE 命中");
+        断言区间(U续接尾部UESCAPE, 0, 0, 11, "SQL U& 续接后尾部 UESCAPE 区间");
+        auto U续接段内转义 = 提取SQL高亮("Wei.xin.exe", "WHERE Name = U&'Wei'\n'!002exin.exe' UESCAPE '!'");
+        断言区间数(U续接段内转义, 1, "SQL U& 续接段内转义命中");
+        断言区间(U续接段内转义, 0, 0, 11, "SQL U& 续接段内转义区间");
+        auto U续接默认转义 = 提取SQL高亮("Wei.xin.exe", "WHERE Name = U&'Wei'\n'\\002exin.exe'");
+        断言区间数(U续接默认转义, 1, "SQL U& 续接段默认转义命中");
+        断言区间(U续接默认转义, 0, 0, 11, "SQL U& 续接段默认转义区间");
     }
     {
         auto 美元普通 = 提取SQL高亮("my report.txt", "WHERE Name = $$my report$$");

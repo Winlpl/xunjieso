@@ -395,6 +395,20 @@ bool 读取固定十六进制数(std::string_view 源, std::size_t 起, std::siz
 bool 解码U串内容(std::string_view 原始, char 转义符, std::string& 出) {
     出.clear();
     出.reserve(原始.size());
+    // 读取一个 Unicode 转义 token：\XXXX（4 位）或 \+XXXXXX（6 位）；成功时 读位 指向 token 之后。
+    auto 读转义码点 = [&](std::size_t& 读位, std::uint32_t& 码) -> bool {
+        if (读位 >= 原始.size() || 原始[读位] != 转义符) return false;
+        if (读位 + 1 >= 原始.size() || 原始[读位 + 1] == 转义符) return false;
+        std::size_t 数字起 = 读位 + 1;
+        std::size_t 位数 = 4;
+        if (原始[读位 + 1] == '+') {
+            数字起 = 读位 + 2;
+            位数 = 6;
+        }
+        if (!读取固定十六进制数(原始, 数字起, 位数, 码)) return false;
+        读位 = 数字起 + 位数;
+        return true;
+    };
     std::size_t i = 0;
     while (i < 原始.size()) {
         if (原始[i] != 转义符) {
@@ -409,31 +423,28 @@ bool 解码U串内容(std::string_view 原始, char 转义符, std::string& 出)
             continue;
         }
         std::uint32_t 码点 = 0;
-        if (原始[i + 1] == '+') {
-            if (!读取固定十六进制数(原始, i + 2, 6, 码点)) return false;
-            i += 8;
-        } else {
-            if (!读取固定十六进制数(原始, i + 1, 4, 码点)) return false;
-            i += 5;
-            if (码点 >= 0xD800u && 码点 <= 0xDBFFu) {
-                if (i + 5 > 原始.size() || 原始[i] != 转义符 || 原始[i + 1] == 转义符 ||
-                    原始[i + 1] == '+') {
-                    return false;
-                }
-                std::uint32_t 低位 = 0;
-                if (!读取固定十六进制数(原始, i + 1, 4, 低位)) return false;
-                if (低位 < 0xDC00u || 低位 > 0xDFFFu) return false;
-                码点 = 0x10000u + ((码点 - 0xD800u) << 10) + (低位 - 0xDC00u);
-                i += 5;
-            } else if (码点 >= 0xDC00u && 码点 <= 0xDFFFu) {
+        if (!读转义码点(i, 码点)) return false;
+        if (码点 >= 0xD800u && 码点 <= 0xDBFFu) {
+            // 高代理后面必须紧跟低代理 token（\XXXX 或 \+XXXXXX 均可，且可使用自定义转义符）。
+            std::uint32_t 低位 = 0;
+            std::size_t 低读 = i;
+            if (低读 >= 原始.size() || 原始[低读] != 转义符 || 低读 + 1 >= 原始.size() ||
+                原始[低读 + 1] == 转义符 || !读转义码点(低读, 低位) ||
+                低位 < 0xDC00u || 低位 > 0xDFFFu) {
                 return false;
             }
+            码点 = 0x10000u + ((码点 - 0xD800u) << 10) + (低位 - 0xDC00u);
+            i = 低读;
+        } else if (码点 >= 0xDC00u && 码点 <= 0xDFFFu) {
+            return false;
         }
         if (码点 == 0 || 码点 > 0x10FFFFu) return false;
         追加UTF8码点(出, 码点);
     }
     return true;
 }
+
+
 // 跳过 PostgreSQL 块注释（支持嵌套 /* /* ... */ ... */）；位指向起始 '/'，成功后停在最外层闭合之后。
 void 跳过SQL块注释(std::string_view SQL, std::size_t& 位) {
     int 深度 = 0;
@@ -628,6 +639,8 @@ bool 读U转义常量(std::string_view SQL, std::size_t& 位, std::string& 值) 
         ++位;  // 越过结束引号
         break;
     }
+    // U& 字符串可跨行续接普通字符串：先把各段原始内容合并，再整体按最终 UESCAPE 解码。
+    追加续接普通字符串(SQL, 位, 原始);
     char U转义符 = '\\';
     std::size_t 子句尾 = 位;
     if (取UESCAPE转义符(SQL, 位, U转义符, 子句尾)) 位 = 子句尾;
@@ -866,12 +879,13 @@ std::vector<迅捷搜::匹配::匹配区间> 提取SQL高亮(std::string_view �
                 ++i;  // 越过结束引号
                 break;
             }
+            // U& 字符串可跨行续接普通字符串：先把各段原始内容合并，再整体按最终 UESCAPE 解码。
+            追加续接普通字符串(SQL, i, 原始);
             char U转义符 = '\\';
             std::size_t 子句尾 = i;
             if (取UESCAPE转义符(SQL, i, U转义符, 子句尾)) i = 子句尾;
             std::string 字面量;
             if (!解码U串内容(原始, U转义符, 字面量)) 字面量 = 原始;
-            追加续接普通字符串(SQL, i, 字面量);
             收集字面量片段(字面量, 当前词, i);
             当前词.clear();
             正在累积单词 = false;
