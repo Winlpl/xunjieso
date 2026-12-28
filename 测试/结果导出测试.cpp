@@ -59,6 +59,10 @@ void 断言(bool 条件, const char* 说明) {
 
 int g_加载回调次数 = 0;
 int g_加载回调文件数 = -1;
+std::atomic<int> g_加载开始次数{0};
+std::atomic<int> g_加载开始先于完成{0};
+int g_枚举分区次数 = 0;
+std::string g_最近枚举分区;
 
 struct 同步错误记录 {
     int 次数 = 0;
@@ -77,9 +81,23 @@ void XJS_CALL 同步错误回调(void* userData, xjs_engine*, const char* path, 
     记录->文本 = errorText != nullptr ? errorText : "";
 }
 
+void XJS_CALL 加载开始计数回调(void*, xjs_engine*) {
+    ++g_加载开始次数;
+}
+
 void XJS_CALL 加载完成计数回调(void*, xjs_engine*, int fileCount) {
+    if (g_加载开始次数.load() > 0) {
+        g_加载开始先于完成.store(1);
+    }
     ++g_加载回调次数;
     g_加载回调文件数 = fileCount;
+}
+
+void XJS_CALL 枚举分区计数回调(void*, xjs_engine*, const char* 分区) {
+    ++g_枚举分区次数;
+    if (分区 != nullptr) {
+        g_最近枚举分区 = 分区;
+    }
 }
 
 int XJS_CALL 遍历计数回调(xjs_engine*, int, void* userData, void*, void*) {
@@ -603,12 +621,21 @@ int main() {
              xjs_db_GetDatabaseVersion(nullptr) == 0.0,
          "引擎状态/数据库版本");
     const char* 默认读取限制 = xjs_db_GetFileReadLimitJSON(测试引擎);
-    断言(默认读取限制 != nullptr && std::strstr(默认读取限制, "\"读取大小限制\":2") != nullptr &&
+    const char* const 默认白名单文档扩展[] = {
+        "*.doc",  "*.dot",  "*.docx", "*.docm", "*.dotx", "*.dotm", "*.xls",  "*.xlt",  "*.xlsx",
+        "*.xlsm", "*.xltx", "*.xltm", "*.ppt",  "*.pot",  "*.pptx", "*.pptm", "*.potx", "*.potm"};
+    bool 默认文档扩展齐全 = true;
+    for (const char* 扩展 : 默认白名单文档扩展) {
+        const std::string 片段 = std::string("\"通配符\":\"") + 扩展 + "\"";
+        默认文档扩展齐全 = 默认文档扩展齐全 && std::strstr(默认读取限制, 片段.c_str()) != nullptr;
+    }
+    断言(默认读取限制 != nullptr && std::strstr(默认读取限制, "\"读取大小限制\":5") != nullptr &&
              std::strstr(默认读取限制, "\"白名单\"") != nullptr &&
-             std::strstr(默认读取限制, "\"黑名单\"") != nullptr,
-         "默认读取限制 JSON");
-    断言(xjs_db_SetFileReadLimitJSON(测试引擎, "{\"读取大小限制\":5}") == TRUE &&
-             std::strstr(xjs_db_GetFileReadLimitJSON(测试引擎), "\"读取大小限制\":5") != nullptr,
+             std::strstr(默认读取限制, "\"黑名单\"") != nullptr && 默认文档扩展齐全 &&
+             std::strstr(默认读取限制, "Office 文档（抽取正文）") != nullptr,
+         "默认读取限制 JSON（5MB 上限 + 白名单含 Office 扩展名）");
+    断言(xjs_db_SetFileReadLimitJSON(测试引擎, "{\"读取大小限制\":8}") == TRUE &&
+             std::strstr(xjs_db_GetFileReadLimitJSON(测试引擎), "\"读取大小限制\":8") != nullptr,
          "读取限制部分更新");
     断言(xjs_db_SetFileReadLimitJSON(测试引擎, "{bad") == FALSE &&
              xjs_db_SetFileReadLimitJSON(nullptr, "{}") == FALSE,
@@ -1679,6 +1706,10 @@ int main() {
         xjs_engine* 载引擎 = xjs_Create();
         g_加载回调次数 = 0;
         g_加载回调文件数 = -1;
+        g_加载开始次数 = 0;
+        g_加载开始先于完成 = 0;
+        xjs_SetCallback(载引擎, XJS_EVENT_LOAD_START,
+                        reinterpret_cast<const void*>(加载开始计数回调), nullptr);
         xjs_SetCallback(载引擎, XJS_EVENT_LOAD_COMPLETE,
                         reinterpret_cast<const void*>(加载完成计数回调), nullptr);
         const int 加载码 = xjs_db_Load(载引擎, 路径文本.c_str(), FALSE);
@@ -1695,11 +1726,17 @@ int main() {
         断言(根托管号 == 1 && 文件托管号 == 2, "Save/Load 夹具托管号连续");
         断言(g_加载回调次数 == 1 && g_加载回调文件数 == 2,
              "Load 成功必须触发 LOAD_COMPLETE 且带正确文件数（GUI g_dbReady 的唯一入口）");
+        断言(g_加载开始次数.load() == 1 && g_加载开始先于完成.load() == 1,
+             "同步 Load 在执行前触发一次 LOAD_START 且先于 LOAD_COMPLETE");
 
         // 异步 Load：立即返回 OK，后台线程走完再回调；GUI 正是 async=TRUE 的调用方。
         g_加载回调次数 = 0;
         g_加载回调文件数 = -1;
+        g_加载开始次数 = 0;
+        g_加载开始先于完成 = 0;
         xjs_engine* 异步载引擎 = xjs_Create();
+        xjs_SetCallback(异步载引擎, XJS_EVENT_LOAD_START,
+                        reinterpret_cast<const void*>(加载开始计数回调), nullptr);
         xjs_SetCallback(异步载引擎, XJS_EVENT_LOAD_COMPLETE,
                         reinterpret_cast<const void*>(加载完成计数回调), nullptr);
         const int 异步码 = xjs_db_Load(异步载引擎, 路径文本.c_str(), TRUE);
@@ -1709,6 +1746,19 @@ int main() {
         断言(异步码 == XJS_LOAD_OK && g_加载回调次数 == 1 && g_加载回调文件数 == 2 &&
                  xjs_db_GetFileCount(异步载引擎) == 2,
              "异步 Load 立即返回且 LOAD_COMPLETE 带真实文件数");
+        断言(g_加载开始次数.load() == 1 && g_加载开始先于完成.load() == 1,
+             "异步 Load 在加载线程触发一次 LOAD_START 且先于 LOAD_COMPLETE");
+        // 异步入口预检失败（缺库文件，不启动加载线程）不得触发 LOAD_START
+        g_加载开始次数 = 0;
+        g_加载开始先于完成 = 0;
+        xjs_engine* 缺库引擎 = xjs_Create();
+        xjs_SetCallback(缺库引擎, XJS_EVENT_LOAD_START,
+                        reinterpret_cast<const void*>(加载开始计数回调), nullptr);
+        const auto 缺库路径 = std::filesystem::temp_directory_path() / "xjs_missing_db_no_start.db";
+        const int 缺库码 = xjs_db_Load(缺库引擎, 缺库路径.string().c_str(), TRUE);
+        断言(缺库码 == XJS_LOAD_FILE_NOT_FOUND && g_加载开始次数.load() == 0,
+             "异步 Load 入口预检失败不触发 LOAD_START");
+        xjs_Destroy(缺库引擎);
         xjs_Destroy(异步载引擎);
         xjs_Destroy(载引擎);
         xjs_Destroy(存引擎);
@@ -1759,7 +1809,21 @@ int main() {
         // 否则直接放弃加分重排。这里必须注册该字段，否则下面的 AddBoostPath/AddBoostExt
         // 断言只是在赌默认文件名顺序，并未真正验证加分。
         const bool 评分字段 = xjs_db_AddField(扫描引擎, "文件评分", nullptr) == TRUE;
+        g_枚举分区次数 = 0;
+        g_最近枚举分区.clear();
+        xjs_SetCallback(扫描引擎, XJS_EVENT_ENUM_PARTITION,
+                        reinterpret_cast<const void*>(枚举分区计数回调), nullptr);
         const bool 扫描成功 = xjs_db_ScanPath(扫描引擎, 路径JSON.c_str(), FALSE) == TRUE;
+        断言(g_枚举分区次数 >= 1 && !g_最近枚举分区.empty(),
+             "扫描：每个扫描根触发 ENUM_PARTITION 且参数非空");
+#ifdef _WIN32
+        断言(g_最近枚举分区.size() == 1 &&
+                 (g_最近枚举分区[0] >= 'A' && g_最近枚举分区[0] <= 'Z'),
+             "Windows 扫描：ENUM_PARTITION 参数为盘符字母");
+#else
+        断言(g_最近枚举分区.find("xjs_scan_fixture") != std::string::npos,
+             "POSIX 扫描：ENUM_PARTITION 参数为扫描根路径");
+#endif
         const int 扫描数 = xjs_db_GetFileCount(扫描引擎);
         const std::string 根路径 = xjs_db_GetPath(扫描引擎, 0);
         const bool 根是目录 = xjs_db_GetFileType(扫描引擎, 0) == 255;

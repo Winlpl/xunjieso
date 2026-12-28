@@ -231,6 +231,43 @@ void 搜索结果集::事件_内容片段(std::int32_t 搜索指纹, std::int32_
     }
 }
 
+std::int32_t 搜索结果集::事件_即将读取文件内容(std::int32_t 搜索指纹, std::int32_t ID,
+                                           std::string_view 文件路径, std::int64_t 文件大小) const {
+    if (!是否有效.load(std::memory_order_relaxed)) {
+        return 0;
+    }
+    if (是否需要停止搜索(搜索指纹)) {
+        return 0;  // 已换代/已完成：旧搜索不再触发
+    }
+    if (!有回调(掩码_读取前)) {
+        return 0;
+    }
+    const auto 快照 = 取回调快照();
+    if (!快照->即将读取文件内容回调) {
+        return 0;
+    }
+    const std::int32_t 动作 = 快照->即将读取文件内容回调(搜索指纹, ID, 文件路径, 文件大小);
+    return (动作 >= 0 && 动作 <= 3) ? 动作 : 0;
+}
+
+void 搜索结果集::事件_读取文件内容后(std::int32_t 搜索指纹, std::int32_t ID,
+                                   std::string_view 文件路径, int 状态,
+                                   std::int64_t 正文字节数, std::int64_t 耗时毫秒) const {
+    if (!是否有效.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (是否需要停止搜索(搜索指纹)) {
+        return;  // 已换代/已完成：旧搜索不再触发
+    }
+    if (!有回调(掩码_读取后)) {
+        return;
+    }
+    const auto 快照 = 取回调快照();
+    if (快照->读取文件内容后回调) {
+        快照->读取文件内容后回调(搜索指纹, ID, 文件路径, 状态, 正文字节数, 耗时毫秒);
+    }
+}
+
 std::int32_t 搜索结果集::事件_文件发生变化(bool 是否重置表项) {
     if (!是否有效.load(std::memory_order_relaxed)) {
         return 0;

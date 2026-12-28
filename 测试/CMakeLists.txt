@@ -454,6 +454,14 @@ add_executable(xjs_file_io_tests 文件读取与摘要测试.cpp)
 xjs_test_common(xjs_file_io_tests)
 add_test(NAME 文件读取与摘要测试 COMMAND xjs_file_io_tests)
 
+# Office 文档内容抽取（docx/xlsx/pptx + 旧版二进制 doc/xls/ppt + 引擎 FileContent 端到端）
+add_executable(xjs_doc_extract_tests 文档内容抽取测试.cpp)
+target_link_libraries(xjs_doc_extract_tests PRIVATE xjs_iface_static)
+target_compile_definitions(xjs_doc_extract_tests PRIVATE XJS_EXPORTS)
+xjs_test_common(xjs_doc_extract_tests)
+add_test(NAME 文档内容抽取测试 COMMAND xjs_doc_extract_tests)
+set_tests_properties(文档内容抽取测试 PROPERTIES TIMEOUT 60)
+
 # 排序候选边界（优化路径 1024/1025 层截断、失效父索引、自指父链与逐项比较一致性）
 add_executable(xjs_sort_candidate_boundary_tests 排序候选边界测试.cpp)
 xjs_test_common(xjs_sort_candidate_boundary_tests)

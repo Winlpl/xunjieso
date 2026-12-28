@@ -452,6 +452,10 @@ using 结果进度函数 = int (XJS_CALL *)(void *, xjs_engine *, xjs_result *, 
 using 内容片段函数 = int (XJS_CALL *)(void *, xjs_engine *, xjs_result *, int, int, const char *,
                                      int, int, int, int);
 using 结果变化函数 = int (XJS_CALL *)(void *, xjs_engine *, xjs_result *, BOOL);
+using 即将读取文件内容函数 = int (XJS_CALL *)(void *, xjs_engine *, xjs_result *, int, int,
+                                           const char *, long long);
+using 读取文件内容后函数 = void (XJS_CALL *)(void *, xjs_engine *, xjs_result *, int, int,
+                                          const char *, int, long long, long long);
 
 }  // namespace
 
@@ -469,6 +473,8 @@ static bool 是合法结果事件(int 事件) {
         case XJS_RESULT_EVENT_PARTIAL:
         case XJS_RESULT_EVENT_PROGRESS:
         case XJS_RESULT_EVENT_SNIPPET:
+        case XJS_RESULT_EVENT_BEFORE_READ_CONTENT:
+        case XJS_RESULT_EVENT_AFTER_READ_CONTENT:
             return true;
         default:
             return false;
@@ -595,6 +601,36 @@ XJS_API BOOL XJS_CALL xjs_result_SetCallback(xjs_result *result, int eventType, 
                         return 函数(const_cast<void *>(用户数据), result->引擎, result,
                                     是否重置表项 ? TRUE : FALSE);
                     };
+                }
+                return;
+            case XJS_RESULT_EVENT_BEFORE_READ_CONTENT:
+                快照.即将读取文件内容回调 = nullptr;
+                if (callback != nullptr) {
+                    快照.即将读取文件内容回调 =
+                        [result, 函数 = reinterpret_cast<即将读取文件内容函数>(
+                                     const_cast<void *>(callback)),
+                         用户数据 = userData](std::int32_t 指纹, std::int32_t ID,
+                                             std::string_view 文件路径, std::int64_t 文件大小) {
+                            const std::string 路径文本(文件路径);
+                            return 函数(const_cast<void *>(用户数据), result->引擎, result, 指纹,
+                                        ID, 路径文本.c_str(), static_cast<long long>(文件大小));
+                        };
+                }
+                return;
+            case XJS_RESULT_EVENT_AFTER_READ_CONTENT:
+                快照.读取文件内容后回调 = nullptr;
+                if (callback != nullptr) {
+                    快照.读取文件内容后回调 =
+                        [result, 函数 = reinterpret_cast<读取文件内容后函数>(
+                                     const_cast<void *>(callback)),
+                         用户数据 = userData](std::int32_t 指纹, std::int32_t ID,
+                                             std::string_view 文件路径, int 状态,
+                                             std::int64_t 正文字节数, std::int64_t 耗时毫秒) {
+                            const std::string 路径文本(文件路径);
+                            函数(const_cast<void *>(用户数据), result->引擎, result, 指纹, ID,
+                                路径文本.c_str(), 状态, static_cast<long long>(正文字节数),
+                                static_cast<long long>(耗时毫秒));
+                        };
                 }
                 return;
             // 等待/图标绘制/询问继续 属于搜索调度与图标线程；只登记裸函数指针，

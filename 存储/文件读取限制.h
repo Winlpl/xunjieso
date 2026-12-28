@@ -40,7 +40,7 @@ public:
     static constexpr std::int64_t 单次读取上限 = 209715200;
     static constexpr std::int64_t 每M字节 = 1024 * 1024;
 
-    文件读取限制();  // 旧源 :51 类_初始化：默认 2M + 内置白/黑名单
+    文件读取限制();  // 默认 5M + 内置白/黑名单
 
     文件读取限制(const 文件读取限制&) = delete;
     文件读取限制& operator=(const 文件读取限制&) = delete;

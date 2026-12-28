@@ -52,6 +52,12 @@ public:
         if (m_内容缓存ID != 文件ID) {
             m_内容缓存有效 = false;
         }
+        if (m_内容动作ID != 文件ID) {
+            m_内容动作 = 0;
+        }
+        if (m_内容谓词判定ID != 文件ID) {
+            m_内容谓词判定ID = -2;
+        }
         if (m_路径段ID != 文件ID) {
             m_路径段.clear();
             m_路径段ID = -2;
@@ -61,6 +67,29 @@ public:
     const 存储::数据库内存 &库() const noexcept { return m_库; }
     // 文件内容虚拟字段可能读大文件；SQL 扫描/排序前注入取消回调，读盘途中可放弃。
     void 置取消(std::function<bool()> 取消) { m_取消 = std::move(取消); }
+    // 即将读取文件内容回调：只有求值到 FileContent 内容条件时才调用；返回 0..3，其它值按 0。
+    // 输入：文件ID、文件完整路径（回调期间有效）、库内记录的文件大小。
+    void 置文件内容读取回调(
+        std::function<int(std::int32_t, std::string_view, std::int64_t)> 回调) {
+        m_内容读取回调 = std::move(回调);
+        m_内容动作ID = -2;
+        m_内容动作 = 0;
+        m_内容谓词判定ID = -2;
+    }
+    void 清除文件内容读取回调() {
+        m_内容读取回调 = nullptr;
+        m_内容动作ID = -2;
+        m_内容动作 = 0;
+        m_内容谓词判定ID = -2;
+    }
+    // 读取文件内容完成回调（与 BEFORE 同覆盖面）：仅当本行 FileContent 作为内容条件
+    // 求值并真正发起读取后回调一次；参数：文件ID、完整路径、内容读取状态、正文字节数、耗时毫秒。
+    using 内容读取结果回调类型 =
+        std::function<void(std::int32_t, std::string_view, int, std::int64_t, std::int64_t)>;
+    void 置文件内容读取结果回调(内容读取结果回调类型 回调) {
+        m_内容读取结果回调 = std::move(回调);
+    }
+    void 清除文件内容读取结果回调() { m_内容读取结果回调 = nullptr; }
     // 线程级行对象跨 SQL 查询复用：同步线程可能原地改名/改父/改属性，查询入口必须
     // 清掉跨查询缓存，否则同一行 ID 会读到上一查询缓存的旧路径/旧正文/旧预筛结论。
     // 只清状态，不释放缓冲容量，不增加常驻内存。
@@ -96,6 +125,9 @@ public:
         m_内容缓存ID = -2;
         m_内容缓存有效 = false;
         m_文件内容.clear();
+        m_内容动作ID = -2;
+        m_内容动作 = 0;
+        m_内容谓词判定ID = -2;
         m_属性文本ID = -2;
         m_属性文本值 = -1;
         m_属性文本.clear();
@@ -107,6 +139,7 @@ public:
     double 取浮点(列类型 列) const override;
     bool 是空值(列类型 列) const override;
     std::int64_t 取时间秒(列类型 列) const override;
+    int 文件内容读取动作() const override;
     // 库内原始 1601 起 UTC 秒（旧源 rg_QiuZhi_QuShuZiLieZhi(8/9/10) 口径）：
     // SUM/AVG/GROUP BY 键/DISTINCT 键/子查询值 全按原始值；比较端仍用 取时间秒(1970)。
     std::int64_t 取时间原始秒(列类型 列) const;
@@ -168,6 +201,13 @@ private:
     mutable std::string m_文件内容;
     mutable std::int32_t m_内容缓存ID = -2;
     mutable bool m_内容缓存有效 = false;
+    std::function<int(std::int32_t, std::string_view, std::int64_t)> m_内容读取回调;
+    mutable std::int32_t m_内容动作ID = -2;
+    mutable int m_内容动作 = 0;
+    // 仅当 FileContent 按“内容条件”求值过（文件内容读取动作 被调用）才允许触发读取后回调；
+    // 纯 SELECT FileContent 投影不触发，与 BEFORE_READ_CONTENT 的覆盖面保持一致。
+    mutable std::int32_t m_内容谓词判定ID = -2;
+    内容读取结果回调类型 m_内容读取结果回调;
 
     // AnyParent：自身名 + 父链名（顺序同旧源 数据库_取路径数组，由近到远）。
     mutable std::vector<std::string_view> m_路径段;

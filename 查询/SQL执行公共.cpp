@@ -5,6 +5,8 @@
 #include "../存储/数据库内存.h"
 #include "../存储/名字池.h"
 #include "../存储/文件读取限制.h"
+#include "../存储/文件内容读取.h"
+#include "../存储/文档抽取/文档文本提取.h"
 #include "../存储/别名表.h"
 #include "../SQL/常量数值.h"
 #include "../筛选器/文件筛选器.h"
@@ -45,24 +47,78 @@ SQL::数据库行取值 &取SQL线程行(const SQL执行环境 &环境) {
         const 存储::别名表 *别名 = nullptr;
         const 筛选器::文件筛选器 *筛选器 = nullptr;
         const 存储::自定义字段集 *自定义字段 = nullptr;
+        const 结果::搜索结果集 *回调结果 = nullptr;
+        std::int32_t 搜索指纹 = 0;
         std::unique_ptr<SQL::数据库行取值> 行;
     };
     thread_local 线程缓存 缓存;
     if (缓存.库 != 环境.库 || 缓存.池 != 环境.名字池 || 缓存.限制 != 环境.读取限制 ||
         缓存.别名 != 环境.别名表 || 缓存.筛选器 != 环境.筛选器 ||
-        缓存.自定义字段 != 环境.自定义字段 || !缓存.行) {
+        缓存.自定义字段 != 环境.自定义字段 || 缓存.回调结果 != 环境.内容读取回调结果 ||
+        缓存.搜索指纹 != 环境.搜索指纹 || !缓存.行) {
         缓存.库 = 环境.库;
         缓存.池 = 环境.名字池;
         缓存.限制 = 环境.读取限制;
         缓存.别名 = 环境.别名表;
         缓存.筛选器 = 环境.筛选器;
         缓存.自定义字段 = 环境.自定义字段;
+        缓存.回调结果 = 环境.内容读取回调结果;
+        缓存.搜索指纹 = 环境.搜索指纹;
         缓存.行 = std::make_unique<SQL::数据库行取值>(*环境.库, *环境.名字池, 环境.读取限制,
                                                      环境.别名表, 环境.子链, 环境.筛选器,
                                                      环境.自定义字段);
+        装配行内容读取回调(*缓存.行, 环境);
     }
     缓存.行->置取消([&环境]() { return 环境已放弃(环境); });
     return *缓存.行;
+}
+
+int 触发即将读取文件内容回调(const 结果::搜索结果集 *结果对象, std::int32_t 搜索指纹,
+                         std::int32_t ID, std::string_view 完整路径, std::int64_t 文件大小) {
+    if (结果对象 == nullptr || !结果对象->有即将读取文件内容回调()) {
+        return 0;
+    }
+    return 结果对象->事件_即将读取文件内容(搜索指纹, ID, 完整路径, 文件大小);
+}
+
+std::function<int(std::int32_t, std::string_view, std::int64_t)> 构造文件内容读取回调(
+    const SQL执行环境 &环境) {
+    const 结果::搜索结果集 *结果对象 = 环境.内容读取回调结果;
+    if (结果对象 == nullptr || !结果对象->有即将读取文件内容回调()) {
+        return {};
+    }
+    const std::int32_t 指纹 = 环境.搜索指纹;
+    return [结果对象, 指纹](std::int32_t ID, std::string_view 完整路径, std::int64_t 文件大小) {
+        return 结果对象->事件_即将读取文件内容(指纹, ID, 完整路径, 文件大小);
+    };
+}
+
+std::function<void(std::int32_t, std::string_view, int, std::int64_t, std::int64_t)>
+构造文件内容读取结果回调(const SQL执行环境 &环境) {
+    const 结果::搜索结果集 *结果对象 = 环境.内容读取回调结果;
+    if (结果对象 == nullptr || !结果对象->有读取文件内容后回调()) {
+        return {};
+    }
+    const std::int32_t 指纹 = 环境.搜索指纹;
+    return [结果对象, 指纹](std::int32_t ID, std::string_view 完整路径, int 状态,
+                           std::int64_t 正文字节数, std::int64_t 耗时毫秒) {
+        结果对象->事件_读取文件内容后(指纹, ID, 完整路径, 状态, 正文字节数, 耗时毫秒);
+    };
+}
+
+void 装配行内容读取回调(SQL::数据库行取值 &行, const SQL执行环境 &环境) {
+    auto 回调 = 构造文件内容读取回调(环境);
+    if (回调) {
+        行.置文件内容读取回调(std::move(回调));
+    } else {
+        行.清除文件内容读取回调();
+    }
+    auto 结果回调 = 构造文件内容读取结果回调(环境);
+    if (结果回调) {
+        行.置文件内容读取结果回调(std::move(结果回调));
+    } else {
+        行.清除文件内容读取结果回调();
+    }
 }
 
 // SELECT DISTINCT 的投影键：按输出的真实值构造，不能用 ID（不同 ID 可能投影相同）。
@@ -279,8 +335,24 @@ std::string 内容MD5(const SQL执行环境 &环境, const 并行搜索参数 &�
     if (!索引::取文件完整路径(*环境.库, *环境.名字池, ID, 完整路径)) {
         return {};
     }
-    std::string 摘要;
     const auto 取消 = [&]() { return 执行已放弃(环境, 参数); };
+    // Office 文档的 FileContent 是抽取后的正文（不是磁盘原始字节）：MD5(FileContent)
+    // 的 SELECT/GROUP BY/ORDER BY 与 WHERE 谓词、Lua f.md5 必须同口径，统一走取文件内容。
+    if (环境.读取限制 != nullptr) {
+        const std::int32_t 文件名索引 = 环境.库->取文件名索引(ID);
+        if (文件名索引 >= 0 && 环境.名字池->是否有效(static_cast<std::size_t>(文件名索引))) {
+            const std::string_view 文件名 = 环境.名字池->取文本(static_cast<std::size_t>(文件名索引));
+            if (存储::是文档文件名(文件名)) {
+                std::string 内容;
+                if (!存储::取文件内容(*环境.库, *环境.名字池, *环境.读取限制, ID, 内容, 取消)) {
+                    return {};
+                }
+                if (成功 != nullptr) *成功 = true;
+                return 工具::计算MD5大写(内容);
+            }
+        }
+    }
+    std::string 摘要;
     if (!平台::计算文件MD5(完整路径, 摘要, 取消)) {
         return {};
     }

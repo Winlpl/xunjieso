@@ -270,6 +270,9 @@ struct 行取值 {
     virtual void 遍历文本(列类型 列, const std::function<void(std::string_view)> &回调) const {
         回调(取文本(列));
     }
+    // 即将读取文件内容回调决议（0=默认; 1=禁止读取不命中; 2=跳过黑白名单; 3=无条件命中）。
+    // 只在求值引用 FileContent 的内容条件前调用；普通行取值默认无回调返回 0。
+    virtual int 文件内容读取动作() const { return 0; }
 };
 
 // 编译：libpg_query 的 JSON AST → 谓词树。

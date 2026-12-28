@@ -2,6 +2,7 @@
 // 旧源：数据库:7066-7137 `数据库_取文件内容视图`（逐条照搬判定顺序与注释口径）。
 #include "文件内容读取.h"
 
+#include "文档抽取/文档文本提取.h"
 #include "../索引/路径拼接.h"
 #include "../平台/平台.h"
 
@@ -9,17 +10,21 @@ namespace 迅捷搜::存储 {
 
 bool 取文件内容(const 数据库内存& 库, const 名字池& 名字, const 文件读取限制& 限制,
               std::int32_t ID, std::string& 内容,
-              const std::function<bool()>& 取消) {
+              const std::function<bool()>& 取消, bool 跳过黑白名单, 内容读取状态* 状态) {
+    const auto 结束 = [状态](bool 成功, 内容读取状态 结果) {
+        if (状态 != nullptr) *状态 = 结果;
+        return 成功;
+    };
     内容.clear();
     if (取消 && 取消()) {
-        return false;
+        return 结束(false, 内容读取状态::取消);
     }
     if (库.是否目录(ID)) {
-        return false;  // 旧源 :7085 目录没有正文
+        return 结束(false, 内容读取状态::不支持);  // 旧源 :7085 目录没有正文
     }
     const std::int32_t 文件名索引 = 库.取文件名索引(ID);
     if (文件名索引 < 0 || !名字.是否有效(static_cast<std::size_t>(文件名索引))) {
-        return false;
+        return 结束(false, 内容读取状态::打开失败);
     }
     const std::string_view 文件名 = 名字.取文本(static_cast<std::size_t>(文件名索引));
 
@@ -28,36 +33,53 @@ bool 取文件内容(const 数据库内存& 库, const 名字池& 名字, const 
     // 旧源 :7091 完整路径（父链上溯拼接；本例里失败即无法读盘）
     std::string 完整路径;
     if (!索引::取完整路径(库, 名字, ID, 完整路径)) {
-        return false;
+        return 结束(false, 内容读取状态::打开失败);
     }
 
     // 旧源 :7094-7105 库里记录的大小先挡一道，省一次不划算的路径拼接/名单遍历
     const std::int64_t 库里大小 = 库.取文件大小(ID);
     if (库里大小 > 限制字节) {
-        return false;
+        return 结束(false, 内容读取状态::超过大小);
     }
-    if (库里大小 > 0 &&
+    if (!跳过黑白名单 && 库里大小 > 0 &&
         限制.文件是否可读取(文件名, 完整路径, 库里大小) == false) {
-        return false;
+        return 结束(false, 内容读取状态::规则跳过);
     }
 
     // 旧源 :7108-7121 打开文件，按盘上真实大小再判一次
     std::size_t 实际字节 = 0;
     if (!平台::取文件大小(完整路径, 实际字节)) {
-        return false;  // 打不开 / 目录 / 无权限
+        return 结束(false, 内容读取状态::打开失败);  // 打不开 / 目录 / 无权限
     }
     if (实际字节 > static_cast<std::size_t>(限制字节)) {
-        return false;
+        return 结束(false, 内容读取状态::超过大小);
     }
     const std::int64_t 实际大小 = static_cast<std::int64_t>(实际字节);
     // 旧源 :7122-7127 白名单条目自带的 限制大小 只有按盘上真实大小判才准；
     // 快照与实际一致时不重跑匹配（名单各几十条）
-    if ((库里大小 <= 0 || 库里大小 != 实际大小) &&
+    if (!跳过黑白名单 && (库里大小 <= 0 || 库里大小 != 实际大小) &&
         限制.文件是否可读取(文件名, 完整路径, 实际大小) == false) {
-        return false;
+        return 结束(false, 内容读取状态::规则跳过);
     }
 
-    return 平台::读取文件内容(完整路径, static_cast<std::size_t>(限制字节), 内容, 取消);
+    if (!平台::读取文件内容(完整路径, static_cast<std::size_t>(限制字节), 内容, 取消)) {
+        return 结束(false, (取消 && 取消()) ? 内容读取状态::取消 : 内容读取状态::读取失败);
+    }
+    // Office 文档按字节读取后抽成可检索的 UTF-8 正文；识别失败（加密/损坏/不受支持）按不可读处理，
+    // 不回退原始二进制，避免把 ZIP 结构/流名当成内容误命中。
+    if (是文档文件名(文件名)) {
+        std::string 文本;
+        if (!抽取文档文本(文件名, 内容, 文本, 文档正文上限, 取消)) {
+            内容.clear();
+            return 结束(false, (取消 && 取消()) ? 内容读取状态::取消 : 内容读取状态::文档抽取失败);
+        }
+        if (取消 && 取消()) {
+            内容.clear();
+            return 结束(false, 内容读取状态::取消);
+        }
+        内容.swap(文本);
+    }
+    return 结束(true, 内容读取状态::成功);
 }
 
 }  // namespace 迅捷搜::存储

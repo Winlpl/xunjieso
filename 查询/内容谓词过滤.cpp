@@ -2,12 +2,16 @@
 // 旧源：src/文件搜索:2306-2360 `内容谓词过滤一段` + :2362-2416 `内容谓词过滤`。
 #include "内容谓词过滤.h"
 
+#include "SQL执行公共.h"
 #include "内容片段.h"
+#include "../索引/路径拼接.h"
+#include "../存储/文件内容读取.h"
 
 #include <oneapi/tbb/task_arena.h>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <limits>
 
 namespace 迅捷搜::查询 {
@@ -34,10 +38,44 @@ bool 内容谓词过滤一段(const 存储::数据库内存 &库, const 存储::
         if (ID < 0) {
             return;
         }
+        const bool 有前回调 =
+            结果对象 != nullptr && 结果对象->有即将读取文件内容回调();
+        const bool 有后回调 =
+            结果对象 != nullptr && 结果对象->有读取文件内容后回调();
+        std::string 完整路径;
+        if (有前回调 || 有后回调) {
+            (void)索引::取完整路径(库, 名字池, ID, 完整路径);
+        }
+        int 读取动作 = 0;
+        if (有前回调) {
+            读取动作 = 触发即将读取文件内容回调(
+                结果对象, 搜索指纹, ID, 完整路径, 库.取文件大小(ID));
+        }
+        if (读取动作 == 3) {
+            槽数组[序 - 段首] = ID;  // 无条件命中：不读盘、不出片段
+            return;
+        }
+        if (读取动作 == 1) {
+            return;  // 禁止读取搜索：判不命中
+        }
         // 正文缓冲按线程复用：读盘本身每行一份内容，clear 只清长度不释放容量
         thread_local std::string 内容;
         const auto 取消 = [&]() { return 查询参数.任务是否被放弃(); };
-        if (!存储::取文件内容(库, 名字池, 读取限制, ID, 内容, 取消)) {
+        const auto 开始 =
+            有后回调 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        存储::内容读取状态 状态 = 存储::内容读取状态::成功;
+        const bool 读取成功 = 存储::取文件内容(
+            库, 名字池, 读取限制, ID, 内容, 取消, 读取动作 == 2, &状态);
+        if (有后回调) {
+            const auto 耗时 = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - 开始)
+                                   .count();
+            结果对象->事件_读取文件内容后(
+                搜索指纹, ID, 完整路径, static_cast<int>(状态),
+                读取成功 ? static_cast<std::int64_t>(内容.size()) : 0,
+                static_cast<std::int64_t>(耗时));
+        }
+        if (!读取成功) {
             return;  // 视图为空/读盘途中被取消 → 判未命中
         }
 

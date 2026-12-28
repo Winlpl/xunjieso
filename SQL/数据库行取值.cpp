@@ -13,6 +13,8 @@
 #include "../存储/别名表.h"
 #include "../存储/自定义字段.h"
 
+#include <chrono>
+
 namespace 迅捷搜::SQL {
 
 namespace {
@@ -806,7 +808,31 @@ std::string_view 数据库行取值::取文本(列类型 列) const {
             }
             if (!m_内容缓存有效 || m_内容缓存ID != m_ID) {
                 m_文件内容.clear();
-                存储::取文件内容(m_库, m_名字池, *m_读取限制, m_ID, m_文件内容, m_取消);
+                const int 动作 = (m_内容动作ID == m_ID) ? m_内容动作 : 0;
+                if (动作 == 1 || 动作 == 3) {
+                    // 禁止读取/无条件命中都不读盘；强制命中由谓词求值层在叶子短路，这里清空供投影使用。
+                } else {
+                    const bool 触发结果回调 =
+                        m_内容读取结果回调 && m_内容谓词判定ID == m_ID;
+                    std::string 读取路径;
+                    std::chrono::steady_clock::time_point 开始;
+                    if (触发结果回调) {
+                        读取路径.assign(文件路径());
+                        开始 = std::chrono::steady_clock::now();
+                    }
+                    存储::内容读取状态 状态 = 存储::内容读取状态::成功;
+                    const bool 读取成功 = 存储::取文件内容(
+                        m_库, m_名字池, *m_读取限制, m_ID, m_文件内容, m_取消, 动作 == 2, &状态);
+                    if (触发结果回调) {
+                        const auto 耗时 = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                               std::chrono::steady_clock::now() - 开始)
+                                               .count();
+                        m_内容读取结果回调(
+                            m_ID, 读取路径, static_cast<int>(状态),
+                            读取成功 ? static_cast<std::int64_t>(m_文件内容.size()) : 0,
+                            static_cast<std::int64_t>(耗时));
+                    }
+                }
                 m_内容缓存ID = m_ID;
                 m_内容缓存有效 = true;
             }
@@ -852,6 +878,26 @@ std::string_view 数据库行取值::取文本(列类型 列) const {
         default:
             return {};
     }
+}
+
+int 数据库行取值::文件内容读取动作() const {
+    // 标记本行确实走了“内容条件”求值路径；没有前回调时也要标记，供 AFTER_READ_CONTENT 使用。
+    m_内容谓词判定ID = m_ID;
+    if (!m_内容读取回调) {
+        return 0;
+    }
+    if (m_内容动作ID == m_ID) {
+        return m_内容动作;
+    }
+    const std::string &完整路径 = 文件路径();
+    const std::int64_t 大小 = m_库.取文件大小(m_ID);
+    int 动作 = m_内容读取回调(m_ID, 完整路径, 大小);
+    if (动作 < 0 || 动作 > 3) {
+        动作 = 0;
+    }
+    m_内容动作ID = m_ID;
+    m_内容动作 = 动作;
+    return 动作;
 }
 
 }  // namespace 迅捷搜::SQL

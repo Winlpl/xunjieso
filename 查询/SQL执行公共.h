@@ -34,6 +34,18 @@ bool 执行集合查询(并行搜索参数 &参数, const SQL执行环境 &环�
 
 SQL::数据库行取值 &取SQL线程行(const SQL执行环境 &环境);
 
+// 即将读取文件内容回调接线：结果为真时返回 0..3（0=默认;1=禁止;2=跳过黑白名单;3=无条件命中）。
+int 触发即将读取文件内容回调(const 结果::搜索结果集 *结果对象, std::int32_t 搜索指纹,
+                         std::int32_t ID, std::string_view 完整路径, std::int64_t 文件大小);
+// 从 SQL 环境构造行取值回调（未注册回调时返回空函数，零开销）。
+std::function<int(std::int32_t, std::string_view, std::int64_t)> 构造文件内容读取回调(
+    const SQL执行环境 &环境);
+// 读取文件内容完成回调接线：仅当环境带结果对象且注册了 AFTER_READ_CONTENT 时返回非空函数。
+std::function<void(std::int32_t, std::string_view, int, std::int64_t, std::int64_t)>
+构造文件内容读取结果回调(const SQL执行环境 &环境);
+// 给独立构造的数据库行取值装配回调；环境未带结果对象/未注册时清除。
+void 装配行内容读取回调(SQL::数据库行取值 &行, const SQL执行环境 &环境);
+
 // SELECT DISTINCT / 集合操作的投影键：按目标函数、参数和 CASE 分支计算真实输出值。
 // 目标为星号或没有目标列时返回按 ID 的兼容键；单表 alltable 的 * 含唯一 ID/Path，
 // JOIN 已被解析期拒绝，故 DISTINCT * 按 ID 与全列键在可达 SQL 面上等价。

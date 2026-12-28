@@ -59,6 +59,14 @@ using 迅捷搜::引擎::修复未解析别名;
 // 旧源 xunjieso.h:168-170 的加载事件签名；回调由宿主在 Load 前注册。
 using 加载完成回调 = void(XJS_CALL*)(void*, xjs_engine*, int);
 using 加载失败回调 = void(XJS_CALL*)(void*, xjs_engine*, int, int, const char*);
+using 加载开始回调 = void(XJS_CALL*)(void*, xjs_engine*);
+
+// LOAD_START：同步加载在调用线程、执行加载前触发；异步加载在加载线程、执行加载前触发。
+void 触发加载开始(xjs_engine* 引擎) {
+    const auto 回调 = reinterpret_cast<加载开始回调>(const_cast<void*>(引擎->回调函数[XJS_EVENT_LOAD_START]));
+    if (回调 == nullptr) return;
+    回调(引擎->回调用户数据[XJS_EVENT_LOAD_START], 引擎);
+}
 
 // 旧源 xunjieso.h:126-127：LOAD_COMPLETE 是宿主把 g_dbReady 置位的唯一入口；
 // 同步加载在调用线程触发，必须先解写锁再回调，宿主回调里会取文件数/建结果对象。
@@ -556,6 +564,7 @@ XJS_API int XJS_CALL xjs_db_Load(xjs_engine* engine, const char* path, BOOL asyn
     std::string 加载路径 = 合并运行目录(path);
     if (!async) {
         try {
+            触发加载开始(engine);
             const int 结果 = 执行加载(engine, 加载路径.c_str(), false);
             return 结果;
         } catch (const std::exception&) {
@@ -602,6 +611,7 @@ XJS_API int XJS_CALL xjs_db_Load(xjs_engine* engine, const char* path, BOOL asyn
             engine->加载线程 = std::thread([engine, 路径文本 = std::move(路径文本)]() mutable {
                 迅捷搜::工具::线程类型::作用域 线程类型_守卫(XJS_THREAD_LOAD);
                 try {
+                    触发加载开始(engine);
                     执行加载(engine, 路径文本.c_str(), true);
                 } catch (...) {
                     // 后台线程不能让异常逃逸；状态由 执行加载 的守卫/末尾收口。

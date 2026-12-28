@@ -49,7 +49,7 @@ void 文件黑白名单::置通配符(std::string_view 值) {
 
 文件读取限制::文件读取限制() {
     m_限制读取大小.store(0, std::memory_order_relaxed);
-    置文件读取大小限制(2);  // 旧源 :55 默认 2M
+    置文件读取大小限制(5);  // 默认 5M
 
     // ===== 旧源 :56-64 白名单：默认只放开「当纯文本读才有意义」的类别（名单为空=全部放行）=====
     批量添加白名单(
@@ -78,6 +78,10 @@ void 文件黑白名单::置通配符(std::string_view 值) {
         "*.srt;*.ass;*.ssa;*.vtt;*.sub;*.idx;*.lrc;*.m3u;*.m3u8;*.pls;*.cue;*.ics;*.vcf;*.eml;*.mht;*.mhtml",
         "字幕/播放列表/邮件");
     批量添加白名单("*.tex;*.sty;*.cls;*.bib;*.dtx;*.ly;*.gpx;*.kml;*.gcode", "排版/地图/打印");
+    批量添加白名单(
+        "*.doc;*.dot;*.docx;*.docm;*.dotx;*.dotm;*.xls;*.xlt;*.xlsx;*.xlsm;*.xltx;*.xltm;"
+        "*.ppt;*.pot;*.pptx;*.pptm;*.potx;*.potm",
+        "Office 文档（抽取正文）");
 
     // ===== 旧源 :65-73 黑名单：只用来整树屏蔽目录；命中即拒，优先级高于白名单 =====
     // 默认名单按编译平台选：Windows 的盘符/系统目录规则在 macOS/Linux 上既匹配不到，

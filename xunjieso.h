@@ -87,7 +87,9 @@
         Fattr       TEXT,     -- 文件属性字母串, 按固定顺序 A S H R D I O T P C E V N U L G 拼接(有什么写什么, 无任何属性时为空串), 如隐藏+存档 = 'AH'; 别名: 文件属性  [需开启: 文件属性]
         Alias       TEXT,     -- 用户设置的别名(xjs_db_SetAlias), 未设置为空串; 别名: 别名  [需开启: 别名]
         FileContent TEXT,     -- 文件内容, 虚拟列: 只在 WHERE/SELECT 真用到时才打开文件读一遍(不走索引, 放条件的最后),
-                              --   读不读得到由 xjs_db_SetFileReadLimitJSON 的黑白名单与大小限制决定, 被拦时为空内容; 别名: 文件内容
+                              --   读不读得到由 xjs_db_SetFileReadLimitJSON 的黑白名单与大小限制决定, 被拦时为空内容;
+                              --   Office 文档(doc/docx/xls/xlsx/ppt/pptx 等)自动抽取正文文本(UTF-8), 加密/损坏按不可读处理;
+                              --   别名: 文件内容
     );
 */
 
@@ -167,9 +169,9 @@ typedef struct xjs_result xjs_result;
    - 其余线程:       USN 读数线程 / 目录变更监听线程 / 盘变化监视线程 / 重扫对账线程 / 延迟同步线程 / 结果删除线程 / 图标线程等, 见逐项注释
    每个事件是单线程触发还是可能来自多条物理线程, 见下方逐项注释. */
 enum xjs_event_type {
-    XJS_EVENT_LOAD_START       = 1,  /* 正在加载数据库 (当前版本无触发点, 保留枚举值) */
+    XJS_EVENT_LOAD_START       = 1,  /* 正在加载数据库 (单线程: 同步加载=调用线程; 异步加载=加载线程; 入口参数/状态预检失败不启动加载时不触发) */
     XJS_EVENT_LOAD_COMPLETE    = 2,  /* 数据库加载完成 (单线程: 同步加载=调用线程; 异步加载=加载线程, 加载失败也触发且 fileCount=0) */
-    XJS_EVENT_ENUM_PARTITION   = 3,  /* 正在枚举某分区 (单线程: 异步扫描=扫描线程; 同步扫描=调用线程; 仅 Windows) */
+    XJS_EVENT_ENUM_PARTITION   = 3,  /* 正在枚举某扫描根 (单线程: 异步扫描=扫描线程; 同步扫描=调用线程; 参数为扫描根文本(UTF-8, 仅回调期间有效): Windows 传盘符字母如 "C", POSIX 传根路径如 "/" 或 "/media/...") */
     XJS_EVENT_ENUM_PROGRESS    = 4,  /* 枚举进度 (单线程: 枚举进度线程, 独立于扫描线程的临时线程, 约每50毫秒; 同步/异步扫描相同) */
     XJS_EVENT_ENUM_COMPLETE    = 5,  /* 所有盘符枚举完成 (单线程: 异步扫描=扫描线程; 同步扫描=调用线程) */
     XJS_EVENT_ENUM_TERMINATED  = 6,  /* 遍历已终止 (单线程: 异步扫描=扫描线程; 同步扫描=调用线程; 原因: 见 xjs_enum_terminate_reason) */
@@ -261,11 +263,59 @@ enum xjs_result_event_type {
                                        参数: 搜索指纹, 文件ID, 片段UTF8指针, 片段字节长度, 关键词字节偏移(相对片段起点), 关键词字节长度, 行号(1基)
                                        覆盖 ~/~* 与 LIKE/ILIKE/等于 及 LOWER/UPPER 折叠比较; 片段总长<=片段上限(默认 XJS_SNIPPET_LIMIT_DEFAULT, 见 xjs_result_SetSnippetLimit)且关键词完整落在其中
                                        未注册本回调时引擎完全不计算片段; 注册即开启, 与SQL是否带ORDER BY/LIMIT无关 */
-    XJS_RESULT_EVENT_PROGRESS = 16  /* 执行进度; 可能多线程触发: 搜索线程(搜索线程本体 + 搜索线程池并行工作线程)触发: 只报进度, 不追加结果.
+    XJS_RESULT_EVENT_PROGRESS = 16, /* 执行进度; 可能多线程触发: 搜索线程(搜索线程本体 + 搜索线程池并行工作线程)触发: 只报进度, 不追加结果.
                                        参数: 搜索指纹, 已扫描数, 候选总数, 标志位(见 xjs_result_progress_flag)
                                        用于 GROUP BY MD5(FileContent) / ORDER BY MD5(FileContent) / SELECT MD5(FileContent) 等
                                         需要读取文件正文、但不会触发 PARTIAL 的慢查询; 计数按阶段重新起算(扫描/排序/输出),
                                        宿主只刷新当前阶段进度, 不得据此改结果行数或清结果快照 */
+    XJS_RESULT_EVENT_BEFORE_READ_CONTENT = 17 /* 即将读取文件内容; 可能多线程触发: 搜索线程(搜索线程本体 + 搜索线程池并行工作线程, 不区分 TBB).
+                                       触发方式: 先调用 xjs_result_SetCallback(result, XJS_RESULT_EVENT_BEFORE_READ_CONTENT, callback, userData) 注册;
+                                       仅当本次搜索为判定内容条件而准备读取该文件的 FileContent 正文时触发(通配符/正则“内容包含”过滤、
+                                       SQL WHERE 中把 FileContent 用作条件等), 不是每个候选都会触发;
+                                       未注册本回调时引擎完全不调用、无额外开销; 纯 SELECT FileContent/MD5(FileContent) 取值、
+                                       排序/分组取值、Lua 脚本读取正文和单文件增量复评估(同步线程写锁内)不走本回调.
+                                       参数: 搜索指纹, 文件ID, 文件完整路径(UTF-8, 仅回调期间有效), 文件大小(字节, 库内记录值; 未知为 0)
+                                       返回: 见 xjs_before_read_content_action (0=保持默认; 1=禁止读取搜索(不命中);
+                                             2=跳过黑白名单限制参与搜索; 3=无条件命中(引擎不需要读文件了)); 其它值按 0 处理
+                                       searchFingerprint 不等当前指纹/对象失效时不触发; 触发时持引擎读锁且不持搜索结果写锁,
+                                       userData 需自行同步; 回调内禁止写库/申请写锁/长时间阻塞 */,
+    XJS_RESULT_EVENT_AFTER_READ_CONTENT = 18 /* 读取文件内容完成; 可能多线程触发: 搜索线程(搜索线程本体 + 搜索线程池并行工作线程, 不区分 TBB).
+                                       触发方式: 先调用 xjs_result_SetCallback(result, XJS_RESULT_EVENT_AFTER_READ_CONTENT, callback, userData) 注册;
+                                       仅在与 BEFORE_READ_CONTENT 相同的“内容条件判定”路径中真正发起读取文件正文后触发一次
+                                       (读取成功或失败都触发), 不是每个候选都会触发; BEFORE_READ_CONTENT 返回 1/3 未读盘时不触发;
+                                       未注册本回调时引擎不记录耗时、不触发、无额外开销;
+                                       纯 SELECT FileContent/MD5(FileContent) 取值、排序/分组取值、Lua 脚本读取正文和单文件增量复评估不走本回调.
+                                       参数: 搜索指纹, 文件ID, 文件完整路径(UTF-8, 仅回调期间有效), 读取结果状态(xjs_content_read_status),
+                                             抽出的正文或读取到的字节数(失败/跳过为 0), 读取耗时毫秒(>=0)
+                                       返回: 无
+                                       searchFingerprint 不等当前指纹/对象失效时不触发; 触发时持引擎读锁且不持搜索结果写锁,
+                                       userData 需自行同步; 回调内禁止写库/申请写锁/长时间阻塞 */
+};
+
+/* XJS_RESULT_EVENT_BEFORE_READ_CONTENT 回调的返回值
+   0=保持默认: 按当前读取大小限制与黑白名单正常读盘并匹配;
+   1=禁止读取搜索(不命中): 不读盘, 该文件本次 FileContent 内容条件直接判不命中(SQL 的 NOT/OR 等逻辑照常组合;
+      若该行仍因其它条件命中并投影 FileContent, 则该行正文为空);
+   2=跳过黑白名单限制参与搜索: 跳过白名单/黑名单规则(仍受单文件读取大小限制与单次硬上限约束), 读盘后正常匹配;
+   3=无条件命中(引擎不需要读文件了): 不读盘, 该文件本次 FileContent 内容条件直接判命中(其它非内容条件仍照常求值;
+      不产生内容片段; 若同一查询还有 SELECT FileContent 投影则该行正文为空). */
+enum xjs_before_read_content_action {
+    XJS_BEFORE_READ_CONTENT_DEFAULT      = 0, /* 保持默认 */
+    XJS_BEFORE_READ_CONTENT_FORBID       = 1, /* 禁止读取搜索(不命中) */
+    XJS_BEFORE_READ_CONTENT_BYPASS_LIMIT = 2, /* 跳过黑白名单限制参与搜索 */
+    XJS_BEFORE_READ_CONTENT_FORCE_MATCH  = 3  /* 无条件命中(引擎不需要读文件了) */
+};
+
+/* XJS_RESULT_EVENT_AFTER_READ_CONTENT 回调的读取结果状态 */
+enum xjs_content_read_status {
+    XJS_CONTENT_READ_OK              = 0, /* 读取成功(普通文件为原样字节; Office 文档为抽取后的 UTF-8 正文) */
+    XJS_CONTENT_READ_RULE_SKIPPED    = 1, /* 被文件读取黑白名单/规则拒绝 */
+    XJS_CONTENT_READ_TOO_LARGE       = 2, /* 超过单文件读取大小限制 */
+    XJS_CONTENT_READ_OPEN_FAILED     = 3, /* 路径/文件信息无效或打开失败(不存在/无权限等) */
+    XJS_CONTENT_READ_FAILED          = 4, /* 读取文件阶段失败 */
+    XJS_CONTENT_READ_EXTRACT_FAILED  = 5, /* Office 文档正文抽取失败(加密/损坏/不支持等) */
+    XJS_CONTENT_READ_CANCELED        = 6, /* 搜索被取消/放弃 */
+    XJS_CONTENT_READ_UNSUPPORTED     = 7  /* 不支持读取的文件(如目录) */
 };
 
 /* 引擎物理线程类型 (xjs_GetCurrentThreadType 的返回值)
@@ -568,7 +618,8 @@ XJS_API BOOL XJS_CALL xjs_SetCallback(
     const void* callback, /*
                             XJS_EVENT_LOAD_START (1):
                                 typedef void (*LoadStartCallback)(void* userData, xjs_engine* engine);
-                                // 触发线程: 当前版本无触发点(保留枚举值)
+                                // 触发线程(单线程): 同步加载=调用线程(进入执行阶段前); 异步加载=加载线程(线程启动后、读取正文前)
+                                // 入口预检失败(参数无效/正忙/异步缺库文件/线程创建失败)不启动加载时不触发; 触发时未持引擎写锁
                             XJS_EVENT_LOAD_COMPLETE (2):
                                 typedef void (*LoadCompleteCallback)(void* userData, xjs_engine* engine, int fileCount);
                                 // 触发线程(单线程): 同步加载=调用线程; 异步加载=加载线程(异步失败也触发, fileCount=0)
@@ -579,8 +630,9 @@ XJS_API BOOL XJS_CALL xjs_SetCallback(
                                 // loadState: xjs_load_state 正数(1..8); errorCode: xjs_error_code; errorText 仅在回调期间有效
                                 // 注册本事件后, 宿主可区分"空库加载成功"与"加载失败"; 未注册时行为与旧版一致
                             XJS_EVENT_ENUM_PARTITION (3):
-                                typedef void (*EnumPartitionCallback)(void* userData, xjs_engine* engine, const char* driveLetter);
-                                // 触发线程(单线程): 异步扫描=扫描线程; 同步扫描=调用线程; 仅 Windows 触发
+                                typedef void (*EnumPartitionCallback)(void* userData, xjs_engine* engine, const char* partition/rootPath);
+                                // 触发线程(单线程): 异步扫描=扫描线程; 同步扫描=调用线程; 每个扫描根开始枚举前触发一次
+                                // 参数(UTF-8, 仅回调期间有效): Windows 传盘符字母(如 "C"); Linux/macOS 传扫描根路径(如 "/" 或 "/media/...")
                             XJS_EVENT_ENUM_PROGRESS (4):
                                 typedef INT (*EnumProgressCallback)(void* userData, xjs_engine* engine, const char* driveLetter, int totalCount, int enumeratedCount);
                                 // 触发线程(单线程): 枚举进度线程(扫描期间独立临时线程, 不是扫描线程本身); 同步/异步扫描相同
@@ -1442,7 +1494,7 @@ XJS_API const char* XJS_CALL xjs_filter_GetFilterJSON(xjs_engine* engine);
 // 作用范围: 只拦"读取文件内容"(内部收口在 数据库_取文件内容视图, 如 SQL 的 文件内容 字段), 被拦时返回空内容;
 //          文件名搜索/索引本身不受影响, 文件是否入库请用 xjs_db_AddExcludedDir.
 // ★ 数据库不会保存此设置: 纯运行期配置, xjs_Destroy 后重建引擎即回到内置默认, 宿主每次启动都要重新设置.
-//   内置默认 = 大小上限2M; 白名单=纯文本/文档/配置/工程构建/网页样式/代码/脚本/字幕清单等常见文本后缀;
+//   内置默认 = 大小上限5M; 白名单=纯文本/文档/配置/工程构建/网页样式/代码/脚本/字幕清单/Office 文档等常见后缀;
 //   黑名单=按编译平台给默认值: Windows 为回收站/System Volume Information/Windows 各缓存/组件仓库/AppData 缓存等;
 //            macOS 为 /System、用户 Library 缓存、Time Machine、.Trash/.Spotlight 等; Linux 为 /proc /sys /var/cache
 //            等系统目录; 三平台共用 .git/.svn、node_modules、__pycache__、包缓存、虚拟机与游戏库规则.
@@ -1450,7 +1502,7 @@ XJS_API const char* XJS_CALL xjs_filter_GetFilterJSON(xjs_engine* engine);
 
 /** @brief 设置文件内容读取的白名单/黑名单与大小限制.
     json_utf8: UTF-8 JSON对象文本, 形如
-    {"读取大小限制":2,"白名单":[{"通配符":"*.txt","说明":"文本文档"}],"黑名单":[{"通配符":"*:\\Windows\\Temp\\*","说明":"Windows 临时与日志目录"}]}.
+    {"读取大小限制":5,"白名单":[{"通配符":"*.txt","说明":"文本文档"}],"黑名单":[{"通配符":"*:\\Windows\\Temp\\*","说明":"Windows 临时与日志目录"}]}.
     - 部分更新: 只替换JSON里出现的字段, 未出现的字段保持原值.
     - 读取大小限制: 单位M, 非负; 超过该大小的文件不读内容. 0=不设置大小限制(此时单次最多仍只读 200M, 防止整份巨型文件进内存).
     - 白名单: 规则数组, 整体替换语义; 传空数组 [] 即清空 —— 白名单为空表示不再限制哪些文件可读(全部放行).
@@ -1582,7 +1634,7 @@ XJS_API xjs_result* XJS_CALL xjs_result_Create(xjs_engine* engine);
 
 // 搜索结果_设置回调 (非线程安全; callback=NULL 注销该事件)
 // 线程约定: 按实际物理线程触发; 回调内可调 xjs_GetCurrentThreadType(engine) 查当前线程类型.
-//   搜索线程 = 搜索线程本体 + 搜索线程池并行工作线程(不区分 TBB); PROCESS/SNIPPET/PROGRESS 可能多线程并发触发, userData 需自行同步.
+//   搜索线程 = 搜索线程本体 + 搜索线程池并行工作线程(不区分 TBB); PROCESS/SNIPPET/PROGRESS/BEFORE_READ_CONTENT 可能多线程并发触发, userData 需自行同步.
 //   CHANGE 的触发线程来源随路径不同, 可能为文件同步线程/重扫对账线程/扫描线程/调用线程, 详见逐项注释.
 XJS_API BOOL XJS_CALL xjs_result_SetCallback(
     xjs_result* result,
@@ -1657,6 +1709,29 @@ XJS_API BOOL XJS_CALL xjs_result_SetCallback(
                         // 本事件只更新进度显示: 不得据此改结果行数、清防抖快照或把列表切到实时结果;
                         //   真正的增量结果仍走 XJS_RESULT_EVENT_PARTIAL。
                         // searchFingerprint 不等当前指纹的回调不会触发。
+
+                    XJS_RESULT_EVENT_BEFORE_READ_CONTENT (17): 即将读取文件内容回调; 触发线程(可能多线程触发): 搜索线程(搜索线程本体 + 搜索线程池并行工作线程, 不区分 TBB)
+                        typedef int (*BeforeReadContentCallback)(void* userData, xjs_engine* engine, xjs_result* result, int searchFingerprint, int fileId, const char* filePath, long long fileSize);
+                        // 触发时机: 仅当本次搜索为判定内容条件而准备读取该文件的 FileContent 正文前触发(例如通配符/正则“内容包含”过滤、
+                        //   SQL WHERE 中把 FileContent 用作条件); 同一搜索阶段对同一文件至多触发一次, 多阶段/后置过滤可能再次触发;
+                        //   未注册时不触发、无额外开销;
+                        //   纯 SELECT FileContent/MD5(FileContent) 取值、排序/分组取值、Lua 脚本读取正文和单文件增量复评估(同步线程写锁内)不走本回调
+                        // filePath: 文件完整路径(UTF-8, 仅回调期间有效, 跨线程/延后使用需立即深拷贝); fileSize: 库内记录的文件大小(字节, 未知为 0)
+                        // 返回: 见 xjs_before_read_content_action (0=保持默认; 1=禁止读取搜索(不命中); 2=跳过黑白名单限制参与搜索; 3=无条件命中(引擎不需要读文件了)); 其它值按 0 处理
+                        // 线程与锁: 可能由多个搜索线程/并行工作线程并发回调(userData 需自行同步); 触发时持有引擎读锁且不持有搜索结果写锁; 回调内禁止写库/申请写锁/长时间阻塞
+                        // searchFingerprint 不等当前指纹或结果对象失效时不触发
+
+                    XJS_RESULT_EVENT_AFTER_READ_CONTENT (18): 读取文件内容完成回调; 触发线程(可能多线程触发): 搜索线程(搜索线程本体 + 搜索线程池并行工作线程, 不区分 TBB)
+                        typedef void (*AfterReadContentCallback)(void* userData, xjs_engine* engine, xjs_result* result, int searchFingerprint, int fileId, const char* filePath, int status, long long contentBytes, long long elapsedMs);
+                        // 触发时机: 与 BEFORE_READ_CONTENT 同覆盖面: 仅当本次搜索为判定内容条件而真正发起读取文件正文后触发(成功/失败均触发一次);
+                        //   BEFORE_READ_CONTENT 返回 1(禁止)或 3(无条件命中)未读盘时不触发; 同一搜索阶段对同一文件至多触发一次;
+                        //   未注册时不记录耗时、不触发、无额外开销;
+                        //   纯 SELECT FileContent/MD5(FileContent) 取值、排序/分组取值、Lua 脚本读取正文和单文件增量复评估不走本回调
+                        // filePath: 文件完整路径(UTF-8, 仅回调期间有效); status: 见 xjs_content_read_status;
+                        // contentBytes: 读取/抽取后的 UTF-8 正文字节数(失败/跳过为 0); elapsedMs: 本次读取耗时(毫秒, >=0)
+                        // 返回: 无
+                        // 线程与锁: 可能由多个搜索线程/并行工作线程并发回调(userData 需自行同步); 触发时持有引擎读锁且不持有搜索结果写锁; 回调内禁止写库/申请写锁/长时间阻塞
+                        // searchFingerprint 不等当前指纹或结果对象失效时不触发
             */
     const void* callback, 
     const void* userData

@@ -60,7 +60,7 @@ struct 结果回调槽 {
 struct 事件回调快照 {
     // 32 槽裸函数指针表（等待/图标询问/图标绘制等由对应线程直读的事件）。
     std::array<结果回调槽, 32> 裸槽{};
-    // 8 个已接线的 std::function 槽（参数表照旧源事件方法；返回值语义透传）。
+    // 10 个已接线的 std::function 槽（参数表照旧源事件方法；返回值语义透传）。
     // 包装 lambda 在**写侧**构造时就把（函数, 用户数据）按值捕获进去，
     // 因此读侧调用它时不再访问任何共享表 —— 撕裂配对在结构上不可能发生。
     std::function<std::int32_t(std::int32_t 指纹, std::string_view 搜索词)> 即将搜索回调;
@@ -79,6 +79,12 @@ struct 事件回调快照 {
                        std::int32_t 标记)>
         进度回调;
     std::function<std::int32_t(bool 是否重置表项)> 变化回调;
+    std::function<std::int32_t(std::int32_t 指纹, std::int32_t ID, std::string_view 文件路径,
+                               std::int64_t 文件大小)>
+        即将读取文件内容回调;
+    std::function<void(std::int32_t 指纹, std::int32_t ID, std::string_view 文件路径, int 状态,
+                       std::int64_t 正文字节数, std::int64_t 耗时毫秒)>
+        读取文件内容后回调;
 };
 
 class 搜索结果集 {
@@ -104,11 +110,15 @@ public:
     static constexpr std::uint32_t 掩码_片段 = 1u << 5;
     static constexpr std::uint32_t 掩码_进度 = 1u << 6;
     static constexpr std::uint32_t 掩码_变化 = 1u << 7;
+    static constexpr std::uint32_t 掩码_读取前 = 1u << 8;
+    static constexpr std::uint32_t 掩码_读取后 = 1u << 9;
     bool 有回调(std::uint32_t 掩码) const noexcept {
         return (m_回调掩码.load(std::memory_order_acquire) & 掩码) != 0;
     }
     bool 有进度回调() const noexcept { return 有回调(掩码_进度); }
     bool 有片段回调() const noexcept { return 有回调(掩码_片段); }
+    bool 有即将读取文件内容回调() const noexcept { return 有回调(掩码_读取前); }
+    bool 有读取文件内容后回调() const noexcept { return 有回调(掩码_读取后); }
 
     // ── 事件回调快照的写侧唯一入口（B3）──
     // 复制当前快照 → 由 修改器 按值改写 → 原子发布新快照 → 重算掩码。
@@ -129,6 +139,8 @@ public:
         if (新快照->片段回调) 掩码 |= 掩码_片段;
         if (新快照->进度回调) 掩码 |= 掩码_进度;
         if (新快照->变化回调) 掩码 |= 掩码_变化;
+        if (新快照->即将读取文件内容回调) 掩码 |= 掩码_读取前;
+        if (新快照->读取文件内容后回调) 掩码 |= 掩码_读取后;
         m_回调快照.store(std::shared_ptr<const 事件回调快照>(std::move(新快照)),
                          std::memory_order_release);
         m_回调掩码.store(掩码, std::memory_order_release);
@@ -146,6 +158,10 @@ public:
     std::int32_t 事件_触发即将搜索(std::int32_t 搜索指纹);
     std::int32_t 事件_搜索过程(std::int32_t 搜索指纹, std::string_view 搜索词,
                                std::size_t 当前索引, std::int32_t ID);
+    std::int32_t 事件_即将读取文件内容(std::int32_t 搜索指纹, std::int32_t ID,
+                                   std::string_view 文件路径, std::int64_t 文件大小) const;
+    void 事件_读取文件内容后(std::int32_t 搜索指纹, std::int32_t ID, std::string_view 文件路径,
+                           int 状态, std::int64_t 正文字节数, std::int64_t 耗时毫秒) const;
     // ID数组 交换进结果集（非直读默认态）；捕获SQL输出 空对象 → 复位聚合标志并清 SQL 读回区
     void 事件_搜索完成(std::vector<std::int32_t> &ID数组, std::int32_t 搜索指纹,
                        SQL::SQL输出列表 &捕获SQL输出);

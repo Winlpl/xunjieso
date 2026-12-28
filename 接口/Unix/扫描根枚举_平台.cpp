@@ -15,9 +15,23 @@
 #include "../../引擎/引擎对象.h"
 
 namespace 迅捷搜::接口::数据库内部 {
+namespace {
+
+using 枚举分区回调 = void(XJS_CALL*)(void*, xjs_engine*, const char*);
+
+// POSIX 扫描根没有盘符：回调参数传扫描根 UTF-8 文本（如 "/" 或 "/media/..."）。
+void 触发枚举分区(xjs_engine* 引擎, const std::string& 根文本) {
+    const auto 回调 = reinterpret_cast<枚举分区回调>(
+        const_cast<void*>(引擎->回调函数[XJS_EVENT_ENUM_PARTITION]));
+    if (回调 == nullptr) return;
+    回调(引擎->回调用户数据[XJS_EVENT_ENUM_PARTITION], 引擎, 根文本.c_str());
+}
+
+}  // namespace
 
 bool 尝试平台扫描根(xjs_engine* 引擎, const std::filesystem::path& 根) {
     const std::string 根文本 = 根.string();
+    触发枚举分区(引擎, 根文本);
     // 只接管整卷根 '/'：子目录仍走 扫描一条根路径，保留祖先目录行与既有路径语义。
     if (根文本 != "/") return false;
     const std::int64_t 当前时间 =
