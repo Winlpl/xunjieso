@@ -326,25 +326,54 @@ void 处理E串转义(std::string_view SQL, std::size_t& 位, std::string& 出) 
         return;
     }
     if (类型 == 'u' || 类型 == 'U') {
-        const int 期望位数 = (类型 == 'u') ? 4 : 8;
-        std::size_t 读 = 位 + 2;
+        // 读一个 \uXXXX / \UXXXXXXXX 转义（不含前面的反斜杠）；成功时 尾位 指向转义末尾之后。
+        auto 读Unicode转义 = [&](std::size_t 反斜杠位, std::uint32_t& 值, std::size_t& 尾位) -> bool {
+            if (反斜杠位 + 1 >= SQL.size() ||
+                (SQL[反斜杠位 + 1] != 'u' && SQL[反斜杠位 + 1] != 'U')) {
+                return false;
+            }
+            const int 期望位数 = (SQL[反斜杠位 + 1] == 'u') ? 4 : 8;
+            const std::size_t 数字起 = 反斜杠位 + 2;
+            if (数字起 + static_cast<std::size_t>(期望位数) > SQL.size()) return false;
+            std::uint32_t 码 = 0;
+            for (int k = 0; k < 期望位数; ++k) {
+                const int 十六 = 十六进制数字值(SQL[数字起 + static_cast<std::size_t>(k)]);
+                if (十六 < 0) return false;
+                码 = 码 * 16u + static_cast<std::uint32_t>(十六);
+            }
+            值 = 码;
+            尾位 = 数字起 + static_cast<std::size_t>(期望位数);
+            return true;
+        };
         std::uint32_t 码点 = 0;
-        int 位数 = 0;
-        while (读 < SQL.size() && 位数 < 期望位数) {
-            const int 十六 = 十六进制数字值(SQL[读]);
-            if (十六 < 0) break;
-            码点 = 码点 * 16u + static_cast<std::uint32_t>(十六);
-            ++读;
-            ++位数;
-        }
-        const bool 越界 = 码点 > 0x10FFFFu || (码点 >= 0xD800u && 码点 <= 0xDFFFu);
-        if (位数 == 期望位数 && !越界) {
-            追加UTF8码点(出, 码点);
-            位 = 读;
+        std::size_t 尾位 = 位;
+        if (!读Unicode转义(位, 码点, 尾位) || 码点 > 0x10FFFFu) {
+            出.push_back(类型);
+            位 += 2;
             return;
         }
-        出.push_back(类型);
-        位 += 2;
+        if (码点 >= 0xD800u && 码点 <= 0xDBFFu) {  // 高代理必须紧跟低代理，PG 合并成一个 Unicode 码点
+            std::uint32_t 低码 = 0;
+            std::size_t 低尾 = 尾位;
+            if (尾位 < SQL.size() && SQL[尾位] == '\\' &&
+                读Unicode转义(尾位, 低码, 低尾) && 低码 >= 0xDC00u && 低码 <= 0xDFFFu) {
+                const std::uint32_t 合并 =
+                    0x10000u + ((码点 - 0xD800u) << 10) + (低码 - 0xDC00u);
+                追加UTF8码点(出, 合并);
+                位 = 低尾;
+                return;
+            }
+            出.push_back(类型);
+            位 += 2;
+            return;
+        }
+        if (码点 >= 0xDC00u && 码点 <= 0xDFFFu) {  // 孤立低代理：编译端报错，这里保守原样处理
+            出.push_back(类型);
+            位 += 2;
+            return;
+        }
+        追加UTF8码点(出, 码点);
+        位 = 尾位;
         return;
     }
     出.push_back(类型);
@@ -405,11 +434,32 @@ bool 解码U串内容(std::string_view 原始, char 转义符, std::string& 出)
     }
     return true;
 }
+// 跳过 PostgreSQL 块注释（支持嵌套 /* /* ... */ ... */）；位指向起始 '/'，成功后停在最外层闭合之后。
+void 跳过SQL块注释(std::string_view SQL, std::size_t& 位) {
+    int 深度 = 0;
+    while (位 + 1 < SQL.size()) {
+        if (SQL[位] == '/' && SQL[位 + 1] == '*') {
+            ++深度;
+            位 += 2;
+            continue;
+        }
+        if (SQL[位] == '*' && SQL[位 + 1] == '/') {
+            --深度;
+            位 += 2;
+            if (深度 == 0) return;
+            continue;
+        }
+        ++位;
+    }
+    位 = SQL.size();
+}
+
 // 跳过 SQL 空白/注释，返回是否还有可读字符。
 bool 跳过SQL空白和注释(std::string_view SQL, std::size_t& 位) {
     while (位 < SQL.size()) {
         const char 字符 = SQL[位];
-        if (字符 == ' ' || 字符 == '\t' || 字符 == '\r' || 字符 == '\n') {
+        if (字符 == ' ' || 字符 == '\t' || 字符 == '\r' || 字符 == '\n' ||
+            字符 == '\f' || 字符 == '\v') {
             ++位;
             continue;
         }
@@ -419,9 +469,7 @@ bool 跳过SQL空白和注释(std::string_view SQL, std::size_t& 位) {
             continue;
         }
         if (字符 == '/' && 位 + 1 < SQL.size() && SQL[位 + 1] == '*') {
-            位 += 2;
-            while (位 + 1 < SQL.size() && !(SQL[位] == '*' && SQL[位 + 1] == '/')) ++位;
-            位 = (位 + 1 < SQL.size()) ? 位 + 2 : SQL.size();
+            跳过SQL块注释(SQL, 位);
             continue;
         }
         break;
@@ -498,7 +546,8 @@ void 追加续接普通字符串(std::string_view SQL, std::size_t& 读位, std:
         bool 有换行 = false;
         while (看 < SQL.size()) {
             const char 续字符 = SQL[看];
-            if (续字符 == ' ' || 续字符 == '\t' || 续字符 == '\r' || 续字符 == '\n') {
+            if (续字符 == ' ' || 续字符 == '\t' || 续字符 == '\r' || 续字符 == '\n' ||
+                续字符 == '\f' || 续字符 == '\v') {
                 if (续字符 == '\r' || 续字符 == '\n') 有换行 = true;
                 ++看;
                 continue;
@@ -739,10 +788,8 @@ std::vector<迅捷搜::匹配::匹配区间> 提取SQL高亮(std::string_view �
             正在累积单词 = false;
             continue;
         }
-        if (字符 == '/' && i + 1 < 长度 && SQL[i + 1] == '*') {  // 块注释：视同空白
-            i += 2;
-            while (i + 1 < 长度 && !(SQL[i] == '*' && SQL[i + 1] == '/')) ++i;
-            i = (i + 1 < 长度) ? i + 2 : 长度;
+        if (字符 == '/' && i + 1 < 长度 && SQL[i + 1] == '*') {  // 块注释（支持嵌套）：视同空白
+            跳过SQL块注释(SQL, i);
             正在累积单词 = false;
             continue;
         }
@@ -886,7 +933,8 @@ std::vector<迅捷搜::匹配::匹配区间> 提取SQL高亮(std::string_view �
             ++i;
             continue;
         }
-        if (字符 == ' ' || 字符 == '\t' || 字符 == '\r' || 字符 == '\n') {
+        if (字符 == ' ' || 字符 == '\t' || 字符 == '\r' || 字符 == '\n' ||
+            字符 == '\f' || 字符 == '\v') {
             正在累积单词 = false;  // 空白保留当前词（关键字与字面量之间可有空白）
             ++i;
             continue;

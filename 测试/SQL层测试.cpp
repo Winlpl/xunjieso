@@ -684,6 +684,36 @@ int main() {
             const auto 括号U转义符 = 编译("SELECT * FROM alltable WHERE FName LIKE '!a.%' ESCAPE (U&'\\0021')", 错误, 位置);
             断言(括号U转义符 != nullptr, "括号包裹 U& ESCAPE 字面量编译成功");
             if (括号U转义符) 断言(迅捷搜::SQL::求值(*括号U转义符, 文件), "括号包裹 U& ESCAPE 字面量命中 a.txt");
+            const auto 嵌套注释LIKE = 编译("SELECT * FROM alltable WHERE FName LIKE /* outer /* inner */ still */ 'a.%'", 错误, 位置);
+            断言(嵌套注释LIKE != nullptr, "嵌套块注释后的 LIKE 模式编译成功");
+            if (嵌套注释LIKE) 断言(迅捷搜::SQL::求值(*嵌套注释LIKE, 文件), "嵌套块注释后的 LIKE 模式命中 a.txt");
+            const auto 换页LIKE = 编译("SELECT * FROM alltable WHERE FName LIKE \x0c'a.%'", 错误, 位置);
+            断言(换页LIKE != nullptr, "换页空白后的 LIKE 模式编译成功");
+            if (换页LIKE) 断言(迅捷搜::SQL::求值(*换页LIKE, 文件), "换页空白后的 LIKE 模式命中 a.txt");
+            const auto 垂直制表LIKE = 编译("SELECT * FROM alltable WHERE FName LIKE \x0b'a.%'", 错误, 位置);
+            断言(垂直制表LIKE != nullptr, "垂直制表空白后的 LIKE 模式编译成功");
+            if (垂直制表LIKE) 断言(迅捷搜::SQL::求值(*垂直制表LIKE, 文件), "垂直制表空白后的 LIKE 模式命中 a.txt");
+            const auto 换页续接LIKE = 编译("SELECT * FROM alltable WHERE FName LIKE 'a.'\x0c\n'%'", 错误, 位置);
+            断言(换页续接LIKE != nullptr, "换页空白加换行续接字符串编译成功");
+            if (换页续接LIKE) 断言(迅捷搜::SQL::求值(*换页续接LIKE, 文件), "换页空白加换行续接 LIKE 模式命中 a.txt");
+            const auto 换页ESCAPE = 编译("SELECT * FROM alltable WHERE FName LIKE '!a.%' ESCAPE \x0c('!')", 错误, 位置);
+            断言(换页ESCAPE != nullptr, "换页空白后的 ESCAPE 编译成功");
+            if (换页ESCAPE) 断言(迅捷搜::SQL::求值(*换页ESCAPE, 文件), "换页空白后的 ESCAPE 命中 a.txt");
+            {
+                假行 表情行 = 文件;
+                表情行.名 = "😀.txt";
+                const auto E代理对 = 编译("SELECT * FROM alltable WHERE FName = E'\\uD83D\\uDE00.txt'", 错误, 位置);
+                断言(E代理对 != nullptr, "E 字符串 \\u 代理对编译成功");
+                if (E代理对) 断言(迅捷搜::SQL::求值(*E代理对, 表情行), "E 字符串 \\u 代理对命中 😀.txt");
+                const auto E代理对U = 编译("SELECT * FROM alltable WHERE FName = E'\\uD83D\\U0000DE00.txt'", 错误, 位置);
+                断言(E代理对U != nullptr, "E 字符串 \\u+\\U 代理对编译成功");
+                if (E代理对U) 断言(迅捷搜::SQL::求值(*E代理对U, 表情行), "E 字符串 \\u+\\U 代理对命中 😀.txt");
+                假行 双表情行 = 文件;
+                双表情行.名 = "😀😁";
+                const auto E双代理对 = 编译("SELECT * FROM alltable WHERE FName = E'\\uD83D\\uDE00\\uD83D\\uDE01'", 错误, 位置);
+                断言(E双代理对 != nullptr, "E 字符串双代理对编译成功");
+                if (E双代理对) 断言(迅捷搜::SQL::求值(*E双代理对, 双表情行), "E 字符串双代理对命中 😀😁");
+            }
             const auto U标识符 = 编译("SELECT U&\"FName\" UESCAPE '!' FROM alltable WHERE FName = 'a.txt'", 错误, 位置);
             断言(U标识符 != nullptr, "U& 标识符 + UESCAPE 编译成功");
             if (U标识符) 断言(迅捷搜::SQL::求值(*U标识符, 文件), "U& 标识符 SQL 命中 a.txt");

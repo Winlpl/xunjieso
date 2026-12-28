@@ -200,6 +200,18 @@ void 测SQL高亮() {
         auto E普通 = 提取SQL高亮("my report.txt", "WHERE Name = E'\\x6d\\x79 report'");
         断言区间数(E普通, 1, "SQL E 字符串普通字面量命中");
         断言区间(E普通, 0, 0, 9, "SQL E 字符串普通字面量区间");
+        auto E代理对 = 提取SQL高亮("😀.txt", "WHERE Name = E'\\uD83D\\uDE00.txt'");
+        断言区间数(E代理对, 1, "SQL E 字符串 \\u 代理对命中");
+        断言区间(E代理对, 0, 0, 8, "SQL E 字符串 \\u 代理对区间");
+        auto E代理对U = 提取SQL高亮("😀.txt", "WHERE Name = E'\\uD83D\\U0000DE00.txt'");
+        断言区间数(E代理对U, 1, "SQL E 字符串 \\u+\\U 代理对命中");
+        断言区间(E代理对U, 0, 0, 8, "SQL E 字符串 \\u+\\U 代理对区间");
+        auto E双代理对 = 提取SQL高亮("😀😁", "WHERE Name = E'\\uD83D\\uDE00\\uD83D\\uDE01'");
+        断言区间数(E双代理对, 1, "SQL E 字符串双代理对命中");
+        断言区间(E双代理对, 0, 0, 8, "SQL E 字符串双代理对区间");
+        auto E代理对LIKE = 提取SQL高亮("😀.txt", "WHERE Name LIKE E'%\\uD83D\\uDE00%'");
+        断言区间数(E代理对LIKE, 1, "SQL E 字符串 LIKE 代理对命中");
+        断言区间(E代理对LIKE, 0, 0, 4, "SQL E 字符串 LIKE 代理对区间");
     }
     {
         auto 美元普通 = 提取SQL高亮("my report.txt", "WHERE Name = $$my report$$");
@@ -258,6 +270,26 @@ void 测SQL高亮() {
             断言(UESCAPE子句.empty(), "SQL ESCAPE U& 后 UESCAPE 字面量不参与普通高亮");
             auto 括号ESCAPE不误亮 = 提取SQL高亮("hello!", "WHERE Name LIKE 'a!%b' ESCAPE ('!')");
             断言(括号ESCAPE不误亮.empty(), "SQL 括号 ESCAPE 的转义符不参与普通高亮");
+            auto 嵌套注释LIKE = 提取SQL高亮("Weixin.exe", "WHERE Name LIKE /* outer /* inner */ still */ '%.exe'");
+            断言区间数(嵌套注释LIKE, 1, "SQL 嵌套块注释后的 LIKE 模式命中");
+            断言区间(嵌套注释LIKE, 0, 6, 4, "SQL 嵌套块注释后的 LIKE 模式区间");
+            auto 嵌套注释等值 = 提取SQL高亮("Weixin.exe", "WHERE Name = /* a /* b */ c */ 'Weixin.exe'");
+            断言区间(嵌套注释等值, 0, 0, 10, "SQL 嵌套块注释后的普通字面量高亮");
+            auto 嵌套注释ESCAPE = 提取SQL高亮("a%b", "WHERE Name LIKE 'a!%b' /* outer /* inner */ still */ ESCAPE ('!')");
+            断言区间数(嵌套注释ESCAPE, 1, "SQL 嵌套块注释后的 ESCAPE 生效");
+            断言区间(嵌套注释ESCAPE, 0, 0, 3, "SQL 嵌套块注释后的 ESCAPE 区间");
+            auto 换页LIKE = 提取SQL高亮("Weixin.exe", "WHERE Name LIKE \x0c'%.exe'");
+            断言区间数(换页LIKE, 1, "SQL 换页空白后的 LIKE 模式命中");
+            断言区间(换页LIKE, 0, 6, 4, "SQL 换页空白后的 LIKE 模式区间");
+            auto 垂直制表LIKE = 提取SQL高亮("Weixin.exe", "WHERE Name LIKE \x0b'%.exe'");
+            断言区间数(垂直制表LIKE, 1, "SQL 垂直制表空白后的 LIKE 模式命中");
+            断言区间(垂直制表LIKE, 0, 6, 4, "SQL 垂直制表空白后的 LIKE 模式区间");
+            auto 换页ESCAPE = 提取SQL高亮("a%b", "WHERE Name LIKE 'a!%b' ESCAPE \x0c ('!')");
+            断言区间数(换页ESCAPE, 1, "SQL 换页空白后的 ESCAPE 生效");
+            断言区间(换页ESCAPE, 0, 0, 3, "SQL 换页空白后的 ESCAPE 区间");
+            auto 换页续接LIKE = 提取SQL高亮("a.txt", "WHERE Name LIKE 'a.'\x0c\n'%'");
+            断言区间数(换页续接LIKE, 1, "SQL 换页空白加换行续接字符串合并");
+            断言区间(换页续接LIKE, 0, 0, 2, "SQL 换页空白加换行续接字符串区间");
             auto 续接等值 = 提取SQL高亮("Weixin.exe", "WHERE Name = 'Wei'\n'xin.exe'");
             断言区间数(续接等值, 1, "SQL 换行续接字符串合并为单个字面量");
             断言区间(续接等值, 0, 0, 10, "SQL 换行续接字符串完整区间");
