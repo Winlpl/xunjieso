@@ -657,6 +657,58 @@ int main() {
             }
         }
         {
+            const auto 续接 = 编译("SELECT * FROM alltable WHERE FName LIKE 'a'\n'.%'", 错误, 位置);
+            断言(续接 != nullptr, "换行字符串续接编译成功");
+            if (续接) 断言(迅捷搜::SQL::求值(*续接, 文件), "换行续接模式 a.% 命中 a.txt");
+            const auto 括号LIKE = 编译("SELECT * FROM alltable WHERE FName LIKE ('a.%')", 错误, 位置);
+            断言(括号LIKE != nullptr, "括号包裹 LIKE 模式编译成功");
+            if (括号LIKE) 断言(迅捷搜::SQL::求值(*括号LIKE, 文件), "括号包裹 LIKE 模式命中 a.txt");
+            const auto 括号LIKE转义 = 编译("SELECT * FROM alltable WHERE FName LIKE ('a.%') ESCAPE '!'", 错误, 位置);
+            断言(括号LIKE转义 != nullptr, "括号包裹 LIKE + ESCAPE 编译成功");
+            if (括号LIKE转义) 断言(迅捷搜::SQL::求值(*括号LIKE转义, 文件), "括号包裹 LIKE + ESCAPE 命中 a.txt");
+            const auto 括号ILIKE = 编译("SELECT * FROM alltable WHERE FName ILIKE ('A.%')", 错误, 位置);
+            断言(括号ILIKE != nullptr, "括号包裹 ILIKE 模式编译成功");
+            if (括号ILIKE) 断言(迅捷搜::SQL::求值(*括号ILIKE, 文件), "括号包裹 ILIKE 模式忽略大小写命中 a.txt");
+            const auto 括号正则 = 编译("SELECT * FROM alltable WHERE FName ~ ('a\\..*')", 错误, 位置);
+            断言(括号正则 != nullptr, "括号包裹正则编译成功");
+            if (括号正则) 断言(迅捷搜::SQL::求值(*括号正则, 文件), "括号包裹正则命中 a.txt");
+            const auto 括号转义符 = 编译("SELECT * FROM alltable WHERE FName LIKE '!a.%' ESCAPE ('!')", 错误, 位置);
+            断言(括号转义符 != nullptr, "括号包裹 ESCAPE 字面量编译成功");
+            if (括号转义符) 断言(迅捷搜::SQL::求值(*括号转义符, 文件), "括号包裹 ESCAPE 字面量命中 a.txt");
+            const auto 嵌套括号转义符 = 编译("SELECT * FROM alltable WHERE FName LIKE '!a.%' ESCAPE (('!'))", 错误, 位置);
+            断言(嵌套括号转义符 != nullptr, "嵌套括号 ESCAPE 字面量编译成功");
+            if (嵌套括号转义符) 断言(迅捷搜::SQL::求值(*嵌套括号转义符, 文件), "嵌套括号 ESCAPE 字面量命中 a.txt");
+            const auto U转义符 = 编译("SELECT * FROM alltable WHERE FName LIKE '!a.%' ESCAPE U&'\\0021'", 错误, 位置);
+            断言(U转义符 != nullptr, "U& ESCAPE 字面量编译成功");
+            if (U转义符) 断言(迅捷搜::SQL::求值(*U转义符, 文件), "U& ESCAPE 字面量解码后命中 a.txt");
+            const auto 括号U转义符 = 编译("SELECT * FROM alltable WHERE FName LIKE '!a.%' ESCAPE (U&'\\0021')", 错误, 位置);
+            断言(括号U转义符 != nullptr, "括号包裹 U& ESCAPE 字面量编译成功");
+            if (括号U转义符) 断言(迅捷搜::SQL::求值(*括号U转义符, 文件), "括号包裹 U& ESCAPE 字面量命中 a.txt");
+            const auto U标识符 = 编译("SELECT U&\"FName\" UESCAPE '!' FROM alltable WHERE FName = 'a.txt'", 错误, 位置);
+            断言(U标识符 != nullptr, "U& 标识符 + UESCAPE 编译成功");
+            if (U标识符) 断言(迅捷搜::SQL::求值(*U标识符, 文件), "U& 标识符 SQL 命中 a.txt");
+            const auto U等值 = 编译("SELECT * FROM alltable WHERE FName = U&'a\\002etxt'", 错误, 位置);
+            断言(U等值 != nullptr, "U& Unicode 转义等值编译成功");
+            if (U等值) 断言(迅捷搜::SQL::求值(*U等值, 文件), "U& 解码 a.txt 命中");
+            const auto ULIKE = 编译("SELECT * FROM alltable WHERE FName LIKE U&'%.\\0074xt'", 错误, 位置);
+            断言(ULIKE != nullptr, "U& LIKE 编译成功");
+            if (ULIKE) 断言(迅捷搜::SQL::求值(*ULIKE, 文件), "U& LIKE %.txt 命中 a.txt");
+            const auto U自定义 = 编译("SELECT * FROM alltable WHERE FName = U&'a!002etxt' UESCAPE '!'", 错误, 位置);
+            断言(U自定义 != nullptr, "U& UESCAPE 编译成功");
+            if (U自定义) 断言(迅捷搜::SQL::求值(*U自定义, 文件), "U& UESCAPE 解码 a.txt 命中");
+            假行 表情 = 文件;
+            表情.名 = "a\xF0\x9F\x98\x80" "b";
+            const auto U代理对 = 编译("SELECT * FROM alltable WHERE FName = U&'a\\D83D\\DE00b'", 错误, 位置);
+            断言(U代理对 != nullptr, "U& 代理对编译成功");
+            if (U代理对) {
+                断言(迅捷搜::SQL::求值(*U代理对, 表情), "U& 代理对解码命中 emoji");
+                断言(!迅捷搜::SQL::求值(*U代理对, 文件), "U& 代理对不命中 a.txt");
+            }
+            const auto U六位 = 编译("SELECT * FROM alltable WHERE FName = U&'a\\+01F600b'", 错误, 位置);
+            断言(U六位 != nullptr, "U& 六位转义编译成功");
+            if (U六位) 断言(迅捷搜::SQL::求值(*U六位, 表情), "U& 六位转义解码命中 emoji");
+        }
+        {
             const auto 谓 = 编译("SELECT * FROM alltable WHERE FName LIKE '%.txt'", 错误, 位置);
             断言(谓 != nullptr, "LIKE 编译成功");
             if (谓) {

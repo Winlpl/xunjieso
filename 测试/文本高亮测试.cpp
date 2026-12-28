@@ -213,6 +213,87 @@ void 测SQL高亮() {
         断言区间(美元原样, 0, 0, 5, "SQL 美元引号原样字面量区间");
     }
     {
+        {
+            断言(提取SQL高亮("!", "SELECT U&\"FName\" UESCAPE '!' FROM alltable WHERE FName = 'a.txt'").empty(),
+                 "SQL U& 标识符后的 UESCAPE 子句不参与普通高亮");
+            auto 括号LIKE = 提取SQL高亮("Weixin.exe", "WHERE Name LIKE ('%.exe')");
+            断言区间数(括号LIKE, 1, "SQL 括号包裹 LIKE 模式命中");
+            断言区间(括号LIKE, 0, 6, 4, "SQL 括号包裹 LIKE 模式区间");
+            auto 嵌套括号LIKE = 提取SQL高亮("Weixin.exe", "WHERE Name LIKE (('%.exe'))");
+            断言区间数(嵌套括号LIKE, 1, "SQL 嵌套括号包裹 LIKE 模式命中");
+            断言区间(嵌套括号LIKE, 0, 6, 4, "SQL 嵌套括号包裹 LIKE 模式区间");
+            auto 括号ILIKE = 提取SQL高亮("Report.TXT", "WHERE Name ILIKE ('%.txt')");
+            断言区间数(括号ILIKE, 1, "SQL 括号包裹 ILIKE 模式命中");
+            断言区间(括号ILIKE, 0, 6, 4, "SQL 括号包裹 ILIKE 模式区间");
+            auto 括号正则 = 提取SQL高亮("my report", "WHERE Name ~ ('rep.*t')");
+            断言区间数(括号正则, 1, "SQL 括号包裹正则命中");
+            断言区间(括号正则, 0, 3, 6, "SQL 括号包裹正则区间");
+            auto 括号ESCAPE = 提取SQL高亮("a%b", "WHERE Name LIKE ('a!%b') ESCAPE '!'");
+            断言区间数(括号ESCAPE, 1, "SQL 括号包裹 LIKE 后 ESCAPE 生效");
+            断言区间(括号ESCAPE, 0, 0, 3, "SQL 括号包裹 LIKE 后 ESCAPE 区间");
+            断言(提取SQL高亮("hello!", "WHERE Name LIKE ('a!%b') ESCAPE '!'").empty(),
+                 "SQL 括号包裹 LIKE 的 ESCAPE 字面量不参与普通高亮");
+            auto 括号美元 = 提取SQL高亮("report.txt", "WHERE Name LIKE ($tag$report%$tag$)");
+            断言区间数(括号美元, 1, "SQL 括号包裹美元引号 LIKE 模式命中");
+            断言区间(括号美元, 0, 0, 6, "SQL 括号包裹美元引号 LIKE 模式区间");
+            auto 括号ESCAPE字面量 = 提取SQL高亮("Weixin!.exe", "WHERE Name LIKE '%.exe' ESCAPE ('!')");
+            断言区间数(括号ESCAPE字面量, 1, "SQL ESCAPE 括号字面量模式命中");
+            断言区间(括号ESCAPE字面量, 0, 7, 4, "SQL ESCAPE 括号字面量不额外高亮转义符");
+            auto 嵌套括号ESCAPE字面量 = 提取SQL高亮("a%b", "WHERE Name LIKE 'a!%b' ESCAPE (('!'))");
+            断言区间数(嵌套括号ESCAPE字面量, 1, "SQL 嵌套括号 ESCAPE 字面量生效");
+            断言区间(嵌套括号ESCAPE字面量, 0, 0, 3, "SQL 嵌套括号 ESCAPE 字面量区间");
+            auto 注释括号ESCAPE字面量 = 提取SQL高亮("a%b", "WHERE Name LIKE 'a!%b' ESCAPE ( /*c*/ '!' )");
+            断言区间(注释括号ESCAPE字面量, 0, 0, 3, "SQL 注释与括号 ESCAPE 字面量生效");
+            auto E括号ESCAPE字面量 = 提取SQL高亮("a%b", "WHERE Name LIKE 'a!%b' ESCAPE (E'!')");
+            断言区间(E括号ESCAPE字面量, 0, 0, 3, "SQL E 串括号 ESCAPE 字面量生效");
+            auto 美元括号ESCAPE字面量 = 提取SQL高亮("a%b", "WHERE Name LIKE 'a!%b' ESCAPE ($$!$$)");
+            断言区间(美元括号ESCAPE字面量, 0, 0, 3, "SQL 美元引号括号 ESCAPE 字面量生效");
+            auto U转义ESCAPE字面量 = 提取SQL高亮("a%b", "WHERE Name LIKE 'a!%b' ESCAPE U&'!'");
+            断言区间(U转义ESCAPE字面量, 0, 0, 3, "SQL U& ESCAPE 字面量生效");
+            auto U码点ESCAPE字面量 = 提取SQL高亮("a%b", "WHERE Name LIKE 'a!%b' ESCAPE U&'\\0021'");
+            断言区间(U码点ESCAPE字面量, 0, 0, 3, "SQL U& 十六进制 ESCAPE 字面量生效");
+            auto 括号U码点ESCAPE字面量 = 提取SQL高亮("a%b", "WHERE Name LIKE 'a!%b' ESCAPE (U&'\\0021')");
+            断言区间(括号U码点ESCAPE字面量, 0, 0, 3, "SQL 括号包裹 U& ESCAPE 字面量生效");
+            auto UESCAPE子句 = 提取SQL高亮("hello!", "WHERE Name LIKE 'a!%b' ESCAPE U&'!0021' UESCAPE '!'");
+            断言(UESCAPE子句.empty(), "SQL ESCAPE U& 后 UESCAPE 字面量不参与普通高亮");
+            auto 括号ESCAPE不误亮 = 提取SQL高亮("hello!", "WHERE Name LIKE 'a!%b' ESCAPE ('!')");
+            断言(括号ESCAPE不误亮.empty(), "SQL 括号 ESCAPE 的转义符不参与普通高亮");
+            auto 续接等值 = 提取SQL高亮("Weixin.exe", "WHERE Name = 'Wei'\n'xin.exe'");
+            断言区间数(续接等值, 1, "SQL 换行续接字符串合并为单个字面量");
+            断言区间(续接等值, 0, 0, 10, "SQL 换行续接字符串完整区间");
+            auto 续接LIKE = 提取SQL高亮("Weixin.exe", "WHERE Name LIKE 'Wei'\n'%'");
+            断言区间数(续接LIKE, 1, "SQL 换行续接 LIKE 模式命中");
+            断言区间(续接LIKE, 0, 0, 3, "SQL 换行续接 LIKE 模式字面段区间");
+            auto 续接CRLF = 提取SQL高亮("Weixin.exe", "WHERE Name LIKE 'Wei'\r\n  '%'");
+            断言区间数(续接CRLF, 1, "SQL CRLF 空白续接 LIKE 命中");
+            断言区间(续接CRLF, 0, 0, 3, "SQL CRLF 空白续接 LIKE 模式字面段区间");
+            auto U续接 = 提取SQL高亮("Weixin.exe", "WHERE Name LIKE U&'Wei'\n'%'");
+            断言区间数(U续接, 1, "SQL U& 字符串后换行续接命中");
+            断言区间(U续接, 0, 0, 3, "SQL U& 字符串后换行续接模式字面段区间");
+            auto U普通 = 提取SQL高亮("Weixin.exe", "WHERE Name = U&'Weixin.exe'");
+            断言区间数(U普通, 1, "SQL U& 普通字面量命中");
+            断言区间(U普通, 0, 0, 10, "SQL U& 普通字面量区间");
+            auto U解码 = 提取SQL高亮("Weixin.exe", "WHERE Name = U&'Weixin\\002eexe'");
+            断言区间数(U解码, 1, "SQL U& Unicode 转义解码命中");
+            断言区间(U解码, 0, 0, 10, "SQL U& Unicode 转义解码区间");
+            auto ULIKE = 提取SQL高亮("report.txt", "WHERE Name LIKE U&'%.\\0074xt'");
+            断言区间数(ULIKE, 1, "SQL U& LIKE 模式命中");
+            断言区间(ULIKE, 0, 6, 4, "SQL U& LIKE 模式区间");
+            auto U自定义 = 提取SQL高亮("report.txt", "WHERE Name LIKE U&'%.!0074xt' UESCAPE '!'");
+            断言区间数(U自定义, 1, "SQL U& UESCAPE 自定义转义字符解码命中");
+            断言区间(U自定义, 0, 6, 4, "SQL U& UESCAPE 区间");
+            断言(提取SQL高亮("hello!", "WHERE Name LIKE U&'a!0025b' UESCAPE '!'").empty(),
+                 "SQL U& UESCAPE 子句的字面量不参与普通高亮");
+            auto U转义符字面 = 提取SQL高亮("a\\b", "WHERE Name = U&'a\\\\b'");
+            断言区间数(U转义符字面, 1, "SQL U& 双转义符表示字面转义符");
+            断言区间(U转义符字面, 0, 0, 3, "SQL U& 字面转义符区间");
+            auto U代理对 = 提取SQL高亮("a\xF0\x9F\x98\x80" "b", "WHERE Name = U&'a\\D83D\\DE00b'");
+            断言区间数(U代理对, 1, "SQL U& 代理对解码命中");
+            断言区间(U代理对, 0, 0, 6, "SQL U& 代理对区间");
+            auto U加长转义 = 提取SQL高亮("a\xF0\x9F\x98\x80" "b", "WHERE Name = U&'a\\+01F600b'");
+            断言区间数(U加长转义, 1, "SQL U& 六位转义解码命中");
+            断言区间(U加长转义, 0, 0, 6, "SQL U& 六位转义区间");
+        }
         auto 区 = 提取SQL高亮("my report", "WHERE Name ~ 'rep.*t'");
         断言区间数(区, 1, "SQL ~ 正则命中");
         断言区间(区, 0, 3, 6, "SQL ~ 正则区间");

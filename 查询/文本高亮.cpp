@@ -351,6 +351,60 @@ void 处理E串转义(std::string_view SQL, std::size_t& 位, std::string& 出) 
     位 += 2;
 }
 
+bool 读取固定十六进制数(std::string_view 源, std::size_t 起, std::size_t 位数, std::uint32_t& 值) {
+    值 = 0;
+    if (起 + 位数 > 源.size()) return false;
+    for (std::size_t i = 0; i < 位数; ++i) {
+        const int 十六 = 十六进制数字值(源[起 + i]);
+        if (十六 < 0) return false;
+        值 = 值 * 16u + static_cast<std::uint32_t>(十六);
+    }
+    return true;
+}
+
+// PostgreSQL U&'...' Unicode 转义字符串：\XXXX、\+XXXXXX、双写转义符，4 位代理对合并。
+bool 解码U串内容(std::string_view 原始, char 转义符, std::string& 出) {
+    出.clear();
+    出.reserve(原始.size());
+    std::size_t i = 0;
+    while (i < 原始.size()) {
+        if (原始[i] != 转义符) {
+            出.push_back(原始[i]);
+            ++i;
+            continue;
+        }
+        if (i + 1 >= 原始.size()) return false;
+        if (原始[i + 1] == 转义符) {
+            出.push_back(转义符);
+            i += 2;
+            continue;
+        }
+        std::uint32_t 码点 = 0;
+        if (原始[i + 1] == '+') {
+            if (!读取固定十六进制数(原始, i + 2, 6, 码点)) return false;
+            i += 8;
+        } else {
+            if (!读取固定十六进制数(原始, i + 1, 4, 码点)) return false;
+            i += 5;
+            if (码点 >= 0xD800u && 码点 <= 0xDBFFu) {
+                if (i + 5 > 原始.size() || 原始[i] != 转义符 || 原始[i + 1] == 转义符 ||
+                    原始[i + 1] == '+') {
+                    return false;
+                }
+                std::uint32_t 低位 = 0;
+                if (!读取固定十六进制数(原始, i + 1, 4, 低位)) return false;
+                if (低位 < 0xDC00u || 低位 > 0xDFFFu) return false;
+                码点 = 0x10000u + ((码点 - 0xD800u) << 10) + (低位 - 0xDC00u);
+                i += 5;
+            } else if (码点 >= 0xDC00u && 码点 <= 0xDFFFu) {
+                return false;
+            }
+        }
+        if (码点 == 0 || 码点 > 0x10FFFFu) return false;
+        追加UTF8码点(出, 码点);
+    }
+    return true;
+}
 // 跳过 SQL 空白/注释，返回是否还有可读字符。
 bool 跳过SQL空白和注释(std::string_view SQL, std::size_t& 位) {
     while (位 < SQL.size()) {
@@ -437,17 +491,137 @@ bool 读SQL字符串常量(std::string_view SQL, std::size_t& 位, std::string& 
     return false;
 }
 
-// LIKE 'pat' 后可选 ESCAPE 'x' / E'x' / $tag$x$tag$：只前瞻识别，子句尾位用于跳过转义符字面量（它本身不是查询值）。
-bool 取LIKE显式ESCAPE(std::string_view SQL, std::size_t 起始位, std::string& 转义串,
+// PostgreSQL 普通字符串常量续接：相邻 '...' 仅隔空白且空白含换行时，PG 词法合并成一个字符串。
+void 追加续接普通字符串(std::string_view SQL, std::size_t& 读位, std::string& 字面量) {
+    while (true) {
+        std::size_t 看 = 读位;
+        bool 有换行 = false;
+        while (看 < SQL.size()) {
+            const char 续字符 = SQL[看];
+            if (续字符 == ' ' || 续字符 == '\t' || 续字符 == '\r' || 续字符 == '\n') {
+                if (续字符 == '\r' || 续字符 == '\n') 有换行 = true;
+                ++看;
+                continue;
+            }
+            break;
+        }
+        if (!有换行 || 看 >= SQL.size() || SQL[看] != '\'') return;
+        ++看;
+        bool 闭合 = false;
+        while (看 < SQL.size()) {
+            if (SQL[看] != '\'') {
+                字面量.push_back(SQL[看]);
+                ++看;
+                continue;
+            }
+            if (看 + 1 < SQL.size() && SQL[看 + 1] == '\'') {
+                字面量.push_back('\'');
+                看 += 2;
+                continue;
+            }
+            ++看;
+            闭合 = true;
+            break;
+        }
+        读位 = 看;
+        if (!闭合) return;
+    }
+}
+
+bool UESCAPE字节合法(unsigned char 字符) {
+    if (字符 >= 0x80u) return false;
+    if (十六进制数字值(static_cast<char>(字符)) >= 0) return false;
+    if (字符 == '+' || 字符 == '\'' || 字符 == '"') return false;
+    if (字符 == ' ' || 字符 == '\t' || 字符 == '\r' || 字符 == '\n' || 字符 == '\f' || 字符 == '\v') {
+        return false;
+    }
+    return true;
+}
+
+// U&'...' 后可选 UESCAPE 'x'：识别并跳过该子句，返回是否采用了合法单字节转义符。
+bool 取UESCAPE转义符(std::string_view SQL, std::size_t 起始位, char& 转义符,
                        std::size_t& 子句尾位) {
     std::size_t 位 = 起始位;
     if (!跳过SQL空白和注释(SQL, 位) || !SQL标识符字节(SQL[位])) return false;
     const std::size_t 词起 = 位;
     while (位 < SQL.size() && SQL标识符字节(SQL[位])) ++位;
-    if (!SQL词相等(SQL.substr(词起, 位 - 词起), "ESCAPE")) return false;
+    if (!SQL词相等(SQL.substr(词起, 位 - 词起), "UESCAPE")) return false;
     if (!跳过SQL空白和注释(SQL, 位)) return false;
     std::string 值;
     if (!读SQL字符串常量(SQL, 位, 值)) return false;
+    子句尾位 = 位;
+    if (值.size() == 1 && UESCAPE字节合法(static_cast<unsigned char>(值[0]))) {
+        转义符 = 值[0];
+    }
+    return true;
+}
+
+// 读取 U&'...'（含可选 UESCAPE 子句）形式的字符串常量并解码；位指向 U/u 字符，成功后停在字面量/UESCAPE 之后。
+bool 读U转义常量(std::string_view SQL, std::size_t& 位, std::string& 值) {
+    if (位 + 2 >= SQL.size() || (SQL[位] != 'U' && SQL[位] != 'u') ||
+        SQL[位 + 1] != '&' || SQL[位 + 2] != '\'') {
+        return false;
+    }
+    位 += 3;  // 越过 U&'
+    std::string 原始;
+    原始.reserve(64);
+    while (位 < SQL.size()) {
+        if (SQL[位] != '\'') {
+            原始.push_back(SQL[位]);
+            ++位;
+            continue;
+        }
+        if (位 + 1 < SQL.size() && SQL[位 + 1] == '\'') {  // '' 转义
+            原始.push_back('\'');
+            位 += 2;
+            continue;
+        }
+        ++位;  // 越过结束引号
+        break;
+    }
+    char U转义符 = '\\';
+    std::size_t 子句尾 = 位;
+    if (取UESCAPE转义符(SQL, 位, U转义符, 子句尾)) 位 = 子句尾;
+    if (!解码U串内容(原始, U转义符, 值)) 值 = 原始;
+    return true;
+}
+
+// LIKE 'pat' 后可选 ESCAPE 'x' / E'x' / U&'...' / $tag$x$tag$，常量可被括号包裹：
+// 只前瞻识别，子句尾位用于跳过转义符字面量（它本身不是查询值）。
+bool 取LIKE显式ESCAPE(std::string_view SQL, std::size_t 起始位, std::string& 转义串,
+                       std::size_t& 子句尾位) {
+    std::size_t 位 = 起始位;
+    // 模式表达式可被括号包裹：LIKE ('%.exe') ESCAPE '!' 的 ESCAPE 位于右括号之后。
+    while (true) {
+        if (!跳过SQL空白和注释(SQL, 位)) return false;
+        if (SQL[位] == ')') {
+            ++位;
+            continue;
+        }
+        break;
+    }
+    if (!SQL标识符字节(SQL[位])) return false;
+    const std::size_t 词起 = 位;
+    while (位 < SQL.size() && SQL标识符字节(SQL[位])) ++位;
+    if (!SQL词相等(SQL.substr(词起, 位 - 词起), "ESCAPE")) return false;
+    std::string 值;
+    bool 已读 = false;
+    // ESCAPE 常量本身也可能被括号包裹：ESCAPE ('!') / ESCAPE (E'!') / ESCAPE ($$!$$)。
+    while (!已读) {
+        if (!跳过SQL空白和注释(SQL, 位)) return false;
+        if (SQL[位] == '(') {
+            ++位;
+            continue;
+        }
+        if ((SQL[位] == 'U' || SQL[位] == 'u') && 位 + 2 < SQL.size() &&
+            SQL[位 + 1] == '&' && SQL[位 + 2] == '\'') {
+            if (!读U转义常量(SQL, 位, 值)) return false;
+            已读 = true;
+            break;
+        }
+        if (!读SQL字符串常量(SQL, 位, 值)) return false;
+        已读 = true;
+    }
     转义串 = std::move(值);
     子句尾位 = 位;
     return true;
@@ -573,6 +747,9 @@ std::vector<迅捷搜::匹配::匹配区间> 提取SQL高亮(std::string_view �
             continue;
         }
         if (字符 == '"') {  // 双引号标识符：整体跳过，内部关键字/引号不参与字面量解析
+            const bool 是U标识符 =
+                i >= 2 && (SQL[i - 2] == 'U' || SQL[i - 2] == 'u') && SQL[i - 1] == '&' &&
+                (i < 3 || !SQL标识符字节(SQL[i - 3]));
             ++i;
             while (i < 长度) {
                 if (SQL[i] != '"') {
@@ -585,6 +762,11 @@ std::vector<迅捷搜::匹配::匹配区间> 提取SQL高亮(std::string_view �
                 }
                 ++i;
                 break;
+            }
+            if (是U标识符) {
+                char 忽略转义符 = '\\';
+                std::size_t 子句尾 = i;
+                if (取UESCAPE转义符(SQL, i, 忽略转义符, 子句尾)) i = 子句尾;
             }
             当前词.clear();
             正在累积单词 = false;
@@ -618,6 +800,36 @@ std::vector<迅捷搜::匹配::匹配区间> 提取SQL高亮(std::string_view �
             ++i;
             continue;
         }
+        if (!正在累积单词 && (字符 == 'U' || 字符 == 'u') && i + 2 < 长度 &&
+            SQL[i + 1] == '&' && SQL[i + 2] == '\'') {
+            i += 3;  // 越过 U&' 前缀，保留其前面的关键字（LIKE/ILIKE 等）
+            std::string 原始;
+            原始.reserve(64);
+            while (i < 长度) {
+                if (SQL[i] != '\'') {
+                    原始.push_back(SQL[i]);
+                    ++i;
+                    continue;
+                }
+                if (i + 1 < 长度 && SQL[i + 1] == '\'') {  // '' 转义
+                    原始.push_back('\'');
+                    i += 2;
+                    continue;
+                }
+                ++i;  // 越过结束引号
+                break;
+            }
+            char U转义符 = '\\';
+            std::size_t 子句尾 = i;
+            if (取UESCAPE转义符(SQL, i, U转义符, 子句尾)) i = 子句尾;
+            std::string 字面量;
+            if (!解码U串内容(原始, U转义符, 字面量)) 字面量 = 原始;
+            追加续接普通字符串(SQL, i, 字面量);
+            收集字面量片段(字面量, 当前词, i);
+            当前词.clear();
+            正在累积单词 = false;
+            continue;
+        }
         bool 是E串 = false;
         if (!正在累积单词 && (字符 == 'E' || 字符 == 'e') && i + 1 < 长度 &&
             SQL[i + 1] == '\'') {
@@ -646,6 +858,7 @@ std::vector<迅捷搜::匹配::匹配区间> 提取SQL高亮(std::string_view �
                 ++i;  // 越过结束引号
                 break;
             }
+            if (!是E串) 追加续接普通字符串(SQL, i, 字面量);
             收集字面量片段(字面量, 当前词, i);
             当前词.clear();
             正在累积单词 = false;
@@ -678,7 +891,12 @@ std::vector<迅捷搜::匹配::匹配区间> 提取SQL高亮(std::string_view �
             ++i;
             continue;
         }
-        当前词.clear();  // 其他符号(= < ( ) , ; 等)：当前词作废
+        if (字符 == '(') {  // 括号包裹模式常量时保留前面的 LIKE/ILIKE/~/~~ 关键字
+            正在累积单词 = false;
+            ++i;
+            continue;
+        }
+        当前词.clear();  // 其他符号(= < ) , ; 等)：当前词作废
         正在累积单词 = false;
         ++i;
     }
