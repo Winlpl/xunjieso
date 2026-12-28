@@ -81,9 +81,13 @@ bool 盘符自动同步已开(xjs_engine* 引擎, const std::string& 键) {
 // std::filesystem 递归。除 "C:\\" 外也接受 "C:"/"C:/"（语义同为卷根）。
 // 卷根判定（"C:" / "C:\" / "C:/"）：文件夹根一律不算卷根。
 bool 是卷根路径(const std::filesystem::path& 根) {
-    const std::string 文本 = 根.string();
-    return (文本.size() == 2 && 文本[1] == ':') ||
-           (文本.size() == 3 && 文本[1] == ':' && (文本[2] == '\\' || 文本[2] == '/'));
+    // 不读 path::string()：Windows 的 string() 走 ANSI 代码页（路径含非本地编码字符会抛
+    // system_error）；这里只需要比较盘符/分隔符，直接读 native()（Windows=wchar_t，POSIX=char）。
+    const auto 文本 = 根.native();
+    using 字符 = std::filesystem::path::value_type;
+    return (文本.size() == 2 && 文本[1] == 字符(':')) ||
+           (文本.size() == 3 && 文本[1] == 字符(':') &&
+            (文本[2] == 字符('\\') || 文本[2] == 字符('/')));
 }
 
 bool 扫描根路径(xjs_engine* 引擎, std::unordered_map<std::string, std::int32_t>& 目录表,

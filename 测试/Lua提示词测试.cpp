@@ -46,7 +46,7 @@ int main() {
         {1, 33723, 0x73ED049D21871C4FULL, "# Lua 执行模式"},
         {2, 38957, 0x0EAC91D9E1E8BC1CULL, "# Lua 脚本提示词合集"},
         // 金值按 Lua/Lua提示词资源.cpp 实测重算（该资源是唯一权威，原稿 Markdown 已不在库内）。
-        {3, 23674, 0xF8DB20290B1CF6EBULL, "# 迅捷搜 SQL 文件搜索指南"},
+        {3, 24407, 0x05457B0BC9D971BEULL, "# 迅捷搜 SQL 文件搜索指南"},
     };
 
     const char *指针[4] = {};

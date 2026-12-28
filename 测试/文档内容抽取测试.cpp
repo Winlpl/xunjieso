@@ -955,10 +955,11 @@ void 测试引擎端到端() {
     const fs::path 根 = fs::current_path() / 从UTF8("xjs_doc_extract_" + std::to_string(时间));
     fs::remove_all(根, 错误);
     fs::create_directories(根, 错误);
-    auto 写文件 = [&](const std::string& 名, const std::string& 内容) {
-        std::ofstream 文件(根 / 从UTF8(名), std::ios::binary | std::ios::trunc);
+    auto 写文件到 = [&](const fs::path& 路径, const std::string& 内容) {
+        std::ofstream 文件(路径, std::ios::binary | std::ios::trunc);
         文件.write(内容.data(), static_cast<std::streamsize>(内容.size()));
     };
+    auto 写文件 = [&](const std::string& 名, const std::string& 内容) { 写文件到(根 / 从UTF8(名), 内容); };
     写文件("报告.docx", 造WordXML夹具("独特苹果关键词DOCX"));
     写文件("表格.xlsx", 造ExcelXML夹具("独特香蕉关键词XLSX"));
     写文件("旧文档.doc", 造Word二进制("独特旧文档关键词DOC"));
@@ -969,6 +970,20 @@ void 测试引擎端到端() {
     写文件("特殊.cust", "独特绕过白名单词BYPASS");
     写文件("伪装.docx", "伪装关键词不是压缩包也不是复合文档");
     写文件("损坏.docx", "PK\x03\x04损坏的压缩包内容");
+    // 回归：不同目录下的同名目录/同名文件（如 node_modules/node_modules、多个 index.js）必须共享名字池槽位，
+    // 否则按路径反查会因行引用的槽位与查重槽位不一致而失败；顺带覆盖深层相对路径的父链拼接。
+    const fs::path 重复甲目录 = 根 / 从UTF8("重复甲") / 从UTF8("子");
+    const fs::path 重复乙目录 = 根 / 从UTF8("重复乙") / 从UTF8("子");
+    fs::create_directories(重复甲目录, 错误);
+    fs::create_directories(重复乙目录, 错误);
+    写文件到(重复甲目录 / 从UTF8("同名.txt"), "重复目录甲独特内容");
+    写文件到(重复乙目录 / 从UTF8("同名.txt"), "重复目录乙独特内容");
+    auto 转路径串 = [](const fs::path& 路径) {
+        const std::u8string 字节 = 路径.u8string();
+        return std::string(字节.begin(), 字节.end());
+    };
+    const std::string 重复甲路径 = 转路径串(重复甲目录 / 从UTF8("同名.txt"));
+    const std::string 重复乙路径 = 转路径串(重复乙目录 / 从UTF8("同名.txt"));
 
     std::string 转义;
     const std::u8string 根UTF8 = 根.u8string();
@@ -1005,6 +1020,12 @@ void 测试引擎端到端() {
     }
     断言(xjs_db_ScanPath(引擎, 路径JSON.c_str(), FALSE) == TRUE, "端到端：扫描夹具目录");
     断言(xjs_db_GetFileCount(引擎) >= 9, "端到端：夹具入库数量");
+    {
+        const int 重复甲ID = xjs_db_GetFileIdByPath(引擎, 重复甲路径.c_str());
+        const int 重复乙ID = xjs_db_GetFileIdByPath(引擎, 重复乙路径.c_str());
+        断言(重复甲ID >= 0 && 重复乙ID >= 0 && 重复甲ID != 重复乙ID,
+             "端到端：不同目录同名目录与同名文件按路径反查命中且互相区分");
+    }
 
     xjs_result* 结果 = xjs_result_Create(引擎);
     断言(结果 != nullptr, "端到端：创建结果对象");

@@ -36,7 +36,7 @@ void 触发枚举分区(xjs_engine* 引擎, char 盘符) {
 }  // namespace
 
 bool 尝试平台扫描根(xjs_engine* 引擎, const std::filesystem::path& 根) {
-    const std::string 根文本 = 根.string();
+    const std::string 根文本 = 路径转UTF8(根);
     const char 根盘符 = 根文本.empty() ? '?' : static_cast<char>(
         std::toupper(static_cast<unsigned char>(根文本[0])));
     引擎->当前枚举盘符.store(根盘符, std::memory_order_relaxed);

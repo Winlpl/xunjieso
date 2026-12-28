@@ -127,7 +127,7 @@ bool 扫描路径_执行(xjs_engine* engine, const std::vector<std::filesystem::
             std::vector<std::string> 本次卷根键;
             for (const auto& 根 : 根列表) {
                 if (!是卷根路径(根)) continue;
-                const std::string 文本 = 根.string();
+                const std::string 文本 = 路径转UTF8(根);
                 if (文本.empty() ||
                     !std::isalpha(static_cast<unsigned char>(文本.front()))) {
                     continue;
@@ -225,7 +225,7 @@ bool 扫描路径_执行(xjs_engine* engine, const std::vector<std::filesystem::
             engine->索引已重建 = true;
         }
         for (const auto& 根 : 根列表) {
-            const std::string 文本 = 根.string();
+            const std::string 文本 = 路径转UTF8(根);
             if (文本.empty()) continue;
             删除路径子树_无锁(engine, 文本.c_str());
         }
@@ -242,7 +242,7 @@ bool 扫描路径_执行(xjs_engine* engine, const std::vector<std::filesystem::
             std::lock_guard<std::mutex> 锁(engine->同步状态锁);
             for (const auto& 根 : 根列表) {
                 if (!是卷根路径(根)) continue;   // 文件夹根不登记整盘监听
-                const std::string 文本 = 根.string();
+                const std::string 文本 = 路径转UTF8(根);
                 if (文本.empty() ||
                     !std::isalpha(static_cast<unsigned char>(文本.front()))) {
                     continue;
@@ -267,7 +267,7 @@ bool 扫描路径_执行(xjs_engine* engine, const std::vector<std::filesystem::
         if (含卷根 && engine->同步自动启动.load(std::memory_order_acquire)) {
             for (const auto& 根 : 根列表) {
                 if (!是卷根路径(根)) continue;
-                const std::string 文本 = 根.string();
+                const std::string 文本 = 路径转UTF8(根);
                 if (文本.empty() || !std::isalpha(static_cast<unsigned char>(文本.front()))) continue;
                 const char 字母 = static_cast<char>(std::toupper(static_cast<unsigned char>(文本.front())));
                 std::string 盘符(1, 字母);
@@ -426,7 +426,7 @@ bool 扫描路径_执行(xjs_engine* engine, const std::vector<std::filesystem::
             std::lock_guard<std::mutex> 锁(engine->同步状态锁);
             for (const auto& 根 : 根列表) {
                 if (!是卷根路径(根)) continue;
-                const std::string 文本 = 根.string();
+                const std::string 文本 = 路径转UTF8(根);
                 if (文本.empty() ||
                     !std::isalpha(static_cast<unsigned char>(文本.front()))) {
                     continue;

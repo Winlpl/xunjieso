@@ -95,7 +95,9 @@ std::int32_t 确保目录行(xjs_engine* 引擎, std::unordered_map<std::string,
     const std::int32_t ID = 引擎->数据库->分配ID();
     if (ID < 0) return -1;
     引擎->自定义字段.删除文件ID(ID);
-    const std::int32_t 名槽 = 引擎->文件名池.新建_唯一(名称);
+    // 必须按文本去重共享名字槽（与 MFT/同步入库一致）：新建_唯一 会让不同目录的同名目录/文件
+    // 各占独立槽位，而按路径反查走 查找文本 命中的槽位，导致这类路径的 GetFileIdByPath 失败。
+    const std::int32_t 名槽 = 引擎->文件名池.新建(名称);
     引擎->数据库->置文件名索引(ID, 名槽);
     引擎->数据库->写字段(ID, 迅捷搜::存储::字段_文件类型, 255);
     引擎->数据库->写字段(ID, 迅捷搜::存储::字段_父索引, 父);
@@ -123,7 +125,7 @@ std::int32_t 添加文件行(xjs_engine* 引擎, std::unordered_map<std::string,
     if (ID < 0) return -1;
     引擎->自定义字段.删除文件ID(ID);
     const std::string 名称 = 路径UTF8(文件.filename());
-    const std::int32_t 名槽 = 引擎->文件名池.新建_唯一(名称);
+    const std::int32_t 名槽 = 引擎->文件名池.新建(名称);  // 同名文件共享槽位（理由同 确保目录行）
     引擎->数据库->置文件名索引(ID, 名槽);
     引擎->数据库->写字段(ID, 迅捷搜::存储::字段_文件类型, 1);  // 非 NTFS 遍历的未知类型兜底
     引擎->数据库->写字段(ID, 迅捷搜::存储::字段_父索引, 父);
@@ -170,7 +172,7 @@ bool 扫描一条根路径(xjs_engine* 引擎, std::unordered_map<std::string, s
     if constexpr (迅捷搜::平台::平台有应用包目录()) {
         // 用户直接 ScanPath 一个包（.app/.framework/…）时按叶子项入库，不展开 Contents。
         if (std::filesystem::is_directory(根, 错误) &&
-            迅捷搜::平台::是应用包目录名(根.lexically_normal().filename().string())) {
+            迅捷搜::平台::是应用包目录名(路径UTF8(根.lexically_normal().filename()))) {
             添加文件行(引擎, 目录表, 根, 当前时间, true);
             记一条();
             return true;
@@ -193,7 +195,7 @@ bool 扫描一条根路径(xjs_engine* 引擎, std::unordered_map<std::string, s
         }
         if (是目录) {
             if constexpr (迅捷搜::平台::平台有应用包目录()) {
-                if (迅捷搜::平台::是应用包目录名(项.path().filename().string())) {
+                if (迅捷搜::平台::是应用包目录名(路径UTF8(项.path().filename()))) {
                     添加文件行(引擎, 目录表, 项.path(), 当前时间, true);
                     迭代.disable_recursion_pending();  // 包是叶子，不展开 .app/Contents 等内部
                 } else {
