@@ -89,7 +89,8 @@ enum class 分组函数 : std::uint8_t { 无, MD5, DATE_TRUNC };
 聚合函数 函数名到聚合函数(std::string_view 名);
 
 // 解析一个聚合函数调用（count/sum/avg/min/max），供 SELECT 与 HAVING 共用
-bool 解析聚合函数项(const 公共::JSON值 *funcCall, 聚合项 &输出, std::string &错误);
+bool 解析聚合函数项(const 公共::JSON值 *funcCall, 聚合项 &输出, std::string &错误,
+                    int *错误位置 = nullptr);
 
 struct 分组项 {
     // 事实源：通用表达式键
@@ -136,9 +137,9 @@ struct 聚合计划 {
 // 解析 GROUP BY / 聚合函数 / DISTINCT。非聚合查询返回成功且计划为空（是否聚合查询=false）。
 bool 解析聚合(std::string_view ASTJSON, 聚合计划 &输出, std::string &错误, int &错误字节位置);
 
-// A_Const → 输出文本（sval 原文 / ival 十进制 / boolval / fval；实现住 查询计划.cpp）。
+// A_Const → 输出文本（sval 原文 / ival 十进制 / boolval / fval）；不支持的常量形态返回 false。
 // CASE 分组键的 THEN/ELSE 与 SELECT 投影共用同一份常量文本口径。
-std::string 取常量文本值(const 公共::JSON值 *常量节点);
+bool 取常量文本值(const 公共::JSON值 *常量节点, std::string &输出文本);
 
 // 已持有解析后的 AST JSON 根节点时的直通版（装配层一次 解析SQL 喂三处，免重复解析）。
 bool 解析聚合_自AST(const 公共::JSON值 &AST根, 聚合计划 &输出, std::string &错误,

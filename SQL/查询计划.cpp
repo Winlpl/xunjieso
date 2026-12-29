@@ -37,6 +37,52 @@ bool 取函数首列(const JSON值 *funcCall, 列类型 &列) {
     return 取函数第列(funcCall, 0, 列);
 }
 
+列参数读取结果 读取列节点(const JSON值 *节点) {
+    列参数读取结果 结果;
+    if (节点 == nullptr) {
+        结果.状态 = 列参数读取结果::状态::缺参数;
+        return 结果;
+    }
+    const JSON值 *列引用 = 取对象(节点, "ColumnRef");
+    if (列引用 == nullptr) {
+        结果.状态 = 列参数读取结果::状态::不是列引用;
+        结果.位置 = 取位置(节点);
+        return 结果;
+    }
+    const JSON值 *fields = 取对象(列引用, "fields");
+    if (fields == nullptr || fields->类型 != JSON类型::数组 || fields->数组.empty()) {
+        结果.状态 = 列参数读取结果::状态::列名为空;
+        结果.位置 = 取位置(列引用);
+        if (结果.位置 < 0) 结果.位置 = 取位置(节点);
+        return 结果;
+    }
+    const JSON值 *名 = 取对象(&fields->数组.back(), "String");
+    const std::string_view 文本 = (名 != nullptr) ? 名->取文本("sval")
+                                                  : fields->数组.back().取文本("sval");
+    结果.列 = 列名到类型(文本);
+    if (结果.列 == 列类型::未知) {
+        结果.状态 = 列参数读取结果::状态::未知列;
+        结果.列名 = std::string(文本);
+        结果.位置 = 取位置(列引用);
+        if (结果.位置 < 0) 结果.位置 = 取位置(节点);
+        return 结果;
+    }
+    结果.状态 = 列参数读取结果::状态::成功;
+    结果.位置 = 取位置(列引用);
+    return 结果;
+}
+
+列参数读取结果 读取列参数(const JSON值 *调用节点, std::size_t 序号) {
+    const JSON值 *args = 取对象(调用节点, "args");
+    if (args == nullptr || args->类型 != JSON类型::数组 || args->数组.size() <= 序号) {
+        列参数读取结果 结果;
+        结果.状态 = 列参数读取结果::状态::缺参数;
+        结果.位置 = 取位置(调用节点);
+        return 结果;
+    }
+    return 读取列节点(&args->数组[序号]);
+}
+
 // 直接列引用节点（ColumnRef）→ 列类型
 bool 取列引用类型(const JSON值 *node, 列类型 &列) {
     const JSON值 *colRef = 取对象(node, "ColumnRef");
@@ -126,7 +172,11 @@ bool 解析查询计划_自AST(std::string_view SQL文本U8, const JSON值 &AST�
     输出 = SQL查询计划{};
     错误.clear();
     错误字节位置 = -1;
-    (void)SQL文本U8;  // 保留参数：错误位置换算需要原文，AST 内 location 已是字节偏移
+    // 与 编译SQL查询 / 搜索装配入口同口径：深嵌套在进入 AST 递归前先拒绝。
+    if (嵌套是否超限(SQL文本U8)) {
+        错误 = "SQL嵌套过深, 已拒绝解析";
+        return false;
+    }
 
     const JSON值 *stmts = 取对象(&AST根, "stmts");
     if (stmts == nullptr) {
@@ -140,6 +190,23 @@ bool 解析查询计划_自AST(std::string_view SQL文本U8, const JSON值 &AST�
     if (stmts->数组.size() > 1) {
         错误 = "不支持 PG SQL 特性：多语句串联";
         错误字节位置 = 取位置(&stmts->数组[1]);
+        if (错误字节位置 < 0) {
+            // RawStmt({"stmt":{...}}) 不是带 location 的节点：退到第二条语句的
+            // SELECT 目标/表节点（SELECT/UNION 都有），避免多语句错误恒为 -1。
+            const JSON值 *第二stmt = 取对象(&stmts->数组[1], "stmt");
+            const JSON值 *第二select = 取对象(第二stmt, "SelectStmt");
+            if (第二select != nullptr) {
+                const JSON值 *目标select = 第二select;
+                while (const JSON值 *larg = 取对象(目标select, "larg")) {
+                    const JSON值 *内层 = 取对象(larg, "SelectStmt");
+                    目标select = 内层 != nullptr ? 内层 : larg;
+                }
+                错误字节位置 = 取位置(取对象(目标select, "targetList"));
+                if (错误字节位置 < 0)
+                    错误字节位置 = 取位置(取对象(目标select, "fromClause"));
+            }
+            if (错误字节位置 < 0) 错误字节位置 = AST::找首个位置(第二stmt);
+        }
         return false;
     }
     const JSON值 *stmt = 取对象(&stmts->数组[0], "stmt");
@@ -147,6 +214,7 @@ bool 解析查询计划_自AST(std::string_view SQL文本U8, const JSON值 &AST�
     if (select == nullptr) {
         错误 = "不支持 PG SQL 特性：当前只支持SELECT";
         错误字节位置 = 取位置(stmt != nullptr ? stmt : &stmts->数组[0]);
+        if (错误字节位置 < 0) 错误字节位置 = AST::找首个位置(stmt);
         return false;
     }
     // 集合操作根（SETOP_UNION/INTERSECT/EXCEPT）自身没有 FROM/targetList，
@@ -168,10 +236,18 @@ bool 解析查询计划(std::string_view SQL文本U8, SQL查询计划 &输出, s
     错误.clear();
     错误字节位置 = -1;
 
+    // 预留：独立调用 解析查询计划 时也必须先拦深嵌套（PG 解析与后续 AST 递归无深度防护）。
+    if (嵌套是否超限(SQL文本U8)) {
+        错误 = "SQL嵌套过深, 已拒绝解析";
+        return false;
+    }
+
     const PG解析结果 解析 = 解析SQL(SQL文本U8);
     if (!解析.成功) {
         错误 = 解析.错误.消息.empty() ? "PG SQL解析失败" : 解析.错误.消息;
-        错误字节位置 = static_cast<int>(光标位置转字节偏移(SQL文本U8, 解析.错误.光标位置));
+        错误字节位置 = 解析.错误.光标位置 > 0
+                         ? static_cast<int>(光标位置转字节偏移(SQL文本U8, 解析.错误.光标位置))
+                         : -1;
         return false;
     }
 

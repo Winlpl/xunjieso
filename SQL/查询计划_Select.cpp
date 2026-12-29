@@ -11,6 +11,23 @@ namespace 迅捷搜::SQL {
 namespace 查询计划内部 {
 
 bool 解析Select节点(const JSON值 &select, SQL查询计划 &输出, std::string &错误, int &错误字节位置) {
+    // 顶层 WITH + 集合操作：集合根节点应接住 withClause 并在投影前给出明确拒绝，
+    // 否则子查询 FROM CTE 名会先被 校验主查询形态 报成“当前只支持FROM alltable”。
+    const std::string_view 根op = select.取文本("op");
+    if ((根op == "SETOP_UNION" || 根op == "SETOP_INTERSECT" || 根op == "SETOP_EXCEPT") &&
+        取对象(&select, "withClause") != nullptr &&
+        输出.集合操作 == 集合操作类型::无) {
+        错误 = "WITH/CTE 不支持 UNION/INTERSECT/EXCEPT 集合操作";
+        const JSON值 *左Select = &select;
+        while (const JSON值 *larg = 取对象(左Select, "larg")) {
+            const JSON值 *内层 = 取对象(larg, "SelectStmt");
+            左Select = 内层 != nullptr ? 内层 : larg;
+        }
+        错误字节位置 = 取位置(取对象(左Select, "targetList"));
+        if (错误字节位置 < 0) 错误字节位置 = 取位置(取对象(左Select, "fromClause"));
+        if (错误字节位置 < 0) 错误字节位置 = 取位置(&select);
+        return false;
+    }
     // 集合操作（可嵌套：INTERSECT 优先于 UNION，由 PG 决定树形）
     if (输出.集合操作 == 集合操作类型::无) {
         const std::string_view op = select.取文本("op");
@@ -42,6 +59,16 @@ bool 解析Select节点(const JSON值 &select, SQL查询计划 &输出, std::str
             错误 = "CTE数量必须为1(当前: " + std::to_string(ctes->数组.size()) +
                    ")，节点路径: withClause.ctes";
             错误字节位置 = 取位置(&ctes->数组[1]);
+            if (错误字节位置 < 0) {
+                // CommonTableExpr 本身无 location 时，退到第二个 CTE 的 SELECT 目标/表位置。
+                const JSON值 *第二CTE = 取对象(&ctes->数组[1], "CommonTableExpr");
+                const JSON值 *第二Select = 取对象(取对象(第二CTE, "ctequery"), "SelectStmt");
+                if (第二Select != nullptr) {
+                    错误字节位置 = 取位置(取对象(第二Select, "targetList"));
+                    if (错误字节位置 < 0) 错误字节位置 = 取位置(取对象(第二Select, "fromClause"));
+                }
+                if (错误字节位置 < 0) 错误字节位置 = AST::找首个位置(第二CTE);
+            }
             return false;
         }
         const JSON值 *cte = 取对象(&ctes->数组[0], "CommonTableExpr");
@@ -56,6 +83,19 @@ bool 解析Select节点(const JSON值 &select, SQL查询计划 &输出, std::str
         if (子Select == nullptr) {
             错误 = "CTE查询路径不存在: withClause.ctes[0].CommonTableExpr.ctequery.SelectStmt";
             错误字节位置 = 取位置(cte);
+            return false;
+        }
+        // 集合操作必须在 FROM/目标检查之前拒绝：UNION 根 SelectStmt 自身无 fromClause，
+        // 先查 FROM 会误报“CTE查询无FROM子句”并丢掉 UNION 的真实原因与位置。
+        if (子Select->取("op") != nullptr && 子Select->取文本("op") != "SETOP_NONE") {
+            错误 = "CTE 内不支持 UNION/INTERSECT/EXCEPT 集合操作(内联展开时会被丢弃)";
+            const JSON值 *左Select = 子Select;
+            while (const JSON值 *larg = 取对象(左Select, "larg")) {
+                const JSON值 *内层 = 取对象(larg, "SelectStmt");
+                左Select = 内层 != nullptr ? 内层 : larg;
+            }
+            错误字节位置 = 取位置(取对象(左Select, "targetList"));
+            if (错误字节位置 < 0) 错误字节位置 = 取位置(取对象(左Select, "fromClause"));
             return false;
         }
         // P2-36：旧源 rg_ZhanKaiCTE（vpkg_SQL编译.cpp:1295-1447）逐项独立拒绝，文案照抄。
@@ -99,6 +139,9 @@ bool 解析Select节点(const JSON值 &select, SQL查询计划 &输出, std::str
         if (取对象(子Select, "distinctClause") != nullptr) {
             错误 = "CTE 内不支持 DISTINCT(内联展开时会被丢弃,去重会失效); DISTINCT 请写在主查询";
             错误字节位置 = 取位置(取对象(子Select, "distinctClause"));
+            // 纯 DISTINCT 的 distinctClause 是 [{}]，无位置；退到 SELECT 目标节点。
+            if (错误字节位置 < 0) 错误字节位置 = 取位置(取对象(子Select, "targetList"));
+            if (错误字节位置 < 0) 错误字节位置 = 取位置(取对象(子Select, "fromClause"));
             return false;
         }
         if (取对象(子Select, "limitCount") != nullptr || 取对象(子Select, "limitOffset") != nullptr) {
@@ -106,11 +149,6 @@ bool 解析Select节点(const JSON值 &select, SQL查询计划 &输出, std::str
             错误字节位置 = 取位置(取对象(子Select, "limitCount") != nullptr
                                       ? 取对象(子Select, "limitCount")
                                       : 取对象(子Select, "limitOffset"));
-            return false;
-        }
-        if (子Select->取("op") != nullptr && 子Select->取文本("op") != "SETOP_NONE") {
-            错误 = "CTE 内不支持 UNION/INTERSECT/EXCEPT 集合操作(内联展开时会被丢弃)";
-            错误字节位置 = 取位置(子Select);
             return false;
         }
         if (取对象(子Select, "withClause") != nullptr) {
@@ -224,7 +262,7 @@ bool 解析Select节点(const JSON值 &select, SQL查询计划 &输出, std::str
         for (const 排序项 &项 : 输出.排序) {
             if (项.按聚合值) {
                 错误 = "集合操作后的 ORDER BY 不支持聚合函数";
-                错误字节位置 = 取位置(&select);
+                错误字节位置 = 项.位置;
                 return false;
             }
         }

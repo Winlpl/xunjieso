@@ -79,7 +79,7 @@ bool 绑定聚合排序键(std::vector<排序项> &排序, const 聚合计划 &�
                     }
                 }
                 错误 = "ORDER BY 序号/别名引用的 SELECT 聚合无法绑定";
-                错误字节位置 = -1;
+                错误字节位置 = 项.位置;
                 return false;
             }
             for (std::size_t i = 0; i < 聚合.聚合.size(); ++i) {
@@ -94,7 +94,7 @@ bool 绑定聚合排序键(std::vector<排序项> &排序, const 聚合计划 &�
             }
             if (项.聚合索引 < 0) {
                 错误 = "ORDER BY 聚合函数未找到对应的 SELECT/聚合计划项";
-                错误字节位置 = -1;
+                错误字节位置 = 项.位置;
                 return false;
             }
             continue;
@@ -104,7 +104,7 @@ bool 绑定聚合排序键(std::vector<排序项> &排序, const 聚合计划 &�
             // 非聚合查询：保持旧源口径（date_trunc('day',列) 原本不被接受；其余照原样）
             if (截断项 && 项.日期截断常量单位) {
                 错误 = "ORDER BY 函数只支持聚合函数（count/sum/avg/min/max）: date_trunc";
-                错误字节位置 = -1;
+                错误字节位置 = 项.位置;
                 return false;
             }
             continue;
@@ -125,7 +125,7 @@ bool 绑定聚合排序键(std::vector<排序项> &排序, const 聚合计划 &�
         if (命中) continue;
         if (截断项 && 项.日期截断常量单位) {
             错误 = "ORDER BY DATE_TRUNC 只能按 GROUP BY 中同单位同列的分组键排序（检查单位/列是否与 GROUP BY 一致）";
-            错误字节位置 = -1;
+            错误字节位置 = 项.位置;
             return false;
         }
         // 裸列 / DATE_TRUNC(列)（无单位）：见函数头注释的三条规则
@@ -157,12 +157,12 @@ bool 绑定聚合排序键(std::vector<排序项> &排序, const 聚合计划 &�
         }
         if (截断键数 > 1) {
             错误 = "ORDER BY 列对应多个 DATE_TRUNC 分组键（单位不同），请改用 DATE_TRUNC(单位,列) 指定";
-            错误字节位置 = -1;
+            错误字节位置 = 项.位置;
             return false;
         }
         错误 = "ORDER BY 列名必须出现在 GROUP BY 中，或改成按聚合值排序: ";
         错误 += 列类型到列名(项.列);
-        错误字节位置 = -1;
+        错误字节位置 = 项.位置;
         return false;
     }
     return true;

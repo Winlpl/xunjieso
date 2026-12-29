@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <string>
 
+#include "SQL词法工具.h"
 #include "pg_query.h"
 
 namespace 迅捷搜::SQL {
@@ -15,15 +16,23 @@ std::string 复制或空(const char *指针) {
     return 指针 != nullptr ? std::string(指针) : std::string();
 }
 
-bool 是标识符字符(char 字符) {
-    return std::isalnum(static_cast<unsigned char>(字符)) != 0 || 字符 == '_';
-}
-
 }  // namespace
 
 PG解析结果 解析SQL(std::string_view 文本) {
     PG解析结果 结果;
-    // pg_query_parse 需要 NUL 结尾；SQL 文本里允许出现 \0 吗？不允许（PG 解析器按 C 串走）
+    // pg_query_parse 需要 NUL 结尾且按 C 串读取：若原文夹带 '\0'，其后的 SQL 会被
+    // 静默丢弃（甚至可能把截断后的前缀当成合法查询执行）。必须在入口明确拒绝。
+    if (const std::size_t 空字节 = 文本.find('\0'); 空字节 != std::string_view::npos) {
+        int 字符位置 = 1;
+        for (std::size_t i = 0; i < 空字节; ++i) {
+            if ((static_cast<unsigned char>(文本[i]) & 0xC0u) != 0x80u) ++字符位置;
+        }
+        结果.成功 = false;
+        结果.错误.存在 = true;
+        结果.错误.消息 = "SQL 文本包含非法空字符 (NUL)";
+        结果.错误.光标位置 = 字符位置;
+        return 结果;
+    }
     std::string 缓冲{文本};
     PgQueryParseResult 原始 = pg_query_parse(缓冲.c_str());
     if (原始.error != nullptr) {
@@ -65,69 +74,78 @@ std::size_t 光标位置转字节偏移(std::string_view 文本, int 光标位�
 }
 
 bool 嵌套是否超限(std::string_view 文本, int 最大括号深度, int 最大NOT数) {
+    using namespace 词法;
     int 深度 = 0;
     int NOT数 = 0;
     int CASE数 = 0;
-    for (std::size_t i = 0; i < 文本.size(); ++i) {
+    for (std::size_t i = 0; i < 文本.size();) {
         const char 当前 = 文本[i];
-        // 跳过字符串字面量：里面的括号/NOT 不计入
-        if (当前 == '"' || 当前 == '\'') {
-            const char 引号 = 当前;
-            ++i;
-            while (i < 文本.size()) {
-                if (文本[i] == '\\' && i + 1 < 文本.size()) {
-                    i += 2;
-                    continue;
-                }
-                if (文本[i] == 引号) {
-                    if (i + 1 < 文本.size() && 文本[i + 1] == 引号) {
-                        i += 2;  // SQL 里 '' 是转义的单引号
-                        continue;
-                    }
-                    break;
-                }
-                ++i;
-            }
+        // 跳过注释与各类字面量/标识符：里面的括号、CASE、NOT 不是 SQL 结构。
+        if (当前 == '/' && i + 1 < 文本.size() && 文本[i + 1] == '*') {
+            i = 跳块注释(文本, i);
             continue;
+        }
+        if (当前 == '-' && i + 1 < 文本.size() && 文本[i + 1] == '-') {
+            i = 跳行注释(文本, i);
+            continue;
+        }
+        if (当前 == '\'') {
+            i = 跳单引号串(文本, i);
+            continue;
+        }
+        if (当前 == '"') {
+            i = 跳双引号(文本, i);
+            continue;
+        }
+        if (当前 == '$') {
+            const std::size_t 之后 = 跳美元引号(文本, i);
+            if (之后 != i) {
+                i = 之后;
+                continue;
+            }
         }
         if (当前 == '(') {
             ++深度;
             if (深度 > 最大括号深度) {
                 return true;
             }
+            ++i;
         } else if (当前 == ')') {
             if (深度 > 0) {
                 --深度;
             }
+            ++i;
         } else if (当前 == 'C' || 当前 == 'c') {
             // P2-36：CASE 数量 > 128 直接短路；词边界把 '_' 也当标识符字符。
             if (i + 3 < 文本.size() &&
                 (文本[i + 1] == 'A' || 文本[i + 1] == 'a') &&
                 (文本[i + 2] == 'S' || 文本[i + 2] == 's') &&
-                (文本[i + 3] == 'E' || 文本[i + 3] == 'e')) {
-                const bool 词首 = (i == 0) || !是标识符字符(文本[i - 1]);
-                const bool 词尾 = (i + 4 >= 文本.size()) || !是标识符字符(文本[i + 4]);
-                if (词首 && 词尾) {
-                    ++CASE数;
-                    if (CASE数 > 128) {
-                        return true;
-                    }
-                    i += 3;
+                (文本[i + 3] == 'E' || 文本[i + 3] == 'e') &&
+                (i == 0 || !是标识符字符(文本[i - 1])) &&
+                (i + 4 >= 文本.size() || !是标识符字符(文本[i + 4]))) {
+                ++CASE数;
+                if (CASE数 > 128) {
+                    return true;
                 }
+                i += 4;
+            } else {
+                ++i;
             }
         } else if (当前 == 'N' || 当前 == 'n') {
             if (i + 2 < 文本.size() && (文本[i + 1] == 'O' || 文本[i + 1] == 'o') &&
-                (文本[i + 2] == 'T' || 文本[i + 2] == 't')) {
-                const bool 词首 = (i == 0) || !是标识符字符(文本[i - 1]);
-                const bool 词尾 = (i + 3 >= 文本.size()) || !是标识符字符(文本[i + 3]);
-                if (词首 && 词尾) {
-                    ++NOT数;
-                    if (NOT数 > 最大NOT数) {
-                        return true;
-                    }
-                    i += 2;
+                (文本[i + 2] == 'T' || 文本[i + 2] == 't') &&
+                (i == 0 || !是标识符字符(文本[i - 1])) &&
+                (i + 3 >= 文本.size() || !是标识符字符(文本[i + 3]))) {
+                ++NOT数;
+                if (NOT数 > 最大NOT数) {
+                    return true;
                 }
+                i += 3;
+            } else {
+                ++i;
             }
+        } else {
+            ++i;
         }
     }
     return false;

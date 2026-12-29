@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
@@ -28,11 +29,19 @@ using 公共::JSON值;
 using AST::取对象;
 using AST::取函数名末段;
 using AST::取函数参数;
+using AST::取函数多余参数;
 using AST::取位置;
 
 // A_Const 整数；统一走 AST::取常量整数，零值字段 / fval / int64 溢出同一口径。
 bool 取常量整数(const JSON值 *常量节点, std::int64_t &值) {
     return AST::取常量整数(常量节点, 值);
+}
+
+// 记录最先命中的具体失败节点（最深优先），供 GROUP BY / SELECT 标量表达式错误高亮。
+void 记录错误位置(int *错误位置, const JSON值 *节点) {
+    if (错误位置 == nullptr || *错误位置 >= 0 || 节点 == nullptr) return;
+    const int 位置 = 取位置(节点);
+    if (位置 >= 0) *错误位置 = 位置;
 }
 
 // 旧源 SQL时间截断单位 的文本映射（SQL数据类型:1116-1120）
@@ -66,7 +75,7 @@ std::string_view 单位名到中文(时间截断单位 单位) {
     if (名 == "lower") return 标量函数::小写;
     if (名 == "upper") return 标量函数::大写;
     if (名 == "md5") return 标量函数::MD5;
-    if (名 == "length") return 标量函数::长度;
+    if (名 == "length" || 名 == "char_length" || 名 == "character_length") return 标量函数::长度;
     if (名 == "octet_length") return 标量函数::字节长度;
     if (名 == "date_trunc") return 标量函数::日期截断;
     if (名 == "substring" || 名 == "substr") return 标量函数::子串;
@@ -75,11 +84,15 @@ std::string_view 单位名到中文(时间截断单位 单位) {
 }
 
 std::string 数字文本(double 值) {
-    if (值 == static_cast<long long>(值)) {
-        return std::to_string(static_cast<long long>(值));
+    // 旧实现直接 static_cast<long long>(值) 在 |值| ≥ 2^63 时是 UB；
+    // 仅在 int64 安全区间内按整数输出，其余走有限性检查后的浮点文本裁剪。
+    if (std::isfinite(值) && 值 >= -9223372036854775808.0 &&
+        值 < 9223372036854775808.0 && std::trunc(值) == 值) {
+        return std::to_string(双精度饱和转整数(值));
     }
     std::string 文本 = std::to_string(值);
-    文本.erase(文本.find_last_not_of('0') + 1, std::string::npos);
+    const auto 尾零 = 文本.find_last_not_of('0');
+    文本.erase(尾零 == std::string::npos ? 0 : 尾零 + 1, std::string::npos);
     if (!文本.empty() && 文本.back() == '.') 文本.pop_back();
     return 文本;
 }
@@ -160,17 +173,61 @@ std::string UTF8截取(std::string_view 文本, std::int64_t 起点, std::int64_
     return std::string(子串视图(文本, 起点, 长度));
 }
 
-bool 编译标量表达式_内部(const JSON值 &节点, 标量表达式 &输出, std::string &错误);
+bool 编译标量表达式_内部(const JSON值 &节点, 标量表达式 &输出, std::string &错误,
+                          int *错误位置);
 
-bool 编译函数表达式(const JSON值 &节点, 标量表达式 &输出, std::string &错误) {
+// CAST(... AS INTEGER) 的参数若可能产出文本，运行期 strtoll 会把非法文本静默折 0/截断；
+// 编译期直接把文本类表达式拒掉（数值列、合法数值常量、LENGTH/OCTET_LENGTH 及整数 CAST 仍允许）。
+bool 表达式结果可能为文本(const 标量表达式 &表达式) {
+    switch (表达式.类型) {
+        case 表达式节点类型::常量:
+            return 表达式.常量.是文本 && !表达式.常量.是浮点 && !表达式.常量.是空值;
+        case 表达式节点类型::列:
+            return 是否文本列(表达式.列);
+        case 表达式节点类型::条件:
+            for (const 标量表达式 &参数 : 表达式.参数) {
+                if (表达式结果可能为文本(参数)) return true;
+            }
+            return false;
+        case 表达式节点类型::函数:
+            switch (表达式.函数) {
+                case 标量函数::小写:
+                case 标量函数::大写:
+                case 标量函数::大写子串:
+                case 标量函数::MD5:
+                case 标量函数::日期截断:
+                case 标量函数::子串:
+                    return true;
+                case 标量函数::长度:
+                case 标量函数::字节长度:
+                    return false;
+                case 标量函数::类型转换:
+                    return 表达式.参数2 != 1;
+                case 标量函数::合并空:
+                case 标量函数::空值如果相等:
+                    for (const 标量表达式 &参数 : 表达式.参数) {
+                        if (表达式结果可能为文本(参数)) return true;
+                    }
+                    return false;
+                default:
+                    return false;
+            }
+    }
+    return false;
+}
+
+bool 编译函数表达式(const JSON值 &节点, 标量表达式 &输出, std::string &错误,
+                    int *错误位置) {
     const JSON值 *fc = 取对象(&节点, "FuncCall");
     if (fc == nullptr) return false;
     if (取对象(fc, "over") != nullptr) {
         错误 = "窗口函数 OVER 暂不支持";
+        记录错误位置(错误位置, fc);
         return false;
     }
     if (取对象(fc, "agg_filter") != nullptr) {
         错误 = "标量函数不支持 FILTER";
+        记录错误位置(错误位置, fc);
         return false;
     }
     const std::string_view 名 = 取函数名末段(fc);
@@ -179,56 +236,108 @@ bool 编译函数表达式(const JSON值 &节点, 标量表达式 &输出, std::
     输出.函数 = 函数名到标量(名);
     if (输出.函数 == 标量函数::无) {
         错误 = "GROUP BY 不支持该标量函数: " + std::string{名};
+        记录错误位置(错误位置, fc);
         return false;
     }
     if (输出.函数 == 标量函数::日期截断) {
-        const JSON值 *单位节点 = 取对象(取函数参数(fc, 0), "A_Const");
-        const JSON值 *单位内 = 取对象(单位节点, "sval");
-        std::string_view 单位文本;
-        if (单位内 != nullptr) {
-            单位文本 = (单位内->类型 == JSON类型::对象) ? 单位内->取文本("sval")
-                                                       : 单位内->字符串;
+        if (const JSON值 *多余 = 取函数多余参数(fc, 2)) {
+            错误 = "DATE_TRUNC 只支持两个参数";
+            记录错误位置(错误位置, 多余);
+            记录错误位置(错误位置, fc);
+            return false;
         }
+        const JSON值 *单位参数 = 取函数参数(fc, 0);
+        if (单位参数 == nullptr) {
+            错误 = "DATE_TRUNC 缺少单位参数";
+            记录错误位置(错误位置, fc);
+            return false;
+        }
+        const JSON值 *单位节点 = 取对象(单位参数, "A_Const");
+        if (单位节点 == nullptr) {
+            错误 = "DATE_TRUNC 单位必须是字符串常量";
+            记录错误位置(错误位置, 单位参数);
+            记录错误位置(错误位置, fc);
+            return false;
+        }
+        const JSON值 *单位内 = 取对象(单位节点, "sval");
+        if (单位内 == nullptr) {
+            错误 = "DATE_TRUNC 单位必须是字符串常量";
+            记录错误位置(错误位置, 单位参数);
+            记录错误位置(错误位置, fc);
+            return false;
+        }
+        std::string_view 单位文本;
+        单位文本 = (单位内->类型 == JSON类型::对象) ? 单位内->取文本("sval")
+                                                   : 单位内->字符串;
         输出.参数1 = static_cast<std::int64_t>(单位名到枚举(单位文本));
         if (输出.参数1 == static_cast<std::int64_t>(时间截断单位::无)) {
             错误 = "DATE_TRUNC 单位只支持 year/month/day/week/hour/quarter/half/weekday: " + std::string{单位文本};
+            记录错误位置(错误位置, 单位参数);
+            记录错误位置(错误位置, fc);
             return false;
         }
         const JSON值 *参数节点 = 取函数参数(fc, 1);
         if (参数节点 == nullptr) {
             错误 = "DATE_TRUNC 缺少目标列";
+            记录错误位置(错误位置, fc);
             return false;
         }
         标量表达式 参数;
-        if (!编译标量表达式_内部(*参数节点, 参数, 错误)) return false;
+        if (!编译标量表达式_内部(*参数节点, 参数, 错误, 错误位置)) {
+            记录错误位置(错误位置, 参数节点);
+            return false;
+        }
         if (参数.类型 != 表达式节点类型::列 ||
             !是否时间列(参数.列) || 是自定义时间列(参数.列)) {
             错误 = "DATE_TRUNC 目标必须是内置时间列(ModTime/CreateTime/AccessTime)";
+            记录错误位置(错误位置, 参数节点);
             return false;
         }
         输出.参数.push_back(std::move(参数));
         return true;
     }
     if (输出.函数 == 标量函数::子串) {
+        if (const JSON值 *多余 = 取函数多余参数(fc, 3)) {
+            错误 = "SUBSTRING 只支持最多三个参数";
+            记录错误位置(错误位置, 多余);
+            记录错误位置(错误位置, fc);
+            return false;
+        }
         const JSON值 *参数节点 = 取函数参数(fc, 0);
         if (参数节点 == nullptr) {
             错误 = "SUBSTRING 缺少目标表达式";
+            记录错误位置(错误位置, fc);
             return false;
         }
         标量表达式 参数;
-        if (!编译标量表达式_内部(*参数节点, 参数, 错误)) return false;
+        if (!编译标量表达式_内部(*参数节点, 参数, 错误, 错误位置)) {
+            记录错误位置(错误位置, 参数节点);
+            return false;
+        }
+        if (参数.类型 == 表达式节点类型::列 && !是否文本列(参数.列)) {
+            错误 = "SUBSTRING 目标必须是文本列";
+            记录错误位置(错误位置, 参数节点);
+            记录错误位置(错误位置, fc);
+            return false;
+        }
         输出.参数.push_back(std::move(参数));
         std::int64_t 起点 = 1;
         std::int64_t 长度 = 0;
-        if (const JSON值 *起点常量 = 取对象(取函数参数(fc, 1), "A_Const");
+        const JSON值 *起点参数 = 取函数参数(fc, 1);
+        if (const JSON值 *起点常量 = 取对象(起点参数, "A_Const");
             !取常量整数(起点常量, 起点)) {
             错误 = "SUBSTRING 起点必须是整数常量";
+            记录错误位置(错误位置, 起点参数);
+            记录错误位置(错误位置, fc);
             return false;
         }
-        const JSON值 *长度常量 = 取对象(取函数参数(fc, 2), "A_Const");
-        const bool 有长度 = 长度常量 != nullptr;
-        if (有长度 && (!取常量整数(长度常量, 长度) || 长度 < 0)) {
+        const JSON值 *长度参数 = 取函数参数(fc, 2);
+        const JSON值 *长度常量 = 取对象(长度参数, "A_Const");
+        const bool 有长度 = 长度参数 != nullptr;
+        if (有长度 && (长度常量 == nullptr || !取常量整数(长度常量, 长度) || 长度 < 0)) {
             错误 = "SUBSTRING 长度必须是非负整数常量";
+            记录错误位置(错误位置, 长度参数);
+            记录错误位置(错误位置, fc);
             return false;
         }
         子串范围参数(起点, 有长度, 长度, 输出.参数1, 输出.参数2);
@@ -236,43 +345,76 @@ bool 编译函数表达式(const JSON值 &节点, 标量表达式 &输出, std::
     }
     if (输出.函数 == 标量函数::合并空) {
         const JSON值 *args = 取对象(fc, "args");
-        if (args == nullptr || args->类型 != JSON类型::数组 || args->数组.empty()) {
-            错误 = "COALESCE 缺少参数";
+        if (args == nullptr || args->类型 != JSON类型::数组 || args->数组.size() < 2) {
+            错误 = "COALESCE 至少需要两个参数";
+            记录错误位置(错误位置, fc);
             return false;
         }
         if (args->数组.size() > 2) {
             错误 = "COALESCE 暂只支持两个参数";
+            记录错误位置(错误位置, &args->数组[2]);
+            记录错误位置(错误位置, fc);
             return false;
         }
         for (const JSON值 &参数节点 : args->数组) {
             标量表达式 参数;
-            if (!编译标量表达式_内部(参数节点, 参数, 错误)) return false;
+            if (!编译标量表达式_内部(参数节点, 参数, 错误, 错误位置)) {
+                记录错误位置(错误位置, &参数节点);
+                return false;
+            }
             输出.参数.push_back(std::move(参数));
         }
         return true;
     }
     // LOWER/UPPER/MD5/LENGTH/OCTET_LENGTH 等单参数函数
+    if (const JSON值 *多余 = 取函数多余参数(fc, 1)) {
+        错误 = "GROUP BY 标量函数 " + std::string{名} + " 只支持一个参数";
+        记录错误位置(错误位置, 多余);
+        记录错误位置(错误位置, fc);
+        return false;
+    }
     const JSON值 *参数节点 = 取函数参数(fc, 0);
     if (参数节点 == nullptr) {
         错误 = "函数缺少参数: " + std::string{名};
+        记录错误位置(错误位置, fc);
         return false;
     }
     标量表达式 参数;
-    if (!编译标量表达式_内部(*参数节点, 参数, 错误)) return false;
+    if (!编译标量表达式_内部(*参数节点, 参数, 错误, 错误位置)) {
+        记录错误位置(错误位置, 参数节点);
+        return false;
+    }
+    if (参数.类型 == 表达式节点类型::列 && !是否文本列(参数.列) &&
+        (输出.函数 == 标量函数::小写 || 输出.函数 == 标量函数::大写 ||
+         输出.函数 == 标量函数::大写子串 || 输出.函数 == 标量函数::MD5 ||
+         输出.函数 == 标量函数::长度 || 输出.函数 == 标量函数::字节长度)) {
+        错误 = "GROUP BY 标量函数仅支持文本列: " + std::string{名};
+        记录错误位置(错误位置, 参数节点);
+        记录错误位置(错误位置, fc);
+        return false;
+    }
     输出.参数.push_back(std::move(参数));
     return true;
 }
 
-bool 编译标量表达式_内部(const JSON值 &节点, 标量表达式 &输出, std::string &错误) {
-    if (取对象(&节点, "A_Const") != nullptr) {
+bool 编译标量表达式_内部(const JSON值 &节点, 标量表达式 &输出, std::string &错误,
+                          int *错误位置) {
+    if (const JSON值 *常量节点 = 取对象(&节点, "A_Const"); 常量节点 != nullptr) {
         输出 = 标量表达式{};
         输出.类型 = 表达式节点类型::常量;
-        return 编译常量值(取对象(&节点, "A_Const"), 输出.常量, 错误);
+        if (!编译常量值(常量节点, 输出.常量, 错误)) {
+            记录错误位置(错误位置, 常量节点);
+            记录错误位置(错误位置, &节点);
+            return false;
+        }
+        return true;
     }
     if (const JSON值 *col = 取对象(&节点, "ColumnRef")) {
         const JSON值 *fields = 取对象(col, "fields");
         if (fields == nullptr || fields->类型 != JSON类型::数组 || fields->数组.empty()) {
             错误 = "列名为空";
+            记录错误位置(错误位置, col);
+            记录错误位置(错误位置, &节点);
             return false;
         }
         const JSON值 *名 = 取对象(&fields->数组.back(), "String");
@@ -282,17 +424,21 @@ bool 编译标量表达式_内部(const JSON值 &节点, 标量表达式 &输出
         输出.列 = 列名到类型(文本);
         if (输出.列 == 列类型::未知) {
             错误 = "未知列名: " + std::string{文本};
+            记录错误位置(错误位置, col);
+            记录错误位置(错误位置, &节点);
             return false;
         }
         return true;
     }
-    if (取对象(&节点, "FuncCall") != nullptr) return 编译函数表达式(节点, 输出, 错误);
+    if (取对象(&节点, "FuncCall") != nullptr) return 编译函数表达式(节点, 输出, 错误, 错误位置);
     if (const JSON值 *条件表达式 = 取对象(&节点, "CaseExpr")) {
         输出 = 标量表达式{};
         输出.类型 = 表达式节点类型::条件;
         const JSON值 *分支们 = 取对象(条件表达式, "args");
         if (分支们 == nullptr || 分支们->类型 != JSON类型::数组 || 分支们->数组.empty()) {
             错误 = "CASE 缺少 WHEN 分支";
+            记录错误位置(错误位置, 条件表达式);
+            记录错误位置(错误位置, &节点);
             return false;
         }
         for (const JSON值 &分支节点 : 分支们->数组) {
@@ -301,6 +447,8 @@ bool 编译标量表达式_内部(const JSON值 &节点, 标量表达式 &输出
             const JSON值 *结果节点 = 取对象(条件当, "result");
             if (条件节点 == nullptr || 结果节点 == nullptr) {
                 错误 = "CASE 分支缺少条件或结果";
+                记录错误位置(错误位置, &分支节点);
+                记录错误位置(错误位置, 条件表达式);
                 return false;
             }
             std::string 条件错误;
@@ -308,17 +456,26 @@ bool 编译标量表达式_内部(const JSON值 &节点, 标量表达式 &输出
             auto 条件谓词 = 编译WHERE节点(*条件节点, 条件错误, 条件位置);
             if (!条件谓词) {
                 错误 = "CASE 条件不支持: " + 条件错误;
+                if (错误位置 != nullptr && *错误位置 < 0) {
+                    *错误位置 = 条件位置 >= 0 ? 条件位置 : 取位置(条件节点);
+                }
                 return false;
             }
             标量表达式 结果;
-            if (!编译标量表达式_内部(*结果节点, 结果, 错误)) return false;
+            if (!编译标量表达式_内部(*结果节点, 结果, 错误, 错误位置)) {
+                记录错误位置(错误位置, 结果节点);
+                return false;
+            }
             输出.条件.push_back(std::shared_ptr<谓词>(std::move(条件谓词)));
             输出.参数.push_back(std::move(结果));
         }
         标量表达式 兜底;
         const JSON值 *兜底节点 = 取对象(条件表达式, "defresult");
         if (兜底节点 != nullptr) {
-            if (!编译标量表达式_内部(*兜底节点, 兜底, 错误)) return false;
+            if (!编译标量表达式_内部(*兜底节点, 兜底, 错误, 错误位置)) {
+                记录错误位置(错误位置, 兜底节点);
+                return false;
+            }
         } else {
             兜底.类型 = 表达式节点类型::常量;
             兜底.常量.是文本 = true;
@@ -333,10 +490,15 @@ bool 编译标量表达式_内部(const JSON值 &节点, 标量表达式 &输出
         const JSON值 *参数节点 = 取对象(类型转换, "arg");
         if (参数节点 == nullptr) {
             错误 = "CAST 缺少参数";
+            记录错误位置(错误位置, 类型转换);
+            记录错误位置(错误位置, &节点);
             return false;
         }
         标量表达式 参数;
-        if (!编译标量表达式_内部(*参数节点, 参数, 错误)) return false;
+        if (!编译标量表达式_内部(*参数节点, 参数, 错误, 错误位置)) {
+            记录错误位置(错误位置, 参数节点);
+            return false;
+        }
         输出.参数.push_back(std::move(参数));
         const JSON值 *类型名 = 取对象(类型转换, "typeName");
         const JSON值 *名们 = 取对象(类型名, "names");
@@ -354,6 +516,45 @@ bool 编译标量表达式_内部(const JSON值 &节点, 标量表达式 &输出
             输出.参数2 = 2;
         } else {
             错误 = "CAST 目标类型不支持: " + std::string{目标类型};
+            记录错误位置(错误位置, 类型名);
+            记录错误位置(错误位置, 类型转换);
+            return false;
+        }
+        if (输出.参数2 == 1 && !输出.参数.empty() &&
+            输出.参数[0].类型 == 表达式节点类型::列 && 是否文本列(输出.参数[0].列)) {
+            错误 = "CAST 文本列为整数不支持，请先确认列内容为数值";
+            记录错误位置(错误位置, 参数节点);
+            记录错误位置(错误位置, 类型转换);
+            return false;
+        }
+        // 文本常量转整数：不能留给运行期 strtoll 静默折 0（'abc' → 0、'5x' → 5）。
+        // 只接受可选的 +/- 与十进制数字（允许首尾空白，与 PG 整数输入口径一致）。
+        if (输出.参数2 == 1 && !输出.参数.empty() &&
+            输出.参数[0].类型 == 表达式节点类型::常量 &&
+            输出.参数[0].常量.是文本 && !输出.参数[0].常量.是浮点 &&
+            !输出.参数[0].常量.是空值) {
+            std::string_view 原文 = 输出.参数[0].常量.文本;
+            auto 是空白 = [](char 字符) {
+                return 字符 == ' ' || 字符 == '\t' || 字符 == '\n' || 字符 == '\r' ||
+                       字符 == '\f' || 字符 == '\v';
+            };
+            while (!原文.empty() && 是空白(原文.front())) 原文.remove_prefix(1);
+            while (!原文.empty() && 是空白(原文.back())) 原文.remove_suffix(1);
+            std::int64_t 整数值 = 0;
+            if (!解析整数文本(原文, 整数值)) {
+                错误 = "CAST 文本常量不是合法整数: " + std::string{原文};
+                记录错误位置(错误位置, 参数节点);
+                记录错误位置(错误位置, 类型转换);
+                return false;
+            }
+            输出.参数[0].常量.是文本 = false;
+            输出.参数[0].常量.整数 = 整数值;
+            输出.参数[0].常量.文本 = std::to_string(整数值);
+        }
+        if (输出.参数2 == 1 && !输出.参数.empty() && 表达式结果可能为文本(输出.参数[0])) {
+            错误 = "CAST 文本表达式为整数不支持，请先确认表达式结果为数值";
+            记录错误位置(错误位置, 参数节点);
+            记录错误位置(错误位置, 类型转换);
             return false;
         }
         return true;
@@ -365,15 +566,22 @@ bool 编译标量表达式_内部(const JSON值 &节点, 标量表达式 &输出
         const JSON值 *args = 取对象(合并, "args");
         if (args == nullptr || args->类型 != JSON类型::数组 || args->数组.size() < 2) {
             错误 = "COALESCE 至少需要两个参数";
+            记录错误位置(错误位置, 合并);
+            记录错误位置(错误位置, &节点);
             return false;
         }
         if (args->数组.size() > 2) {
             错误 = "COALESCE 暂只支持两个参数";
+            记录错误位置(错误位置, &args->数组[2]);
+            记录错误位置(错误位置, 合并);
             return false;
         }
         for (const JSON值 &参数节点 : args->数组) {
             标量表达式 参数;
-            if (!编译标量表达式_内部(参数节点, 参数, 错误)) return false;
+            if (!编译标量表达式_内部(参数节点, 参数, 错误, 错误位置)) {
+                记录错误位置(错误位置, &参数节点);
+                return false;
+            }
             输出.参数.push_back(std::move(参数));
         }
         return true;
@@ -387,12 +595,18 @@ bool 编译标量表达式_内部(const JSON值 &节点, 标量表达式 &输出
         const JSON值 *右 = 取对象(空值, "rexpr");
         if (左 == nullptr || 右 == nullptr) {
             错误 = "NULLIF 缺少参数";
+            记录错误位置(错误位置, 空值);
+            记录错误位置(错误位置, &节点);
             return false;
         }
         标量表达式 左值;
         标量表达式 右值;
-        if (!编译标量表达式_内部(*左, 左值, 错误) ||
-            !编译标量表达式_内部(*右, 右值, 错误)) {
+        if (!编译标量表达式_内部(*左, 左值, 错误, 错误位置)) {
+            记录错误位置(错误位置, 左);
+            return false;
+        }
+        if (!编译标量表达式_内部(*右, 右值, 错误, 错误位置)) {
+            记录错误位置(错误位置, 右);
             return false;
         }
         输出.参数.push_back(std::move(左值));
@@ -400,6 +614,7 @@ bool 编译标量表达式_内部(const JSON值 &节点, 标量表达式 &输出
         return true;
     }
     错误 = "GROUP BY 表达式不支持（只支持列 / 标量函数 / CASE / CAST）";
+    记录错误位置(错误位置, &节点);
     return false;
 }
 
@@ -433,12 +648,13 @@ bool 谓词结构相同(const 谓词 &甲, const 谓词 &乙) {
 
 bool 编译标量表达式(const 公共::JSON值 &节点, 标量表达式 &输出, std::string &错误,
                     int &错误字节位置) {
-    错误字节位置 = 取位置(&节点);
+    错误字节位置 = -1;
     错误.clear();
-    if (!编译标量表达式_内部(节点, 输出, 错误)) {
+    if (!编译标量表达式_内部(节点, 输出, 错误, &错误字节位置)) {
         if (错误字节位置 < 0) 错误字节位置 = 取位置(&节点);
         return false;
     }
+    错误字节位置 = 取位置(&节点);
     return true;
 }
 

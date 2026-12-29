@@ -2,9 +2,12 @@
 #include "聚合.h"
 
 #include "AST工具.h"
+#include "常量数值.h"
 
 #include "../公共/JSON读取.h"
 
+#include <cmath>
+#include <cstdlib>
 #include <string>
 #include <unordered_map>
 
@@ -33,23 +36,36 @@ using AST::取位置;
 }
 
 // FuncCall 的 args[0] 必须是裸列引用；count(*) 无 args
-bool 取函数目标列(const JSON值 *funcCall, 列类型 &列, std::string &错误) {
+bool 取函数目标列(const JSON值 *funcCall, 列类型 &列, std::string &错误, int *错误位置) {
     if (取对象(funcCall, "agg_star") != nullptr) {
+        if (取函数名末段(funcCall) != "count") {
+            错误 = "只有 COUNT 聚合函数支持 * 参数";
+            if (错误位置 != nullptr) *错误位置 = 取位置(funcCall);
+            return false;
+        }
         return true;  // count(*)，目标列保持未知
     }
     const JSON值 *args = 取对象(funcCall, "args");
     if (args == nullptr || args->类型 != JSON类型::数组 || args->数组.empty()) {
         错误 = "聚合函数缺少参数";
+        if (错误位置 != nullptr) *错误位置 = 取位置(funcCall);
+        return false;
+    }
+    if (args->数组.size() > 1) {
+        错误 = "聚合函数只支持单参数";
+        if (错误位置 != nullptr) *错误位置 = 取位置(&args->数组[1]);
         return false;
     }
     const JSON值 *col = 取对象(&args->数组[0], "ColumnRef");
     if (col == nullptr) {
         错误 = "聚合函数只支持直接列引用（表达式/函数参数不支持）";
+        if (错误位置 != nullptr) *错误位置 = 取位置(&args->数组[0]);
         return false;
     }
     const JSON值 *fields = 取对象(col, "fields");
     if (fields == nullptr || fields->类型 != JSON类型::数组 || fields->数组.empty()) {
         错误 = "聚合函数列名为空";
+        if (错误位置 != nullptr) *错误位置 = 取位置(col);
         return false;
     }
     const JSON值 *名 = 取对象(&fields->数组.back(), "String");
@@ -58,6 +74,7 @@ bool 取函数目标列(const JSON值 *funcCall, 列类型 &列, std::string &�
     if (列 == 列类型::未知) {
         错误 = "聚合函数未知列名: ";
         错误 += 文本;
+        if (错误位置 != nullptr) *错误位置 = 取位置(col);
         return false;
     }
     return true;
@@ -184,14 +201,18 @@ bool 构建输出列(const JSON值 *targets, 聚合计划 &输出, std::string &
 // 旧源出 "1"/"true"，仅识别 sval 会输出空串。
 // AST 形态（同 取常量整数）：A_Const → {键: {键: 值}}，也可能裸字符串。
 // 归在聚合侧：CASE 分组键（@分组:大小区间）与 SELECT 投影共用这一份常量文本口径。
-std::string 取常量文本值(const 公共::JSON值 *常量节点) {
-    if (常量节点 == nullptr) return {};
-    auto 数字文本 = [](double 值) {
-        if (值 == static_cast<long long>(值)) {
-            return std::to_string(static_cast<long long>(值));
+bool 取常量文本值(const JSON值 *常量节点, std::string &输出文本) {
+    输出文本.clear();
+    if (常量节点 == nullptr) return true;
+    auto 浮点文本 = [](double 值) -> std::string {
+        // 仅安全范围内才转 int64；旧实现直接 static_cast<long long>(1e300) 是 UB。
+        if (std::isfinite(值) && 值 >= -9223372036854775808.0 &&
+            值 < 9223372036854775808.0 && std::trunc(值) == 值) {
+            return std::to_string(双精度饱和转整数(值));
         }
         std::string 文本 = std::to_string(值);
-        文本.erase(文本.find_last_not_of('0') + 1, std::string::npos);
+        const auto 尾零 = 文本.find_last_not_of('0');
+        文本.erase(尾零 == std::string::npos ? 0 : 尾零 + 1, std::string::npos);
         if (!文本.empty() && 文本.back() == '.') 文本.pop_back();
         return 文本;
     };
@@ -199,31 +220,62 @@ std::string 取常量文本值(const 公共::JSON值 *常量节点) {
         const JSON值 *外 = 取对象(常量节点, 键);
         return (外 != nullptr && 外->类型 == JSON类型::对象) ? 取对象(外, 键) : nullptr;
     };
-    if (const JSON值 *内 = 内层("sval")) {
-        if (内->类型 == JSON类型::字符串) return 内->字符串;
+    if (取对象(常量节点, "ival") != nullptr) {
+        // 整数 0 在 protobuf JSON 里省略成 {"ival":{}}，不能因内层缺失直接跳过。
+        std::int64_t 值 = 0;
+        if (!AST::取常量整数(常量节点, 值)) return false;
+        输出文本 = std::to_string(值);
+        return true;
     }
-    if (const JSON值 *内 = 内层("ival")) {
-        if (内->类型 == JSON类型::数字) return 数字文本(内->数字);
-    }
-    if (const JSON值 *内 = 内层("boolval")) {
-        if (内->类型 == JSON类型::布尔) return 内->布尔 ? "true" : "false";
-    }
-    if (const JSON值 *内 = 内层("fval")) {
-        if (内->类型 == JSON类型::字符串 && !内->字符串.empty()) {
-            return 数字文本(std::strtod(内->字符串.c_str(), nullptr));
+    if (常量节点->取("sval") != nullptr) {
+        const JSON值 *内 = 内层("sval");
+        if (内 != nullptr && 内->类型 == JSON类型::字符串) {
+            输出文本 = 内->字符串;
+            return true;
         }
+        const JSON值 *裸 = 取对象(常量节点, "sval");
+        if (裸 != nullptr && 裸->类型 == JSON类型::字符串) {
+            输出文本 = 裸->字符串;
+            return true;
+        }
+        return false;
     }
-    // 裸字符串形态（sval 直接是字符串）
-    const JSON值 *sv = 取对象(常量节点, "sval");
-    if (sv != nullptr && sv->类型 == JSON类型::字符串) return sv->字符串;
-    return {};
+    if (取对象(常量节点, "boolval") != nullptr) {
+        // false 同样被 protobuf JSON 省略成 {"boolval":{}}。
+        const JSON值 *内 = 内层("boolval");
+        输出文本 = (内 != nullptr && 内->类型 == JSON类型::布尔 && 内->布尔) ? "true" : "false";
+        return true;
+    }
+    if (取对象(常量节点, "isnull") != nullptr) {
+        // 保持旧口径：NULL 常量文本回退为空串（由上层按既有语义处理）。
+        return true;
+    }
+    if (取对象(常量节点, "fval") != nullptr) {
+        const JSON值 *内 = 内层("fval");
+        if (内 == nullptr || 内->类型 != JSON类型::字符串) return false;
+        std::int64_t 整值 = 0;
+        if (解析整值文本(内->字符串, 整值)) {
+            输出文本 = std::to_string(整值);
+            return true;
+        }
+        输出文本 = 浮点文本(std::strtod(内->字符串.c_str(), nullptr));
+        return true;
+    }
+    // 裸字符串形态（节点本身就是字符串）
+    if (常量节点->类型 == JSON类型::字符串) {
+        输出文本 = 常量节点->字符串;
+        return true;
+    }
+    return false;
 }
 
 // 供查询计划层识别 ORDER BY 聚合函数
 聚合函数 函数名到聚合函数(std::string_view 名) { return 函数名到枚举(名); }
 
 
-bool 解析聚合函数项(const 公共::JSON值 *funcCall, 聚合项 &输出, std::string &错误) {
+bool 解析聚合函数项(const 公共::JSON值 *funcCall, 聚合项 &输出, std::string &错误,
+                    int *错误位置) {
+    if (错误位置 != nullptr) *错误位置 = -1;
     if (funcCall == nullptr) {
         错误 = "聚合函数节点为空";
         return false;
@@ -232,13 +284,24 @@ bool 解析聚合函数项(const 公共::JSON值 *funcCall, 聚合项 &输出, s
     输出.函数 = 函数名到枚举(取函数名末段(funcCall));
     if (输出.函数 == 聚合函数::无) {
         错误 = "不是聚合函数: " + std::string{取函数名末段(funcCall)};
+        if (错误位置 != nullptr) *错误位置 = 取位置(funcCall);
         return false;
     }
-    if (!取函数目标列(funcCall, 输出.目标列, 错误)) return false;
+    if (!取函数目标列(funcCall, 输出.目标列, 错误, 错误位置)) return false;
+    if (错误位置 != nullptr) *错误位置 = 取位置(funcCall);
     if ((输出.函数 == 聚合函数::最大长度 || 输出.函数 == 聚合函数::最小长度 ||
          输出.函数 == 聚合函数::最大长度文件 || 输出.函数 == 聚合函数::最小长度文件) &&
         !是否文本列(输出.目标列)) {
         错误 = "MAXLEN/MINLEN 只接受文本列";
+        if (错误位置 != nullptr) {
+            const JSON值 *参数 = 取对象(funcCall, "args");
+            const JSON值 *首参 =
+                (参数 != nullptr && 参数->类型 == JSON类型::数组 && !参数->数组.empty())
+                    ? &参数->数组[0]
+                    : nullptr;
+            const int 参数位置 = (首参 != nullptr) ? 取位置(首参) : -1;
+            *错误位置 = 参数位置 >= 0 ? 参数位置 : 取位置(funcCall);
+        }
         return false;
     }
     输出.目标为星号 = 取对象(funcCall, "agg_star") != nullptr;
@@ -254,6 +317,10 @@ bool 解析聚合函数项(const 公共::JSON值 *funcCall, 聚合项 &输出, s
         auto 条件 = 编译WHERE节点(*过滤, 过滤错误, 过滤位置);
         if (!条件) {
             错误 = "FILTER 条件不支持: " + 过滤错误;
+            if (错误位置 != nullptr) {
+                const int 节点位置 = 取位置(过滤);
+                *错误位置 = 过滤位置 >= 0 ? 过滤位置 : (节点位置 >= 0 ? 节点位置 : 取位置(funcCall));
+            }
             return false;
         }
         输出.过滤条件 = std::shared_ptr<谓词>(std::move(条件));
@@ -339,9 +406,32 @@ bool 解析聚合_自AST(const 公共::JSON值 &AST根, 聚合计划 &输出, st
         错误 = "SQL 无可执行语句";
         return false;
     }
-    const JSON值 *select = 取对象(取对象(&stmts->数组[0], "stmt"), "SelectStmt");
+    // 与 解析查询计划_自AST 同口径：不得只看第一条而静默忽略后面的语句。
+    if (stmts->数组.size() > 1) {
+        错误 = "不支持 PG SQL 特性：多语句串联";
+        错误字节位置 = 取位置(&stmts->数组[1]);
+        if (错误字节位置 < 0) {
+            const JSON值 *第二stmt = 取对象(&stmts->数组[1], "stmt");
+            const JSON值 *第二select = 取对象(第二stmt, "SelectStmt");
+            if (第二select != nullptr) {
+                const JSON值 *目标select = 第二select;
+                while (const JSON值 *larg = 取对象(目标select, "larg")) {
+                    const JSON值 *内层 = 取对象(larg, "SelectStmt");
+                    目标select = 内层 != nullptr ? 内层 : larg;
+                }
+                错误字节位置 = 取位置(取对象(目标select, "targetList"));
+                if (错误字节位置 < 0)
+                    错误字节位置 = 取位置(取对象(目标select, "fromClause"));
+            }
+            if (错误字节位置 < 0) 错误字节位置 = AST::找首个位置(第二stmt);
+        }
+        return false;
+    }
+    const JSON值 *stmt = 取对象(&stmts->数组[0], "stmt");
+    const JSON值 *select = 取对象(stmt, "SelectStmt");
     if (select == nullptr) {
         错误 = "只支持 SELECT 查询";
+        错误字节位置 = AST::找首个位置(stmt);
         return false;
     }
 
@@ -465,8 +555,9 @@ bool 解析聚合_自AST(const 公共::JSON值 &AST根, 聚合计划 &输出, st
                 }
 
                 聚合项 新项;
-                if (!解析聚合函数项(funcCall, 新项, 错误)) {
-                    错误字节位置 = 取位置(funcCall);
+                int 聚合错误位置 = -1;
+                if (!解析聚合函数项(funcCall, 新项, 错误, &聚合错误位置)) {
+                    错误字节位置 = 聚合错误位置 >= 0 ? 聚合错误位置 : 取位置(funcCall);
                     return false;
                 }
                 const JSON值 *别名 = 取对象(res, "name");
@@ -503,11 +594,13 @@ bool 解析聚合_自AST(const 公共::JSON值 &AST根, 聚合计划 &输出, st
                 const 聚合函数 函数 = 函数名到枚举(取函数名末段(fc));
                 if (函数 == 聚合函数::无) continue;
                 聚合项 目标;
-                目标.函数 = 函数;
                 std::string 临时错误;
-                if (!取函数目标列(fc, 目标.目标列, 临时错误)) continue;
-                目标.目标为星号 = 取对象(fc, "agg_star") != nullptr;
-                目标.是否DISTINCT = 取对象(fc, "agg_distinct") != nullptr;
+                int 目标错误位置 = -1;
+                if (!解析聚合函数项(fc, 目标, 临时错误, &目标错误位置)) {
+                    错误 = "ORDER BY " + 临时错误;
+                    错误字节位置 = 目标错误位置 >= 0 ? 目标错误位置 : 取位置(fc);
+                    return false;
+                }
                 bool 已有 = false;
                 for (const 聚合项 &项2 : 输出.聚合) {
                     if (同聚合项(项2, 目标)) { 已有 = true; break; }

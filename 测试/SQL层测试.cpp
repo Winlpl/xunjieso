@@ -25,6 +25,7 @@
 #include "../索引/父目录子链.h"
 #include "../筛选器/文件筛选器.h"
 #include "../查询/SQL执行公共.h"
+#include "../公共/JSON读取.h"
 
 namespace {
 
@@ -146,6 +147,37 @@ int main() {
             恰好 += ")";
         }
         断言(!嵌套是否超限(恰好), "恰好 128 层 → 不超限（阈值 >128）");
+
+        // 注释 / E 串 / 美元引号 / 双引号标识符里的括号与关键字不算 SQL 结构
+        std::string 括号串;
+        for (int i = 0; i < 200; ++i) 括号串 += "(";
+        断言(!嵌套是否超限("SELECT * FROM alltable WHERE Size > 1 /* " + 括号串 + " */"),
+             "块注释里的括号不计入");
+        断言(!嵌套是否超限("-- " + 括号串 + "\nSELECT * FROM alltable WHERE Size > 1"),
+             "行注释里的括号不计入");
+        断言(!嵌套是否超限("SELECT * FROM alltable WHERE Ext = $$" + 括号串 + "$$"),
+             "美元引号串里的括号不计入");
+        断言(!嵌套是否超限("SELECT * FROM alltable WHERE Name = E'" + 括号串 + "'"),
+             "E 字符串里的括号不计入");
+        断言(!嵌套是否超限("SELECT * FROM alltable WHERE Name = '" + 括号串 + "''"),
+             "普通字符串里的括号不计入（含空转义引号）");
+        断言(!嵌套是否超限("SELECT \"a" + 括号串 + "b\" FROM alltable"),
+             "双引号标识符里的括号不计入");
+        std::string 注释CASE = "SELECT 1 /* ";
+        std::string 注释NOT = "SELECT 1 -- ";
+        for (int i = 0; i < 200; ++i) {
+            注释CASE += "CASE ";
+            注释NOT += "NOT ";
+        }
+        注释CASE += "*/";
+        注释NOT += "\n";
+        断言(!嵌套是否超限(注释CASE), "注释里的 CASE 不计入");
+        断言(!嵌套是否超限(注释NOT), "行注释里的 NOT 不计入");
+        // E 字符串里的转义引号不能让外层提前退出：后面的 '(' 仍在字符串内
+        std::string E串转义 = "SELECT * FROM alltable WHERE Name = E'a\\'";
+        for (int i = 0; i < 200; ++i) E串转义 += "(";
+        E串转义 += "'";
+        断言(!嵌套是否超限(E串转义), "E 串内 \\' 转义后括号仍属字符串内容");
     }
 
     // ==================== 6-2：列名映射 / 谓词编译求值 ====================
@@ -351,6 +383,20 @@ int main() {
                  谓->常量.是浮点 == false, "D-344 数字列超 int32 常量折回 int64");
         }
         {
+            // 超出 int64 的十进制整数文本不能走 strtoll 静默饱和成 INT64_MAX。
+            const auto 超界 = 编译("SELECT * FROM alltable WHERE Size = 99999999999999999999",
+                                  错误, 位置);
+            断言(超界 != nullptr && 超界->常量.是浮点 && 超界->常量.浮点 > 1e19,
+                 "超 int64 整数字面量退浮点常量不饱和");
+            if (超界) {
+                断言(!迅捷搜::SQL::求值(*超界, 文件), "超 int64 大小常量不命中普通行");
+            }
+            const auto 超界时间 = 编译(
+                "SELECT * FROM alltable WHERE ModTime > 99999999999999999999", 错误, 位置);
+            断言(超界时间 != nullptr && !迅捷搜::SQL::求值(*超界时间, 文件),
+                 "超 int64 时间常量不会溢出误命中普通行");
+        }
+        {
             // BETWEEN 走同一条 按列折叠常量：上下界都必须是秒值，不能都是 0。
             const auto 谓 = 编译("SELECT * FROM alltable WHERE ModTime BETWEEN 1767225600 AND 1767225600", 错误, 位置);
             断言(谓 != nullptr, "D-344 BETWEEN 时间常量编译成功");
@@ -546,6 +592,15 @@ int main() {
                 错误, 位置);
             断言(谓 == nullptr, "多分支 CASE WHEN 拒绝编译");
             断言(错误.find("单分支") != std::string::npos, "多 WHEN 错误说明指向仅支持单分支");
+        }
+        {
+            // 浮点常量（PG AST 走 fval）此前只看 常量.整数（默认 0），WHERE 1.5 被静默判恒假。
+            const auto 非零 = 编译("SELECT * FROM alltable WHERE 1.5", 错误, 位置);
+            断言(非零 != nullptr && 非零->类型 == 迅捷搜::SQL::谓词类型::恒真,
+                 "WHERE 非零浮点常量按恒真处理");
+            const auto 零值 = 编译("SELECT * FROM alltable WHERE 0.0", 错误, 位置);
+            断言(零值 != nullptr && 零值->类型 == 迅捷搜::SQL::谓词类型::恒假,
+                 "WHERE 零浮点常量按恒假处理");
         }
         {
             const auto 谓 = 编译("SELECT * FROM alltable WHERE Size BETWEEN 10 AND 20", 错误, 位置);
@@ -1185,9 +1240,12 @@ int main() {
         断言(!深结果.成功, "链路：130 层括号被入口拦截");
         断言(深结果.错误信息.find("嵌套过深") != std::string::npos, "链路：错误信息含『嵌套过深』");
 
-        const auto 插入 = 迅捷搜::SQL::编译SQL查询("INSERT INTO t VALUES (1)");
+        const std::string 插入SQL = "INSERT INTO t VALUES (1)";
+        const auto 插入 = 迅捷搜::SQL::编译SQL查询(插入SQL);
         断言(!插入.成功, "链路：INSERT 不支持");
         断言(插入.错误信息.find("SELECT") != std::string::npos, "链路：提示只支持 SELECT");
+        断言(插入.错误字节位置 == static_cast<int>(插入SQL.find(" t ") + 1),
+             "链路：INSERT 错误定位到表名");
 
         const auto 未知列 = 迅捷搜::SQL::编译SQL查询("SELECT * FROM alltable WHERE Foo = 1");
         断言(!未知列.成功, "链路：未知列失败");
@@ -1199,6 +1257,122 @@ int main() {
         const auto 空串 = 迅捷搜::SQL::编译SQL查询("");
         断言(!空串.成功, "链路：空 SQL 失败");
         断言(!空串.错误信息.empty(), "链路：空 SQL 有错误信息");
+
+        // 编译错误定位到具体失败节点（而非外层算子/AND 位置）
+        {
+            const std::string 单列 = "SELECT * FROM alltable WHERE Foo = 1";
+            const auto 单列结果 = 迅捷搜::SQL::编译SQL查询(单列);
+            断言(!单列结果.成功 && 单列结果.错误字节位置 == static_cast<int>(单列.find("Foo")),
+                 "WHERE 未知列定位到列名 Foo（不是等号）");
+            const std::string 多条件 = "SELECT * FROM alltable WHERE Size > 1 AND Foo = 2";
+            const auto 多条件结果 = 迅捷搜::SQL::编译SQL查询(多条件);
+            断言(!多条件结果.成功 &&
+                     多条件结果.错误字节位置 == static_cast<int>(多条件.find("Foo")),
+                 "AND 第二分支未知列定位到 Foo（不是 AND）");
+            const std::string 非 = "SELECT * FROM alltable WHERE NOT Foo = 1";
+            const auto 非结果 = 迅捷搜::SQL::编译SQL查询(非);
+            断言(!非结果.成功 && 非结果.错误字节位置 == static_cast<int>(非.find("Foo")),
+                 "NOT 内未知列定位到 Foo");
+            const std::string 函数 = "SELECT * FROM alltable WHERE Size > 1 AND LOWER(Foo) = 'x'";
+            const auto 函数结果 = 迅捷搜::SQL::编译SQL查询(函数);
+            断言(!函数结果.成功 && 函数结果.错误字节位置 == static_cast<int>(函数.find("Foo")),
+                 "函数参数未知列定位到 Foo 列节点");
+            const std::string 未知函数 = "SELECT * FROM alltable WHERE Size > 1 AND ABS(Size) = 2";
+            const auto 未知函数结果 = 迅捷搜::SQL::编译SQL查询(未知函数);
+            断言(!未知函数结果.成功 &&
+                     未知函数结果.错误字节位置 == static_cast<int>(未知函数.find("ABS")),
+                 "不支持的标量函数定位到函数名节点");
+            const std::string 分支 = "SELECT * FROM alltable WHERE CASE WHEN Foo = 1 THEN 1 ELSE 0 END = 1";
+            const auto 分支结果 = 迅捷搜::SQL::编译SQL查询(分支);
+            断言(!分支结果.成功 && 分支结果.错误字节位置 == static_cast<int>(分支.find("Foo")),
+                 "CASE WHEN 条件内未知列定位到 Foo");
+            const std::string 常量错 = "SELECT * FROM alltable WHERE Size = DATE 'bad-date'";
+            const auto 常量错结果 = 迅捷搜::SQL::编译SQL查询(常量错);
+            断言(!常量错结果.成功 && 常量错结果.错误字节位置 >= 0,
+                 "非法日期常量有具体错误位置");
+            const std::string 非文本标量 = "SELECT * FROM alltable WHERE LOWER(Size) = 'x'";
+            const auto 非文本标量结果 = 迅捷搜::SQL::编译SQL查询(非文本标量);
+            断言(!非文本标量结果.成功 &&
+                     非文本标量结果.错误字节位置 == static_cast<int>(非文本标量.find("LOWER")),
+                 "非文本列标量函数错误定位到函数节点");
+            const std::string 缺起点 = "SELECT * FROM alltable WHERE SUBSTRING(FName) = 'x'";
+            const auto 缺起点结果 = 迅捷搜::SQL::编译SQL查询(缺起点);
+            断言(!缺起点结果.成功 &&
+                     缺起点结果.错误字节位置 == static_cast<int>(缺起点.find("SUBSTRING")),
+                 "SUBSTRING 缺起点定位到函数节点");
+            const std::string 空值非列 = "SELECT * FROM alltable WHERE NULLIF(1, 2) = 1";
+            const auto 空值非列结果 = 迅捷搜::SQL::编译SQL查询(空值非列);
+            断言(!空值非列结果.成功 && !空值非列结果.错误信息.empty() &&
+                     空值非列结果.错误信息.find("NULLIF") != std::string::npos &&
+                     空值非列结果.错误字节位置 >= 0,
+                 "NULLIF 第一参数非列：有错误信息与位置（不再空错误）");
+            const std::string CAST未知列 = "SELECT * FROM alltable WHERE CAST(Foo AS INTEGER) = 1";
+            const auto CAST未知列结果 = 迅捷搜::SQL::编译SQL查询(CAST未知列);
+            断言(!CAST未知列结果.成功 &&
+                     CAST未知列结果.错误信息.find("未知列名") != std::string::npos &&
+                     CAST未知列结果.错误字节位置 == static_cast<int>(CAST未知列.find("Foo")),
+                 "CAST 内未知列保留『未知列名』并定位到 Foo");
+            const std::string 非法正则 = "SELECT * FROM alltable WHERE FName ~ '[unclosed'";
+            const auto 非法正则结果 = 迅捷搜::SQL::编译SQL查询(非法正则);
+            断言(!非法正则结果.成功 && 非法正则结果.错误信息.find("正则表达式无效") != std::string::npos &&
+                     非法正则结果.错误字节位置 == static_cast<int>(非法正则.find("'[unclosed'")),
+                 "非法正则定位到右侧字符串常量");
+            const std::string 正则左长度SQL =
+                "SELECT * FROM alltable WHERE LENGTH(FName) ~ 'abc'";
+            const auto 正则左长度结果 = 迅捷搜::SQL::编译SQL查询(正则左长度SQL);
+            断言(!正则左长度结果.成功 &&
+                     正则左长度结果.错误信息.find("LENGTH/OCTET_LENGTH 右侧必须是整数") !=
+                         std::string::npos &&
+                     正则左长度结果.错误字节位置 ==
+                         static_cast<int>(正则左长度SQL.find("'abc'")),
+                 "正则左为 LENGTH 时右常量折叠失败定位到字面量");
+            const std::string 子查询分组SQL =
+                "SELECT * FROM alltable WHERE FName IN (SELECT FName FROM alltable GROUP BY FName)";
+            const auto 子查询分组结果 = 迅捷搜::SQL::编译SQL查询(子查询分组SQL);
+            断言(!子查询分组结果.成功 &&
+                     子查询分组结果.错误信息.find("GROUP BY") != std::string::npos &&
+                     子查询分组结果.错误字节位置 ==
+                         static_cast<int>(子查询分组SQL.find("GROUP BY") + 9),
+                 "子查询 GROUP BY 定位到分组表达式 FName");
+            const std::string 子查询别名SQL =
+                "SELECT * FROM alltable WHERE FName IN (SELECT FName FROM alltable AS a)";
+            const auto 子查询别名结果 = 迅捷搜::SQL::编译SQL查询(子查询别名SQL);
+            断言(!子查询别名结果.成功 &&
+                     子查询别名结果.错误信息.find("表别名") != std::string::npos &&
+                     子查询别名结果.错误字节位置 ==
+                         static_cast<int>(子查询别名SQL.find("alltable AS")),
+                 "子查询表别名定位到 FROM 表节点");
+            const std::string 子查询类型SQL =
+                "SELECT * FROM alltable WHERE Size IN (SELECT FName FROM alltable)";
+            const auto 子查询类型结果 = 迅捷搜::SQL::编译SQL查询(子查询类型SQL);
+            断言(!子查询类型结果.成功 &&
+                     子查询类型结果.错误信息.find("类型不匹配") != std::string::npos &&
+                     子查询类型结果.错误字节位置 ==
+                         static_cast<int>(子查询类型SQL.find("(SELECT FName") + 8),
+                 "子查询值类型不匹配定位到目标列 FName");
+            const std::string 子查询多列SQL =
+                "SELECT * FROM alltable WHERE Size IN (SELECT Size, FName FROM alltable)";
+            const auto 子查询多列结果 = 迅捷搜::SQL::编译SQL查询(子查询多列SQL);
+            断言(!子查询多列结果.成功 &&
+                     子查询多列结果.错误信息.find("子查询只能返回一列") != std::string::npos &&
+                     子查询多列结果.错误字节位置 ==
+                         static_cast<int>(子查询多列SQL.find("FName FROM")),
+                 "子查询多目标列拒绝并定位到第二列");
+
+            // IN / BETWEEN 常量折叠失败也必须定位到具体出错字面量（不再是 IN/BETWEEN 算子位置）。
+            const std::string IN坏常量 = "SELECT * FROM alltable WHERE Size IN (1, 'oops')";
+            const auto IN坏常量结果 = 迅捷搜::SQL::编译SQL查询(IN坏常量);
+            断言(!IN坏常量结果.成功 &&
+                     IN坏常量结果.错误信息.find("数字常量不是合法数值") != std::string::npos &&
+                     IN坏常量结果.错误字节位置 == static_cast<int>(IN坏常量.find("'oops'")),
+                 "IN 列表非法常量定位到出错项");
+            const std::string BETWEEN坏界 = "SELECT * FROM alltable WHERE Size BETWEEN 1 AND 'oops'";
+            const auto BETWEEN坏界结果 = 迅捷搜::SQL::编译SQL查询(BETWEEN坏界);
+            断言(!BETWEEN坏界结果.成功 &&
+                     BETWEEN坏界结果.错误信息.find("数字常量不是合法数值") != std::string::npos &&
+                     BETWEEN坏界结果.错误字节位置 == static_cast<int>(BETWEEN坏界.find("'oops'")),
+                 "BETWEEN 非法边界定位到出错边界");
+        }
     }
 
     // ==================== 6-4：SQL 谓词接到真实库行 ====================
@@ -1532,6 +1706,71 @@ int main() {
         断言(!坏, "ORDER BY 未知列失败");
         断言(错误.find("未知列名") != std::string::npos, "错误含『未知列名』");
         断言(位置 >= 0, "有错误字节位置");
+        {
+            const std::string 列句 = "SELECT * FROM alltable ORDER BY Foo";
+            断言(位置 == static_cast<int>(列句.find("Foo")), "ORDER BY 未知列定位到 Foo");
+            const std::string 表句 = "SELECT * FROM alltable ORDER BY Size + 1";
+            断言(迅捷搜::SQL::解析查询计划(表句, 计划, 错误, 位置) == false && 位置 >= 0,
+                 "ORDER BY 不支持表达式有错误位置");
+            const std::string 负限句 = "SELECT * FROM alltable LIMIT -1";
+            断言(迅捷搜::SQL::解析查询计划(负限句, 计划, 错误, 位置) == false && 位置 >= 0,
+                 "LIMIT 负数有错误位置");
+            const std::string 负偏句 = "SELECT * FROM alltable OFFSET -2";
+            断言(迅捷搜::SQL::解析查询计划(负偏句, 计划, 错误, 位置) == false && 位置 >= 0,
+                 "OFFSET 负数有错误位置");
+            const std::string 多表句 = "SELECT * FROM alltable, alltable";
+            const bool 多表解析 = 迅捷搜::SQL::解析查询计划(多表句, 计划, 错误, 位置);
+            断言(!多表解析 && 位置 == static_cast<int>(多表句.find("alltable")),
+                 "多表 FROM 错误定位到 FROM 节点（数组解包）");
+            const std::string 空值排序句 = "SELECT * FROM alltable ORDER BY Size NULLS FIRST";
+            const bool 空值排序解析 = 迅捷搜::SQL::解析查询计划(空值排序句, 计划, 错误, 位置);
+            断言(!空值排序解析 && 位置 == static_cast<int>(空值排序句.find("Size")),
+                 "ORDER BY NULLS FIRST 定位到排序表达式");
+            const std::string 使用算子句 = "SELECT * FROM alltable ORDER BY Size USING <";
+            const bool 使用算子解析 = 迅捷搜::SQL::解析查询计划(使用算子句, 计划, 错误, 位置);
+            断言(!使用算子解析 && 位置 == static_cast<int>(使用算子句.find("Size")),
+                 "ORDER BY USING 定位到排序表达式");
+            const std::string TIES句 =
+                "SELECT * FROM alltable ORDER BY Size FETCH FIRST 5 ROWS WITH TIES";
+            const bool TIES解析 = 迅捷搜::SQL::解析查询计划(TIES句, 计划, 错误, 位置);
+            断言(!TIES解析 && 错误.find("WITH TIES") != std::string::npos &&
+                     位置 == static_cast<int>(TIES句.find("5")),
+                 "FETCH WITH TIES 定位到限行数节点");
+            const std::string 投影CASE句 =
+                "SELECT CASE WHEN Size > 1 AND Foo = 2 THEN 1 ELSE 0 END FROM alltable";
+            迅捷搜::SQL::SQL查询计划 投影CASE计划;
+            const bool 投影CASE解析 = 迅捷搜::SQL::解析查询计划(投影CASE句, 投影CASE计划, 错误, 位置);
+            断言(!投影CASE解析 && 位置 == static_cast<int>(投影CASE句.find("Foo")),
+                 "投影 CASE WHEN 条件未知列定位到 Foo");
+            const std::string 多语句句 =
+                "SELECT FName FROM alltable; SELECT FName FROM alltable";
+            const bool 多语句解析 = 迅捷搜::SQL::解析查询计划(多语句句, 投影CASE计划, 错误, 位置);
+            断言(!多语句解析 && 错误.find("多语句") != std::string::npos &&
+                     位置 == static_cast<int>(多语句句.rfind("FName")),
+                 "多语句串联错误定位到第二条语句目标");
+            const std::string 多语句并集句 =
+                "SELECT FName FROM alltable; SELECT FName FROM alltable UNION ALL "
+                "SELECT FName FROM alltable";
+            const bool 多语句并集解析 =
+                迅捷搜::SQL::解析查询计划(多语句并集句, 投影CASE计划, 错误, 位置);
+            断言(!多语句并集解析 && 错误.find("多语句") != std::string::npos &&
+                     位置 == static_cast<int>(
+                                  多语句并集句.find("FName", 多语句并集句.find(';') + 1)),
+                 "多语句第二条为 UNION 时定位到其左分支目标");
+            std::string 空字节句 = "SELECT FName FROM alltable WHERE Size > 1";
+            空字节句.push_back('\0');
+            空字节句 += " OR 1=1";
+            const auto 空字节结果 = 迅捷搜::SQL::解析SQL(空字节句);
+            断言(!空字节结果.成功 && 空字节结果.错误.存在 &&
+                     空字节结果.错误.消息.find("NUL") != std::string::npos &&
+                     空字节结果.错误.光标位置 ==
+                         static_cast<int>(空字节句.find('\0')) + 1,
+                 "PG 解析入口拒绝夹带 NUL 的 SQL（避免静默截断）");
+            const bool 空字节计划 =
+                迅捷搜::SQL::解析查询计划(空字节句, 投影CASE计划, 错误, 位置);
+            断言(!空字节计划 && 位置 == static_cast<int>(空字节句.find('\0')),
+                 "NUL 拒绝位置指向第一个空字节");
+        }
 
         const bool 表达式 =
             迅捷搜::SQL::解析查询计划("SELECT * FROM alltable ORDER BY Size + 1", 计划, 错误, 位置);
@@ -1955,22 +2194,26 @@ int main() {
             计划, 错误, 位置);
         断言(!m, "多 CTE 拒绝");
         断言(错误.find("CTE数量必须为1") != std::string::npos, "错误说明 CTE 数量限制");
+        断言(位置 >= 0, "多 CTE 错误有具体位置（第二 CTE 回退）");
 
         // P2-36：CTE 各校验子项独立文案（旧源 vpkg_SQL编译.cpp:1295-1447）
         {
             const bool 非alltable = 迅捷搜::SQL::解析查询计划(
                 "WITH x AS (SELECT FName FROM other) SELECT FName FROM x", 计划, 错误, 位置);
-            断言(!非alltable && 错误.find("CTE的FROM必须是alltable") != std::string::npos,
-                 "CTE FROM 非 alltable 独立文案");
+            断言(!非alltable && 错误.find("CTE的FROM必须是alltable") != std::string::npos &&
+                     位置 == static_cast<int>(
+                                   std::string("WITH x AS (SELECT FName FROM other) SELECT FName FROM x")
+                                       .find("other")),
+                 "CTE FROM 非 alltable 独立文案并定位到 other");
             const bool 别名 = 迅捷搜::SQL::解析查询计划(
                 "WITH x AS (SELECT FName FROM alltable t) SELECT FName FROM x", 计划, 错误, 位置);
-            断言(!别名 && 错误.find("CTE 的 FROM 不支持表别名") != std::string::npos,
-                 "CTE FROM 别名独立文案");
+            断言(!别名 && 错误.find("CTE 的 FROM 不支持表别名") != std::string::npos && 位置 >= 0,
+                 "CTE FROM 别名独立文案并带位置");
             const bool 窗口 = 迅捷搜::SQL::解析查询计划(
                 "WITH x AS (SELECT ROW_NUMBER() OVER () FROM alltable) SELECT FName FROM x", 计划,
                 错误, 位置);
-            断言(!窗口 && 错误.find("CTE不支持窗口函数OVER") != std::string::npos,
-                 "CTE 窗口函数独立文案");
+            断言(!窗口 && 错误.find("CTE不支持窗口函数OVER") != std::string::npos && 位置 >= 0,
+                 "CTE 窗口函数独立文案并带位置");
             const bool 主名 = 迅捷搜::SQL::解析查询计划(
                 "WITH x AS (SELECT FName FROM alltable) SELECT FName FROM alltable", 计划, 错误,
                 位置);
@@ -1991,10 +2234,26 @@ int main() {
         断言(!g, "CTE 带 GROUP BY 拒绝");
         断言(错误.find("GROUP BY") != std::string::npos, "CTE GROUP BY 错误说明");
 
+        const std::string 重复CTE句 =
+            "WITH x AS (SELECT FName FROM alltable), y AS (SELECT FName FROM alltable) "
+            "SELECT FName FROM x";
+        const bool 重复CTE = 迅捷搜::SQL::解析查询计划(重复CTE句, 计划, 错误, 位置);
+        断言(!重复CTE && 错误.find("CTE数量必须为1") != std::string::npos && 位置 >= 0,
+             "多 CTE 定位到第二 CTE 内部（>=0）");
+        const std::string CTE并集句 =
+            "WITH x AS (SELECT FName FROM alltable UNION ALL SELECT FName FROM alltable) "
+            "SELECT FName FROM x";
+        const bool CTE并集 = 迅捷搜::SQL::解析查询计划(CTE并集句, 计划, 错误, 位置);
+        断言(!CTE并集 && 错误.find("集合操作") != std::string::npos && 位置 >= 0,
+             "CTE 集合操作错误定位到左分支目标");
         const bool d = 迅捷搜::SQL::解析查询计划(
             "WITH x AS (SELECT DISTINCT FName FROM alltable WHERE Size > 1) SELECT FName FROM x", 计划,
             错误, 位置);
-        断言(!d, "CTE 带 DISTINCT 拒绝");
+        断言(!d && 位置 == static_cast<int>(
+                               std::string("WITH x AS (SELECT DISTINCT FName FROM alltable WHERE Size > 1) "
+                                           "SELECT FName FROM x")
+                                   .find("FName")),
+             "CTE 带 DISTINCT 拒绝并定位到 SELECT 目标");
 
         const bool 子查询分组 = 迅捷搜::SQL::解析查询计划(
             "SELECT FName FROM alltable WHERE FName IN (SELECT FName FROM alltable WHERE Size > 1 GROUP BY FName)",
@@ -2037,6 +2296,14 @@ int main() {
         拒绝("SELECT * FROM alltable AS a", "表别名");
         拒绝("SELECT * FROM generate_series(1, 3)", "FROM格式不支持");
         拒绝("SELECT * FROM public.alltable", "schema限定表名");
+        const std::string 插入SQL = "INSERT INTO alltable VALUES (1)";
+        断言(!迅捷搜::SQL::解析查询计划(插入SQL, 计划, 错误, 位置) &&
+                 位置 == static_cast<int>(插入SQL.find("alltable")),
+             "主入口 INSERT 错误定位到表名");
+        const std::string 多语句SQL = "SELECT * FROM alltable; DELETE FROM alltable";
+        断言(!迅捷搜::SQL::解析查询计划(多语句SQL, 计划, 错误, 位置) &&
+                 位置 == static_cast<int>(多语句SQL.rfind("alltable")),
+             "多语句第二条非 SELECT 定位到其表名");
     }
 
     // ==================== 6-6c-3：DATE_TRUNC・MD5 分组 + 排序按聚合值 ====================
@@ -2210,6 +2477,8 @@ int main() {
             断言(!迅捷搜::SQL::绑定聚合排序键(查询.排序, 非聚合, 错误, 位置) &&
                      错误.find("date_trunc") != std::string::npos,
                  "非聚合查询 ORDER BY DATE_TRUNC('month',列) 仍按旧源口径拒绝");
+            断言(位置 >= 0 && 查询.排序[0].位置 == 位置,
+                 "ORDER BY DATE_TRUNC 绑定失败带排序项位置");
         }
         {
             const auto 月SQL = 迅捷搜::SQL::解析SQL(
@@ -2293,8 +2562,11 @@ int main() {
             断言(迅捷搜::SQL::解析聚合(目录SQL.解析树JSON, 目录分组, 错误, 位置),
                  "IsDir 分组解析");
             断言(!迅捷搜::SQL::绑定聚合排序键(查询.排序, 目录分组, 错误, 位置) &&
-                     错误.find("GROUP BY") != std::string::npos,
-                 "ORDER BY 非分组列 → 明确报错");
+                     错误.find("GROUP BY") != std::string::npos && 位置 >= 0 &&
+                     位置 == static_cast<int>(
+                                   std::string("SELECT IsDir, COUNT(*) FROM alltable GROUP BY IsDir ORDER BY FName DESC")
+                                       .find("FName")),
+                 "ORDER BY 非分组列 → 明确报错且定位到 ORDER BY 列");
             const bool 直连列 = 迅捷搜::SQL::解析查询计划(
                 "SELECT FName, COUNT(*) FROM alltable GROUP BY FName ORDER BY FName DESC",
                 查询, 错误, 位置);
@@ -2308,6 +2580,322 @@ int main() {
             断言(迅捷搜::SQL::绑定聚合排序键(查询.排序, 文件名分组, 错误, 位置) &&
                      !查询.排序[0].按分组键,
                  "直连分组键 ORDER BY 不绑定（走现有键排序）");
+        }
+        {
+            const std::string 未知聚合句 =
+                "SELECT FName, COUNT(*) FROM alltable GROUP BY FName ORDER BY SUM(Size)";
+            断言(迅捷搜::SQL::解析查询计划(未知聚合句, 查询, 错误, 位置),
+                 "ORDER BY 未选中的聚合解析期收下");
+            迅捷搜::SQL::聚合计划 文件名聚合;
+            const auto 聚合SQL = 迅捷搜::SQL::解析SQL(
+                "SELECT FName, COUNT(*) FROM alltable GROUP BY FName");
+            断言(迅捷搜::SQL::解析聚合(聚合SQL.解析树JSON, 文件名聚合, 错误, 位置),
+                 "文件名聚合计划解析");
+            断言(!迅捷搜::SQL::绑定聚合排序键(查询.排序, 文件名聚合, 错误, 位置) &&
+                     位置 >= 0 && 位置 == static_cast<int>(未知聚合句.find("SUM")) &&
+                     查询.排序[0].位置 == 位置,
+                 "ORDER BY 聚合未匹配到 SELECT 聚合时定位到 SUM");
+        }
+        {
+            // 直接解析聚合时，ORDER BY 里未选中的聚合参数错误不能静默跳过。
+            const std::string 坏列SQL =
+                "SELECT FName, COUNT(*) FROM alltable GROUP BY FName ORDER BY SUM(Foo)";
+            const auto 坏列解析 = 迅捷搜::SQL::解析SQL(坏列SQL);
+            聚合计划 坏列计划;
+            std::string 错;
+            int 位 = -1;
+            断言(!迅捷搜::SQL::解析聚合(坏列解析.解析树JSON, 坏列计划, 错, 位) &&
+                     错.find("ORDER BY 聚合函数未知列名") != std::string::npos &&
+                     位 == static_cast<int>(坏列SQL.find("Foo")),
+                 "直接解析聚合 ORDER BY SUM(Foo) 拒绝并定位到 Foo");
+            const std::string 常参数SQL =
+                "SELECT FName, COUNT(*) FROM alltable GROUP BY FName ORDER BY SUM(1)";
+            const auto 常参数解析 = 迅捷搜::SQL::解析SQL(常参数SQL);
+            聚合计划 常参数计划;
+            错.clear();
+            位 = -1;
+            断言(!迅捷搜::SQL::解析聚合(常参数解析.解析树JSON, 常参数计划, 错, 位) &&
+                     错.find("只支持直接列引用") != std::string::npos &&
+                     位 == static_cast<int>(常参数SQL.find("1")),
+                 "直接解析聚合 ORDER BY SUM(1) 拒绝并定位到 1");
+            const auto 正常解析 = 迅捷搜::SQL::解析SQL(
+                "SELECT FName, COUNT(*) FROM alltable GROUP BY FName ORDER BY SUM(Size)");
+            聚合计划 正常计划;
+            错.clear();
+            位 = -1;
+            断言(迅捷搜::SQL::解析聚合(正常解析.解析树JSON, 正常计划, 错, 位) &&
+                     正常计划.聚合.size() == 2 &&
+                     正常计划.聚合[1].函数 == 聚合函数::求和,
+                 "直接解析聚合保留 ORDER BY 未选中 SUM(Size)");
+        }
+        {
+            // MAXLEN/MINLEN 用在非文本列：报错并定位到参数列，而不是函数名。
+            const std::string 坏参SQL = "SELECT MAXLEN(Size) FROM alltable";
+            const auto 坏参解析 = 迅捷搜::SQL::解析SQL(坏参SQL);
+            聚合计划 坏参计划;
+            std::string 错;
+            int 位 = -1;
+            断言(!迅捷搜::SQL::解析聚合(坏参解析.解析树JSON, 坏参计划, 错, 位) &&
+                     错.find("只接受文本列") != std::string::npos &&
+                     位 == static_cast<int>(坏参SQL.find("Size")),
+                 "MAXLEN(Size) 拒绝并定位到 Size");
+            const std::string 好参SQL = "SELECT MAXLEN(FName) FROM alltable";
+            const auto 好参解析 = 迅捷搜::SQL::解析SQL(好参SQL);
+            聚合计划 好参计划;
+            错.clear();
+            位 = -1;
+            断言(迅捷搜::SQL::解析聚合(好参解析.解析树JSON, 好参计划, 错, 位),
+                 "MAXLEN(FName) 仍可解析");
+        }
+        {
+            // 只在 ORDER BY 出现的 MAXLEN/MINLEN 也要执行与 SELECT 相同的文本列限制。
+            const std::string 排序坏SQL =
+                "SELECT Ext, COUNT(*) FROM alltable GROUP BY Ext ORDER BY MAXLEN(Size)";
+            const auto 排序坏解析 = 迅捷搜::SQL::解析SQL(排序坏SQL);
+            聚合计划 排序坏计划;
+            std::string 错;
+            int 位 = -1;
+            断言(!迅捷搜::SQL::解析聚合(排序坏解析.解析树JSON, 排序坏计划, 错, 位) &&
+                     错.find("只接受文本列") != std::string::npos &&
+                     位 == static_cast<int>(排序坏SQL.find("Size")),
+                 "ORDER BY MAXLEN(Size) 拒绝并定位到 Size");
+            const std::string 排序好SQL =
+                "SELECT Ext, COUNT(*) FROM alltable GROUP BY Ext ORDER BY MAXLEN(FName)";
+            const auto 排序好解析 = 迅捷搜::SQL::解析SQL(排序好SQL);
+            聚合计划 排序好计划;
+            错.clear();
+            位 = -1;
+            断言(迅捷搜::SQL::解析聚合(排序好解析.解析树JSON, 排序好计划, 错, 位) &&
+                     排序好计划.聚合.size() == 2 &&
+                     排序好计划.聚合[1].函数 == 聚合函数::最大长度,
+                 "ORDER BY MAXLEN(FName) 可解析并补录聚合");
+            {
+                SQL查询计划 查询计划;
+                std::string 计划错;
+                int 计划位 = -1;
+                断言(!迅捷搜::SQL::解析查询计划(排序坏SQL, 查询计划, 计划错, 计划位) &&
+                         计划错.find("只接受文本列") != std::string::npos &&
+                         计划位 == static_cast<int>(排序坏SQL.find("Size")),
+                     "解析查询计划也拒绝 ORDER BY MAXLEN(Size) 并定位到 Size");
+                const std::string 别名坏SQL =
+                    "SELECT Ext, MAXLEN(Size) AS m, COUNT(*) FROM alltable "
+                    "GROUP BY Ext ORDER BY m";
+                断言(!迅捷搜::SQL::解析查询计划(别名坏SQL, 查询计划, 计划错, 计划位) &&
+                         计划错.find("只接受文本列") != std::string::npos &&
+                         计划位 == static_cast<int>(别名坏SQL.find("Size")),
+                     "解析查询计划拒绝 ORDER BY MAXLEN(Size) 别名并定位到 Size");
+            }
+        }
+        {
+            // 聚合函数多参数不能静默只取第一个参数。
+            const std::string 多参SQL = "SELECT SUM(Size, 1) FROM alltable";
+            const auto 多参解析 = 迅捷搜::SQL::解析SQL(多参SQL);
+            聚合计划 多参计划;
+            std::string 错;
+            int 位 = -1;
+            断言(!迅捷搜::SQL::解析聚合(多参解析.解析树JSON, 多参计划, 错, 位) &&
+                     错.find("只支持单参数") != std::string::npos &&
+                     位 == static_cast<int>(多参SQL.find("1")),
+                 "SELECT SUM(Size, 1) 拒绝并定位到第二参数");
+            const std::string 排序多参SQL =
+                "SELECT Ext, COUNT(*) FROM alltable GROUP BY Ext ORDER BY SUM(Size, 1)";
+            SQL查询计划 计划;
+            错.clear();
+            位 = -1;
+            断言(!迅捷搜::SQL::解析查询计划(排序多参SQL, 计划, 错, 位) &&
+                     错.find("只支持单参数") != std::string::npos &&
+                     位 == static_cast<int>(排序多参SQL.find("1")),
+                 "ORDER BY SUM(Size, 1) 拒绝并定位到第二参数");
+            const auto 排序多参解析 = 迅捷搜::SQL::解析SQL(排序多参SQL);
+            聚合计划 排序多参计划;
+            错.clear();
+            位 = -1;
+            断言(!迅捷搜::SQL::解析聚合(排序多参解析.解析树JSON, 排序多参计划, 错, 位) &&
+                     错.find("只支持单参数") != std::string::npos,
+                 "解析聚合也拒绝 ORDER BY SUM(Size, 1)");
+            const std::string 别名多参SQL =
+                "SELECT Ext, SUM(Size, 1) AS s FROM alltable GROUP BY Ext ORDER BY s";
+            错.clear();
+            位 = -1;
+            断言(!迅捷搜::SQL::解析查询计划(别名多参SQL, 计划, 错, 位) &&
+                     错.find("只支持单参数") != std::string::npos &&
+                     位 == static_cast<int>(别名多参SQL.find("1")),
+                 "ORDER BY 聚合别名 SUM(Size, 1) 拒绝并定位到第二参数");
+        }
+        {
+            // 只有 COUNT 支持 * 参数；SUM(*) 等必须在解析期拒绝（累加器注释依赖此口径）。
+            const std::string 星SQL = "SELECT SUM(*) FROM alltable";
+            const auto 星解析 = 迅捷搜::SQL::解析SQL(星SQL);
+            聚合计划 星计划;
+            std::string 错;
+            int 位 = -1;
+            断言(!迅捷搜::SQL::解析聚合(星解析.解析树JSON, 星计划, 错, 位) &&
+                     错.find("只有 COUNT") != std::string::npos &&
+                     位 == static_cast<int>(星SQL.find("SUM")),
+                 "SELECT SUM(*) 拒绝并定位到 SUM");
+            const std::string 序星SQL =
+                "SELECT Ext, COUNT(*) FROM alltable GROUP BY Ext ORDER BY SUM(*)";
+            SQL查询计划 计划;
+            错.clear();
+            位 = -1;
+            断言(!迅捷搜::SQL::解析查询计划(序星SQL, 计划, 错, 位) &&
+                     错.find("只有 COUNT") != std::string::npos &&
+                     位 == static_cast<int>(序星SQL.find("SUM")),
+                 "ORDER BY SUM(*) 拒绝并定位到 SUM");
+            const std::string 别名星SQL =
+                "SELECT Ext, AVG(*) AS a FROM alltable GROUP BY Ext ORDER BY a";
+            错.clear();
+            位 = -1;
+            断言(!迅捷搜::SQL::解析查询计划(别名星SQL, 计划, 错, 位) &&
+                     错.find("只有 COUNT") != std::string::npos &&
+                     位 == static_cast<int>(别名星SQL.rfind("a")),
+                 "ORDER BY AVG(*) 别名拒绝并定位到别名");
+            SQL查询计划 好计划;
+            错.clear();
+            位 = -1;
+            断言(迅捷搜::SQL::解析查询计划(
+                     "SELECT Ext, COUNT(*) FROM alltable GROUP BY Ext ORDER BY COUNT(*) DESC",
+                     好计划, 错, 位),
+                 "ORDER BY COUNT(*) 仍可解析");
+        }
+        {
+            // 标量函数多余实参不能静默忽略：投影 / WHERE / GROUP BY / ORDER BY 一致拒绝。
+            {
+                const std::string sql = "SELECT LOWER(FName, 'x') FROM alltable";
+                SQL查询计划 计划;
+                std::string 错;
+                int 位 = -1;
+                断言(!迅捷搜::SQL::解析查询计划(sql, 计划, 错, 位) &&
+                         错.find("只支持一个参数") != std::string::npos &&
+                         位 == static_cast<int>(sql.rfind("'x'")),
+                     "SELECT LOWER 多参拒绝并定位");
+                const std::string sql2 = "SELECT DATE_TRUNC('day', ModTime, 'x') FROM alltable";
+                错.clear();
+                位 = -1;
+                断言(!迅捷搜::SQL::解析查询计划(sql2, 计划, 错, 位) &&
+                         错.find("DATE_TRUNC 只支持两个参数") != std::string::npos &&
+                         位 == static_cast<int>(sql2.rfind("'x'")),
+                     "SELECT DATE_TRUNC 多参拒绝并定位");
+                const std::string 非串单位 = "SELECT DATE_TRUNC(123, ModTime) FROM alltable";
+                错.clear();
+                位 = -1;
+                断言(!迅捷搜::SQL::解析查询计划(非串单位, 计划, 错, 位) &&
+                         错.find("DATE_TRUNC 单位必须是字符串常量") != std::string::npos &&
+                         位 == static_cast<int>(非串单位.find("123")),
+                     "SELECT DATE_TRUNC 非字符串单位拒绝并定位");
+                const std::string sql3 = "SELECT SUBSTRING(FName, 1, 2, 'x') FROM alltable";
+                错.clear();
+                位 = -1;
+                断言(!迅捷搜::SQL::解析查询计划(sql3, 计划, 错, 位) &&
+                         错.find("SUBSTRING 只支持最多三个参数") != std::string::npos &&
+                         位 == static_cast<int>(sql3.rfind("'x'")),
+                     "SELECT SUBSTRING 多参拒绝并定位");
+            }
+            {
+                const std::string sql = "SELECT FName FROM alltable WHERE LOWER(FName, 'x') = 'a'";
+                const auto 结果 = 迅捷搜::SQL::编译SQL查询(sql);
+                断言(!结果.成功 && 结果.错误信息.find("只支持一个参数") != std::string::npos &&
+                         结果.错误字节位置 == static_cast<int>(sql.rfind("'x'")),
+                     "WHERE LOWER 多参拒绝并定位");
+                const std::string sql2 =
+                    "SELECT FName FROM alltable WHERE "
+                    "DATE_TRUNC('day', ModTime, 'x') = DATE_TRUNC('day', NOW())";
+                const auto 结果2 = 迅捷搜::SQL::编译SQL查询(sql2);
+                断言(!结果2.成功 &&
+                         结果2.错误信息.find("DATE_TRUNC 只支持两个参数") != std::string::npos &&
+                         结果2.错误字节位置 == static_cast<int>(sql2.rfind("'x'")),
+                     "WHERE DATE_TRUNC 多参拒绝并定位");
+                const std::string sql3 =
+                    "SELECT FName FROM alltable WHERE SUBSTRING(FName, 1, 2, 'x') = 'a'";
+                const auto 结果3 = 迅捷搜::SQL::编译SQL查询(sql3);
+                断言(!结果3.成功 &&
+                         结果3.错误信息.find("SUBSTRING 只支持最多三个参数") != std::string::npos &&
+                         结果3.错误字节位置 == static_cast<int>(sql3.rfind("'x'")),
+                     "WHERE SUBSTRING 多参拒绝并定位");
+            }
+            {
+                const std::string sql = "SELECT COUNT(*) FROM alltable GROUP BY LOWER(FName, 'x')";
+                const auto 解析 = 迅捷搜::SQL::解析SQL(sql);
+                聚合计划 计划;
+                std::string 错;
+                int 位 = -1;
+                断言(!迅捷搜::SQL::解析聚合(解析.解析树JSON, 计划, 错, 位) &&
+                         错.find("只支持一个参数") != std::string::npos &&
+                         位 == static_cast<int>(sql.rfind("'x'")),
+                     "GROUP BY LOWER 多参拒绝并定位");
+                const std::string sql2 =
+                    "SELECT COUNT(*) FROM alltable GROUP BY DATE_TRUNC('day', ModTime, 'x')";
+                const auto 解析2 = 迅捷搜::SQL::解析SQL(sql2);
+                错.clear();
+                位 = -1;
+                断言(!迅捷搜::SQL::解析聚合(解析2.解析树JSON, 计划, 错, 位) &&
+                         错.find("DATE_TRUNC 只支持两个参数") != std::string::npos &&
+                         位 == static_cast<int>(sql2.rfind("'x'")),
+                     "GROUP BY DATE_TRUNC 多参拒绝并定位");
+                const std::string sql3 =
+                    "SELECT COUNT(*) FROM alltable GROUP BY SUBSTRING(FName, 1, 2, 'x')";
+                const auto 解析3 = 迅捷搜::SQL::解析SQL(sql3);
+                错.clear();
+                位 = -1;
+                断言(!迅捷搜::SQL::解析聚合(解析3.解析树JSON, 计划, 错, 位) &&
+                         错.find("SUBSTRING 只支持最多三个参数") != std::string::npos &&
+                         位 == static_cast<int>(sql3.rfind("'x'")),
+                     "GROUP BY SUBSTRING 多参拒绝并定位");
+            }
+            {
+                const std::string sql = "SELECT FName FROM alltable ORDER BY LOWER(FName, 'x')";
+                SQL查询计划 计划;
+                std::string 错;
+                int 位 = -1;
+                断言(!迅捷搜::SQL::解析查询计划(sql, 计划, 错, 位) &&
+                         错.find("ORDER BY 标量函数 lower 只支持一个参数") != std::string::npos &&
+                         位 == static_cast<int>(sql.rfind("'x'")),
+                     "ORDER BY LOWER 多参拒绝并定位");
+                const std::string sql2 =
+                    "SELECT FName FROM alltable ORDER BY SUBSTRING(FName, 1, 2, 'x')";
+                错.clear();
+                位 = -1;
+                断言(!迅捷搜::SQL::解析查询计划(sql2, 计划, 错, 位) &&
+                         错.find("ORDER BY SUBSTRING 只支持最多三个参数") != std::string::npos &&
+                         位 == static_cast<int>(sql2.rfind("'x'")),
+                     "ORDER BY SUBSTRING 多参拒绝并定位");
+                const std::string sql3 =
+                    "SELECT FName FROM alltable ORDER BY UPPER(SUBSTRING(FName, 1, 1, 'x'))";
+                错.clear();
+                位 = -1;
+                断言(!迅捷搜::SQL::解析查询计划(sql3, 计划, 错, 位) &&
+                         错.find("SUBSTRING 只支持最多三个参数") != std::string::npos &&
+                         位 == static_cast<int>(sql3.rfind("'x'")),
+                     "ORDER BY UPPER(SUBSTRING) 内层多参拒绝并定位");
+            }
+            {
+                // SELECT 投影的文本类标量函数拒绝非文本列时，位置落在参数列而不是函数名。
+                struct 投影非文本用例 {
+                    const char *语句;
+                    const char *原因;
+                };
+                const 投影非文本用例 用例们[] = {
+                    {"SELECT LOWER(Size) FROM alltable", "标量函数仅支持文本列"},
+                    {"SELECT UPPER(Size) FROM alltable", "标量函数仅支持文本列"},
+                    {"SELECT MD5(Size) FROM alltable", "标量函数仅支持文本列"},
+                    {"SELECT LENGTH(Size) FROM alltable", "标量函数仅支持文本列"},
+                    {"SELECT OCTET_LENGTH(Size) FROM alltable", "标量函数仅支持文本列"},
+                    {"SELECT SUBSTRING(Size, 1, 2) FROM alltable", "标量函数仅支持文本列"},
+                    {"SELECT UPPER(SUBSTRING(Size, 1, 1)) FROM alltable", "标量函数仅支持文本列"},
+                    {"SELECT COALESCE(Size, 'x') FROM alltable", "COALESCE 仅支持文本列"},
+                    {"SELECT NULLIF(Size, '1') FROM alltable", "NULLIF 仅支持文本列"},
+                };
+                for (const auto &用例 : 用例们) {
+                    const std::string sql = 用例.语句;
+                    SQL查询计划 计划;
+                    std::string 错;
+                    int 位 = -1;
+                    断言(!迅捷搜::SQL::解析查询计划(sql, 计划, 错, 位) &&
+                             错.find(用例.原因) != std::string::npos &&
+                             位 == static_cast<int>(sql.find("Size")),
+                         用例.语句);
+                }
+            }
         }
 
         // SUBSTRING/COALESCE/NULLIF SELECT 输出（旧源 SQL查询:1435-1505）
@@ -2820,13 +3408,277 @@ int main() {
                  "DISTINCT + FILTER 解析成功");
         }
         {
-            const auto r = 迅捷搜::SQL::解析SQL(
-                "SELECT COUNT(*) FILTER (WHERE Foo > 0) FROM alltable");
+            const std::string 语句 =
+                "SELECT COUNT(*) FILTER (WHERE Foo > 0) FROM alltable";
+            const auto r = 迅捷搜::SQL::解析SQL(语句);
             聚合计划 计划;
             断言(!迅捷搜::SQL::解析聚合(r.解析树JSON, 计划, 错误, 位置),
                  "FILTER 条件未知列拒绝");
             断言(错误.find("FILTER 条件不支持") != std::string::npos,
                  "FILTER 错误说明");
+            断言(位置 == static_cast<int>(语句.find("Foo")),
+                 "FILTER 条件未知列定位到 Foo");
+        }
+        {
+            const std::string 语句 = "SELECT SUM(Foo) FROM alltable";
+            const auto r = 迅捷搜::SQL::解析SQL(语句);
+            聚合计划 计划;
+            断言(!迅捷搜::SQL::解析聚合(r.解析树JSON, 计划, 错误, 位置),
+                 "聚合未知列拒绝");
+            断言(错误.find("聚合函数未知列名") != std::string::npos &&
+                     位置 == static_cast<int>(语句.find("Foo")),
+                 "聚合未知列定位到 Foo（不再只指到 SUM）");
+        }
+        {
+            const std::string 语句 = "SELECT COUNT(*) FROM alltable GROUP BY LOWER(Foo)";
+            const auto r = 迅捷搜::SQL::解析SQL(语句);
+            聚合计划 计划;
+            断言(!迅捷搜::SQL::解析聚合(r.解析树JSON, 计划, 错误, 位置),
+                 "GROUP BY 标量函数未知列拒绝");
+            断言(错误.find("未知列名") != std::string::npos &&
+                     位置 == static_cast<int>(语句.find("Foo")),
+                 "GROUP BY LOWER(Foo) 定位到 Foo（不再只指到 LOWER）");
+        }
+        {
+            const std::string 语句 = "SELECT COUNT(*) FROM alltable "
+                                   "GROUP BY CASE WHEN Foo = 1 THEN 'a' ELSE 'b' END";
+            const auto r = 迅捷搜::SQL::解析SQL(语句);
+            聚合计划 计划;
+            断言(!迅捷搜::SQL::解析聚合(r.解析树JSON, 计划, 错误, 位置),
+                 "GROUP BY CASE 条件未知列拒绝");
+            断言(错误.find("未知列名") != std::string::npos &&
+                     位置 == static_cast<int>(语句.find("Foo")),
+                 "GROUP BY CASE 条件未知列定位到 Foo");
+        }
+        {
+            const std::string 语句 =
+                "SELECT LOWER(Foo), COUNT(*) FROM alltable GROUP BY Ext";
+            const auto r = 迅捷搜::SQL::解析SQL(语句);
+            聚合计划 计划;
+            断言(!迅捷搜::SQL::解析聚合(r.解析树JSON, 计划, 错误, 位置),
+                 "SELECT 标量表达式未知列拒绝");
+            断言(错误.find("未知列名") != std::string::npos &&
+                     位置 == static_cast<int>(语句.find("Foo")),
+                 "SELECT LOWER(Foo) 定位到 Foo（不再只指到 LOWER）");
+        }
+        {
+            // SELECT 投影层标量函数 / CAST / COALESCE / NULLIF：未知列与参数错误应保留具体原因，
+            // 并定位到具体参数节点。
+            struct 投影错误用例 {
+                const char *语句;
+                const char *原因;
+                const char *定位;
+            };
+            const 投影错误用例 用例们[] = {
+                {"SELECT LOWER(Foo) FROM alltable", "未知列名", "Foo"},
+                {"SELECT DATE_TRUNC('day', Foo) FROM alltable", "未知列名", "Foo"},
+                {"SELECT CAST(Foo AS INTEGER) FROM alltable", "未知列名", "Foo"},
+                {"SELECT LOWER('abc') FROM alltable", "需要列引用参数", "'abc'"},
+                {"SELECT SUBSTRING(FName, 'x', 2) FROM alltable", "SUBSTRING 起点", "'x'"},
+                {"SELECT COALESCE(FName, Foo) FROM alltable", "未知列名", "Foo"},
+                {"SELECT NULLIF(FName, Foo) FROM alltable", "未知列名", "Foo"},
+                {"SELECT FName FROM alltable ORDER BY LOWER(Foo)", "未知列名", "Foo"},
+                {"SELECT FName FROM alltable ORDER BY LOWER('abc')", "第一参数必须是列引用", "'abc'"},
+                {"SELECT FName FROM alltable ORDER BY DATE_TRUNC('day', Foo)", "未知列名", "Foo"},
+                {"SELECT FName FROM alltable ORDER BY DATE_TRUNC('badunit', ModTime)",
+                 "DATE_TRUNC 单位不支持", "'badunit'"},
+                {"SELECT FName FROM alltable ORDER BY DATE_TRUNC('day', FName)",
+                 "目标必须是内置时间列", "FName"},
+                {"SELECT FName FROM alltable ORDER BY UPPER(SUBSTRING(FName, 2))",
+                 "仅支持 SUBSTRING(列,1,1)", "UPPER"},
+                {"SELECT COUNT(*) FROM alltable ORDER BY SUM(Foo)", "未知列名", "Foo"},
+                {"SELECT COUNT(*) FROM alltable ORDER BY SUM(1)",
+                 "只支持直接列引用", "1"},
+            };
+            for (const auto &用例 : 用例们) {
+                const std::string 语句 = 用例.语句;
+                SQL查询计划 查询;
+                错误.clear();
+                位置 = -1;
+                const std::string 拒绝说明 = std::string("投影错误拒绝: ") + 语句;
+                断言(!迅捷搜::SQL::解析查询计划(语句, 查询, 错误, 位置), 拒绝说明.c_str());
+                const std::string 原因说明 =
+                    std::string("投影错误原因: ") + 语句 + " → " + 错误;
+                断言(错误.find(用例.原因) != std::string::npos, 原因说明.c_str());
+                const std::string 定位说明 = std::string("投影错误定位: ") + 语句;
+                断言(位置 == static_cast<int>(语句.rfind(用例.定位)), 定位说明.c_str());
+            }
+        }
+        {
+            // WHERE 的 SUBSTRING 起点/长度必须是整数常量；字符串/浮点常量不能
+            // 用 strtoll 静默转成 0 或截断后放行。
+            const std::string 字符串起点 =
+                "SELECT * FROM alltable WHERE SUBSTRING(FName, 'x', 2) = 'a'";
+            const auto 字符串起点结果 = 迅捷搜::SQL::编译SQL查询(字符串起点);
+            断言(!字符串起点结果.成功 &&
+                     字符串起点结果.错误信息.find("SUBSTRING 需要整数起点") != std::string::npos &&
+                     字符串起点结果.错误字节位置 ==
+                         static_cast<int>(字符串起点.find("'x'")),
+                 "SUBSTRING 字符串起点拒绝并定位到常量");
+            const std::string 字符串长度 =
+                "SELECT * FROM alltable WHERE SUBSTRING(FName, 1, 'x') = 'a'";
+            const auto 字符串长度结果 = 迅捷搜::SQL::编译SQL查询(字符串长度);
+            断言(!字符串长度结果.成功 &&
+                     字符串长度结果.错误信息.find("SUBSTRING 长度必须是非负整数常量") !=
+                         std::string::npos &&
+                     字符串长度结果.错误字节位置 ==
+                         static_cast<int>(字符串长度.find("'x'")),
+                 "SUBSTRING 字符串长度拒绝并定位到常量");
+            const std::string 浮点起点 =
+                "SELECT * FROM alltable WHERE SUBSTRING(FName, 1.5) = 'a'";
+            const auto 浮点起点结果 = 迅捷搜::SQL::编译SQL查询(浮点起点);
+            断言(!浮点起点结果.成功 &&
+                     浮点起点结果.错误信息.find("SUBSTRING 需要整数起点") != std::string::npos &&
+                     浮点起点结果.错误字节位置 ==
+                         static_cast<int>(浮点起点.find("1.5")),
+                 "SUBSTRING 非整数浮点起点拒绝并定位到常量");
+        }
+        {
+            // WHERE 标量函数/COALESCE 的列参数出错时应定位到实参节点，而不是函数名。
+            const std::string 函数未知列 =
+                "SELECT * FROM alltable WHERE LOWER(Foo) = 'x'";
+            const auto 函数未知列结果 = 迅捷搜::SQL::编译SQL查询(函数未知列);
+            断言(!函数未知列结果.成功 &&
+                     函数未知列结果.错误信息.find("未知列名") != std::string::npos &&
+                     函数未知列结果.错误字节位置 ==
+                         static_cast<int>(函数未知列.find("Foo")),
+                 "WHERE LOWER(Foo) 未知列定位到 Foo");
+            const std::string 函数常量参数 =
+                "SELECT * FROM alltable WHERE LOWER('abc') = 'abc'";
+            const auto 函数常量参数结果 = 迅捷搜::SQL::编译SQL查询(函数常量参数);
+            断言(!函数常量参数结果.成功 &&
+                     函数常量参数结果.错误信息.find("标量函数只支持列参数") !=
+                         std::string::npos &&
+                     函数常量参数结果.错误字节位置 ==
+                         static_cast<int>(函数常量参数.find("'abc'")),
+                 "WHERE LOWER('abc') 非列参数定位到常量");
+            const std::string 合并未知列 =
+                "SELECT * FROM alltable WHERE COALESCE(FName, Foo) = 'x'";
+            const auto 合并未知列结果 = 迅捷搜::SQL::编译SQL查询(合并未知列);
+            断言(!合并未知列结果.成功 &&
+                     合并未知列结果.错误信息.find("未知列名") != std::string::npos &&
+                     合并未知列结果.错误字节位置 ==
+                         static_cast<int>(合并未知列.find("Foo")),
+                 "WHERE COALESCE(FName,Foo) 第二参数未知列定位到 Foo");
+            const std::string 子串未知列 =
+                "SELECT * FROM alltable WHERE SUBSTRING(Foo, 1, 2) = 'a'";
+            const auto 子串未知列结果 = 迅捷搜::SQL::编译SQL查询(子串未知列);
+            断言(!子串未知列结果.成功 &&
+                     子串未知列结果.错误信息.find("未知列名") != std::string::npos &&
+                     子串未知列结果.错误字节位置 ==
+                         static_cast<int>(子串未知列.find("Foo")),
+                 "WHERE SUBSTRING(Foo,1,2) 目标未知列定位到 Foo");
+        }
+        {
+            // SUBSTRING 第三参数存在但不是整数常量时不得被静默忽略（WHERE / 投影 / GROUP BY 同口径）。
+            const std::string 非整数长度 = "SUBSTRING(FName, 1, Foo)";
+            const std::string where语句 = "SELECT * FROM alltable WHERE " + 非整数长度 + " = 'a'";
+            const auto where结果 = 迅捷搜::SQL::编译SQL查询(where语句);
+            断言(!where结果.成功 &&
+                     where结果.错误信息.find("SUBSTRING 长度必须是非负整数常量") !=
+                         std::string::npos &&
+                     where结果.错误字节位置 ==
+                         static_cast<int>(where语句.rfind("Foo")),
+                 "WHERE SUBSTRING 非整数长度不被忽略，定位到 Foo");
+            const std::string 投影语句 = "SELECT " + 非整数长度 + " FROM alltable";
+            SQL查询计划 投影计划;
+            std::string 局部错;
+            int 局部位 = -1;
+            断言(!迅捷搜::SQL::解析查询计划(投影语句, 投影计划, 局部错, 局部位) &&
+                     局部错.find("SUBSTRING 长度必须是非负整数常量") != std::string::npos &&
+                     局部位 == static_cast<int>(投影语句.rfind("Foo")),
+                 "SELECT SUBSTRING 非整数长度不被忽略，定位到 Foo");
+            const std::string 分组长度语句 =
+                "SELECT COUNT(*) FROM alltable GROUP BY " + 非整数长度;
+            const auto 分组长度解析 = 迅捷搜::SQL::解析SQL(分组长度语句);
+            聚合计划 分组长度计划;
+            局部错.clear();
+            局部位 = -1;
+            断言(!迅捷搜::SQL::解析聚合(分组长度解析.解析树JSON, 分组长度计划, 局部错, 局部位) &&
+                     局部错.find("SUBSTRING 长度必须是非负整数常量") != std::string::npos &&
+                     局部位 == static_cast<int>(分组长度语句.rfind("Foo")),
+                 "GROUP BY SUBSTRING 非整数长度不被忽略，定位到 Foo");
+        }
+        {
+            // 时间偏移里的 INTERVAL 文本必须严格解析；非法文本/单位不能静默按 0 秒放行。
+            const std::string 坏间隔 =
+                "SELECT * FROM alltable WHERE ModTime > NOW() - INTERVAL 'abc'";
+            const auto 坏间隔结果 = 迅捷搜::SQL::编译SQL查询(坏间隔);
+            断言(!坏间隔结果.成功 &&
+                     坏间隔结果.错误信息.find("INTERVAL 文本不是合法间隔") != std::string::npos &&
+                     坏间隔结果.错误字节位置 == static_cast<int>(坏间隔.find("'abc'")),
+                 "INTERVAL 非法文本拒绝并定位到字面量");
+            const std::string 坏单位 =
+                "SELECT * FROM alltable WHERE ModTime > NOW() - INTERVAL '7 fortnights'";
+            const auto 坏单位结果 = 迅捷搜::SQL::编译SQL查询(坏单位);
+            断言(!坏单位结果.成功 &&
+                     坏单位结果.错误信息.find("INTERVAL 文本不是合法间隔") != std::string::npos &&
+                     坏单位结果.错误字节位置 ==
+                         static_cast<int>(坏单位.find("'7 fortnights'")),
+                 "INTERVAL 非法单位拒绝并定位到字面量");
+        }
+        {
+            // GROUP BY 标量表达式与投影同口径：文本类函数拒绝非文本列，文本列 CAST 成整数拒绝。
+            struct 分组错误用例 {
+                const char *语句;
+                const char *原因;
+                const char *定位;
+            };
+            const 分组错误用例 用例们[] = {
+                {"SELECT COUNT(*) FROM alltable GROUP BY LOWER(Size)",
+                 "仅支持文本列", "Size"},
+                {"SELECT COUNT(*) FROM alltable GROUP BY SUBSTRING(Size, 1, 2)",
+                 "SUBSTRING 目标必须是文本列", "Size"},
+                {"SELECT COUNT(*) FROM alltable GROUP BY CAST(FName AS INTEGER)",
+                 "CAST 文本列为整数不支持", "FName"},
+                {"SELECT COUNT(*) FROM alltable GROUP BY CAST(LOWER(FName) AS INTEGER)",
+                 "CAST 文本表达式为整数不支持", "LOWER(FName)"},
+                {"SELECT COUNT(*) FROM alltable GROUP BY CAST(COALESCE(FName, '0') AS INTEGER)",
+                 "CAST 文本表达式为整数不支持", "COALESCE(FName, '0')"},
+                {"SELECT COUNT(*) FROM alltable GROUP BY CAST(DATE_TRUNC('day', ModTime) AS INTEGER)",
+                 "CAST 文本表达式为整数不支持", "DATE_TRUNC('day', ModTime)"},
+                {"SELECT COUNT(*) FROM alltable GROUP BY CAST('abc' AS INTEGER)",
+                 "CAST 文本常量不是合法整数", "'abc'"},
+                {"SELECT COUNT(*) FROM alltable GROUP BY CAST('12x' AS INTEGER)",
+                 "CAST 文本常量不是合法整数", "'12x'"},
+                {"SELECT COUNT(*) FROM alltable GROUP BY CAST('99999999999999999999' AS INTEGER)",
+                 "CAST 文本常量不是合法整数", "'99999999999999999999'"},
+                {"SELECT COUNT(*) FROM alltable GROUP BY DATE_TRUNC(123, ModTime)",
+                 "DATE_TRUNC 单位必须是字符串常量", "123"},
+                {"SELECT COUNT(*) FROM alltable GROUP BY DATE_TRUNC('day', Foo)",
+                 "未知列名", "Foo"},
+            };
+            for (const auto &用例 : 用例们) {
+                const std::string 语句 = 用例.语句;
+                const auto 语法解析 = 迅捷搜::SQL::解析SQL(语句);
+                聚合计划 计划;
+                std::string 错;
+                int 位 = -1;
+                const std::string 拒绝说明 = "GROUP BY 错误拒绝: " + 语句;
+                断言(!迅捷搜::SQL::解析聚合(语法解析.解析树JSON, 计划, 错, 位),
+                     拒绝说明.c_str());
+                const std::string 原因说明 = "GROUP BY 原因: " + 语句 + " → " + 错;
+                断言(错.find(用例.原因) != std::string::npos, 原因说明.c_str());
+                const std::string 定位说明 = "GROUP BY 定位: " + 语句;
+                断言(位 == static_cast<int>(语句.rfind(用例.定位)), 定位说明.c_str());
+            }
+            const std::string 投影坏转换 = "SELECT CAST('abc' AS INTEGER) AS k, COUNT(*) FROM alltable";
+            const auto 投影坏AST = 迅捷搜::SQL::解析SQL(投影坏转换);
+            聚合计划 投影坏计划;
+            std::string 投影错误;
+            int 投影位置 = -1;
+            断言(!迅捷搜::SQL::解析聚合(投影坏AST.解析树JSON, 投影坏计划, 投影错误, 投影位置) &&
+                     投影错误.find("CAST 文本常量不是合法整数") != std::string::npos &&
+                     投影位置 == static_cast<int>(投影坏转换.find("'abc'")),
+                 "SELECT 文本常量 CAST 整数拒绝并定位");
+            const std::string 投影好转换 =
+                "SELECT CAST(' 12 ' AS INTEGER) AS k, COUNT(*) FROM alltable GROUP BY CAST(' 12 ' AS INTEGER)";
+            const auto 投影好AST = 迅捷搜::SQL::解析SQL(投影好转换);
+            聚合计划 投影好计划;
+            投影错误.clear();
+            投影位置 = -1;
+            断言(迅捷搜::SQL::解析聚合(投影好AST.解析树JSON, 投影好计划, 投影错误, 投影位置),
+                 "SELECT 合法文本常量 CAST 整数保持可用");
         }
         {
             const auto r = 迅捷搜::SQL::解析SQL(
@@ -3203,6 +4055,489 @@ int main() {
                      计划.输出列[0].名称 == "lower_name" &&
                      计划.输出列[1].种类 == 迅捷搜::SQL::聚合输出列种类::聚合,
                  "分组键标量表达式仍正常输出为分组键列");
+        }
+        // WHERE DATE_TRUNC 等式诊断：保留具体参数/列/单位错误，不再回落到“不支持该标量函数”。
+        {
+            const std::string 未知列 =
+                "SELECT * FROM alltable WHERE DATE_TRUNC('day', Foo) = DATE_TRUNC('day', NOW())";
+            const auto 未知列结果 = 迅捷搜::SQL::编译SQL查询(未知列);
+            断言(!未知列结果.成功 &&
+                     未知列结果.错误信息.find("未知列名") != std::string::npos &&
+                     未知列结果.错误字节位置 == static_cast<int>(未知列.find("Foo")),
+                 "WHERE DATE_TRUNC 未知列定位到 Foo");
+
+            const std::string 非时间列 =
+                "SELECT * FROM alltable WHERE DATE_TRUNC('day', FName) = DATE_TRUNC('day', NOW())";
+            const auto 非时间列结果 = 迅捷搜::SQL::编译SQL查询(非时间列);
+            断言(!非时间列结果.成功 &&
+                     非时间列结果.错误信息.find("内置时间列") != std::string::npos &&
+                     非时间列结果.错误字节位置 == static_cast<int>(非时间列.find("FName")),
+                 "WHERE DATE_TRUNC 非时间列定位到 FName");
+
+            const std::string 非法单位 =
+                "SELECT * FROM alltable WHERE DATE_TRUNC('century', ModTime) = DATE_TRUNC('century', NOW())";
+            const auto 非法单位结果 = 迅捷搜::SQL::编译SQL查询(非法单位);
+            断言(!非法单位结果.成功 &&
+                     非法单位结果.错误信息.find("单位不支持") != std::string::npos &&
+                     非法单位结果.错误字节位置 == static_cast<int>(非法单位.find("'century'")),
+                 "WHERE DATE_TRUNC 非法单位定位到单位字面量");
+
+            const std::string 单位不一致 =
+                "SELECT * FROM alltable WHERE DATE_TRUNC('day', ModTime) = DATE_TRUNC('month', NOW())";
+            const auto 单位不一致结果 = 迅捷搜::SQL::编译SQL查询(单位不一致);
+            断言(!单位不一致结果.成功 &&
+                     单位不一致结果.错误信息.find("单位必须一致") != std::string::npos &&
+                     单位不一致结果.错误字节位置 ==
+                         static_cast<int>(单位不一致.rfind("'month'")),
+                 "WHERE DATE_TRUNC 两侧单位不一致定位右单位");
+
+            const std::string 右侧多参 =
+                "SELECT * FROM alltable WHERE DATE_TRUNC('day', ModTime) = "
+                "DATE_TRUNC('day', NOW(), 'x')";
+            const auto 右侧多参结果 = 迅捷搜::SQL::编译SQL查询(右侧多参);
+            断言(!右侧多参结果.成功 &&
+                     右侧多参结果.错误信息.find("DATE_TRUNC 只支持两个参数") !=
+                         std::string::npos &&
+                     右侧多参结果.错误字节位置 == static_cast<int>(右侧多参.rfind("'x'")),
+                 "WHERE 右侧 DATE_TRUNC 多参拒绝并定位到多余实参");
+
+            const std::string 坏日期 =
+                "SELECT * FROM alltable WHERE DATE_TRUNC('day', ModTime) = "
+                "DATE_TRUNC('day', 'not-a-date')";
+            const auto 坏日期结果 = 迅捷搜::SQL::编译SQL查询(坏日期);
+            断言(!坏日期结果.成功 &&
+                     坏日期结果.错误信息.find("时间常量不是合法日期") != std::string::npos &&
+                     坏日期结果.错误字节位置 == static_cast<int>(坏日期.rfind("'not-a-date'")),
+                 "WHERE DATE_TRUNC 右侧非法日期定位到字面量");
+
+            const std::string 双侧列 =
+                "SELECT * FROM alltable WHERE DATE_TRUNC('day', ModTime) = "
+                "DATE_TRUNC('day', CreateTime)";
+            const auto 双侧列结果 = 迅捷搜::SQL::编译SQL查询(双侧列);
+            断言(!双侧列结果.成功 &&
+                     双侧列结果.错误信息.find("一侧为时间列、一侧为时间常量") !=
+                         std::string::npos &&
+                     双侧列结果.错误字节位置 >= 0,
+                 "WHERE DATE_TRUNC 两侧都是列明确拒绝");
+
+            const std::string 单侧 =
+                "SELECT * FROM alltable WHERE DATE_TRUNC('day', ModTime) = '2026-01-01'";
+            const auto 单侧结果 = 迅捷搜::SQL::编译SQL查询(单侧);
+            断言(!单侧结果.成功 &&
+                     单侧结果.错误信息.find("两侧必须都使用 DATE_TRUNC") !=
+                         std::string::npos &&
+                     单侧结果.错误字节位置 == static_cast<int>(单侧.find("'2026-01-01'")),
+                 "WHERE DATE_TRUNC 单侧用法明确拒绝并定位右侧");
+
+            const std::string 非等值 =
+                "SELECT * FROM alltable WHERE DATE_TRUNC('day', ModTime) > "
+                "DATE_TRUNC('day', NOW())";
+            const auto 非等值结果 = 迅捷搜::SQL::编译SQL查询(非等值);
+            断言(!非等值结果.成功 &&
+                     非等值结果.错误信息.find("只支持等值比较") != std::string::npos &&
+                     非等值结果.错误字节位置 == static_cast<int>(非等值.find("DATE_TRUNC")),
+                 "WHERE DATE_TRUNC 非等值比较明确拒绝");
+        }
+        // 时间算术常量折叠不得发生有符号溢出。
+        {
+            const std::string 加法溢出 =
+                "SELECT * FROM alltable WHERE ModTime > NOW() + INTERVAL '9223372036854775807'";
+            const auto 加法溢出结果 = 迅捷搜::SQL::编译SQL查询(加法溢出);
+            断言(!加法溢出结果.成功 &&
+                     加法溢出结果.错误信息.find("时间常量运算溢出") != std::string::npos &&
+                     加法溢出结果.错误字节位置 ==
+                         static_cast<int>(加法溢出.rfind("'9223372036854775807'")),
+                 "WHERE 时间常量加法溢出拒绝并定位到 INTERVAL 字面量");
+            const std::string 大浮点 =
+                "SELECT * FROM alltable WHERE ModTime > NOW() + 1e300";
+            const auto 大浮点结果 = 迅捷搜::SQL::编译SQL查询(大浮点);
+            断言(!大浮点结果.成功 &&
+                     大浮点结果.错误信息.find("时间偏移溢出") != std::string::npos &&
+                     大浮点结果.错误字节位置 == static_cast<int>(大浮点.find("1e300")),
+                 "WHERE 时间偏移大浮点溢出拒绝并定位到常量");
+            const std::string 正号间隔 =
+                "SELECT * FROM alltable WHERE ModTime > NOW() + INTERVAL '+5 days'";
+            const auto 正号间隔结果 = 迅捷搜::SQL::编译SQL查询(正号间隔);
+            断言(正号间隔结果.成功 && 正号间隔结果.条件 != nullptr,
+                 "INTERVAL 文本带前导正号可合法折叠");
+            const std::string 坏日期加法 =
+                "SELECT * FROM alltable WHERE ModTime > DATE 'not-a-date' + INTERVAL '1 day'";
+            const auto 坏日期加法结果 = 迅捷搜::SQL::编译SQL查询(坏日期加法);
+            断言(!坏日期加法结果.成功 &&
+                     坏日期加法结果.错误信息.find("时间常量不是合法日期") != std::string::npos &&
+                     坏日期加法结果.错误字节位置 ==
+                         static_cast<int>(坏日期加法.find("'not-a-date'")),
+                 "日期在左非法时保留日期错误而非被 INTERVAL 类型错误覆盖");
+            const std::string 间隔加坏日期 =
+                "SELECT * FROM alltable WHERE ModTime > INTERVAL '1 day' + DATE 'not-a-date'";
+            const auto 间隔加坏日期结果 = 迅捷搜::SQL::编译SQL查询(间隔加坏日期);
+            断言(!间隔加坏日期结果.成功 &&
+                     间隔加坏日期结果.错误信息.find("时间常量不是合法日期") !=
+                         std::string::npos &&
+                     间隔加坏日期结果.错误字节位置 ==
+                         static_cast<int>(间隔加坏日期.find("'not-a-date'")),
+                 "INTERVAL 在左时仍定位右侧非法 DATE 字面量");
+            const std::string 坏间隔加时间 =
+                "SELECT * FROM alltable WHERE ModTime > INTERVAL 'bad' + NOW()";
+            const auto 坏间隔加时间结果 = 迅捷搜::SQL::编译SQL查询(坏间隔加时间);
+            断言(!坏间隔加时间结果.成功 &&
+                     坏间隔加时间结果.错误信息.find("INTERVAL 文本不是合法间隔") !=
+                         std::string::npos &&
+                     坏间隔加时间结果.错误字节位置 ==
+                         static_cast<int>(坏间隔加时间.find("'bad'")),
+                 "INTERVAL 在左文本非法时给出间隔错误并定位字面量");
+            const std::string 间隔在左 =
+                "SELECT * FROM alltable WHERE DATE_TRUNC('day', ModTime) = "
+                "DATE_TRUNC('day', INTERVAL '1 day' + NOW())";
+            SQL查询计划 间隔计划;
+            std::string 间隔错 = "旧错误";
+            int 间隔位 = 123;
+            断言(迅捷搜::SQL::解析查询计划(间隔在左, 间隔计划, 间隔错, 间隔位) &&
+                     间隔计划.条件 != nullptr && 间隔错.empty() && 间隔位 == -1,
+                 "INTERVAL 在左时间加法成功且不污染错误状态");
+            const std::string 极端截断 =
+                "SELECT * FROM alltable WHERE DATE_TRUNC('day', ModTime) = "
+                "DATE_TRUNC('day', -999999999999999999)";
+            const auto 极端截断结果 = 迅捷搜::SQL::编译SQL查询(极端截断);
+            断言(!极端截断结果.成功 &&
+                     极端截断结果.错误信息.find("超出可截断范围") != std::string::npos &&
+                     极端截断结果.错误字节位置 >= 0,
+                 "DATE_TRUNC 极端负时间常量拒绝且不发生溢出");
+        }
+        // COALESCE 多余参数统一定位到第三个实参（SELECT / WHERE / GROUP BY）。
+        {
+            const std::string 投影多参 = "SELECT COALESCE(FName, 'a', 'b') FROM alltable";
+            SQL查询计划 计划;
+            std::string 错;
+            int 位 = -1;
+            断言(!迅捷搜::SQL::解析查询计划(投影多参, 计划, 错, 位) &&
+                     错.find("COALESCE") != std::string::npos &&
+                     位 == static_cast<int>(投影多参.rfind("'b'")),
+                 "SELECT COALESCE 三参数定位到第三个实参");
+            const std::string 谓词多参 =
+                "SELECT * FROM alltable WHERE COALESCE(FName, 'a', 'b') = 'a'";
+            const auto 谓词多参结果 = 迅捷搜::SQL::编译SQL查询(谓词多参);
+            断言(!谓词多参结果.成功 &&
+                     谓词多参结果.错误信息.find("COALESCE") != std::string::npos &&
+                     谓词多参结果.错误字节位置 ==
+                         static_cast<int>(谓词多参.rfind("'b'")),
+                 "WHERE COALESCE 三参数定位到第三个实参");
+            const std::string 分组多参 =
+                "SELECT COUNT(*) FROM alltable GROUP BY COALESCE(FName, 'a', 'b')";
+            const auto 分组AST = 迅捷搜::SQL::解析SQL(分组多参);
+            聚合计划 聚合;
+            错.clear();
+            位 = -1;
+            断言(!迅捷搜::SQL::解析聚合(分组AST.解析树JSON, 聚合, 错, 位) &&
+                     错.find("COALESCE") != std::string::npos &&
+                     位 == static_cast<int>(分组多参.rfind("'b'")),
+                 "GROUP BY COALESCE 三参数定位到第三个实参");
+        }
+        // GROUP BY 与 SELECT/WHERE 同口径接受 CHAR_LENGTH / CHARACTER_LENGTH。
+        {
+            const std::string 字符长度 =
+                "SELECT CHAR_LENGTH(FName) AS n, COUNT(*) AS c FROM alltable "
+                "GROUP BY CHAR_LENGTH(FName)";
+            const auto AST = 迅捷搜::SQL::解析SQL(字符长度);
+            聚合计划 计划;
+            std::string 错;
+            int 位 = -1;
+            断言(AST.成功 && 迅捷搜::SQL::解析聚合(AST.解析树JSON, 计划, 错, 位) &&
+                     计划.分组.size() == 1 && 计划.分组[0].键.函数 == 标量函数::长度,
+                 "GROUP BY CHAR_LENGTH 映射为长度函数");
+            const std::string 字符长度英文 =
+                "SELECT CHARACTER_LENGTH(Ext), COUNT(*) FROM alltable "
+                "GROUP BY CHARACTER_LENGTH(Ext)";
+            const auto AST2 = 迅捷搜::SQL::解析SQL(字符长度英文);
+            错.clear();
+            位 = -1;
+            断言(AST2.成功 && 迅捷搜::SQL::解析聚合(AST2.解析树JSON, 计划, 错, 位) &&
+                     计划.分组.size() == 1 && 计划.分组[0].键.函数 == 标量函数::长度,
+                 "GROUP BY CHARACTER_LENGTH 映射为长度函数");
+            const std::string 未知列 =
+                "SELECT COUNT(*) FROM alltable GROUP BY CHAR_LENGTH(Foo)";
+            const auto 未知AST = 迅捷搜::SQL::解析SQL(未知列);
+            错.clear();
+            位 = -1;
+            断言(!迅捷搜::SQL::解析聚合(未知AST.解析树JSON, 计划, 错, 位) &&
+                     错.find("未知列名") != std::string::npos &&
+                     位 == static_cast<int>(未知列.find("Foo")),
+                 "GROUP BY CHAR_LENGTH 未知列定位到 Foo");
+        }
+        // 解析查询计划 / 自 AST 入口同样先拦深嵌套，避免直接调用绕过深度门禁。
+        {
+            std::string 深括号 = "SELECT * FROM alltable WHERE ";
+            for (int i = 0; i < 130; ++i) 深括号 += "(";
+            深括号 += "FName LIKE 'a%'";
+            for (int i = 0; i < 130; ++i) 深括号 += ")";
+            SQL查询计划 计划;
+            std::string 错;
+            int 位 = -1;
+            断言(!迅捷搜::SQL::解析查询计划(深括号, 计划, 错, 位) &&
+                     错.find("嵌套过深") != std::string::npos && 位 == -1,
+                 "解析查询计划深嵌套拒绝且位置为 -1");
+            const auto 深AST = 迅捷搜::SQL::解析SQL(深括号);
+            断言(深AST.成功, "深括号 SQL 语法本身可解析");
+            迅捷搜::公共::JSON值 深根;
+            std::string JSON错;
+            const bool 深JSON好 = 迅捷搜::公共::解析JSON(深AST.解析树JSON, 深根, JSON错);
+            断言(深JSON好, "深括号 AST JSON 可解析");
+            错.clear();
+            位 = -1;
+            断言(深JSON好 &&
+                     !迅捷搜::SQL::解析查询计划_自AST(深括号, 深根, 计划, 错, 位) &&
+                     错.find("嵌套过深") != std::string::npos && 位 == -1,
+                 "解析查询计划_自AST 深嵌套拒绝");
+        }
+        // DATE_TRUNC 时间常量：NULL 不得当 1970-01-01；fval 浮点常量不得退回 0；
+        // 非 INTERVAL 的 TypeCast 不得当作时间偏移折叠。
+        {
+            const std::string 空时间 =
+                "SELECT * FROM alltable WHERE DATE_TRUNC('day', ModTime) = "
+                "DATE_TRUNC('day', NULL)";
+            const auto 空时间结果 = 迅捷搜::SQL::编译SQL查询(空时间);
+            断言(!空时间结果.成功 && 空时间结果.错误信息.find("NULL") != std::string::npos &&
+                     空时间结果.错误字节位置 == static_cast<int>(空时间.rfind("NULL")),
+                 "DATE_TRUNC NULL 时间常量拒绝并定位到 NULL");
+        }
+        {
+            const std::string 浮点时间 =
+                "SELECT * FROM alltable WHERE DATE_TRUNC('day', ModTime) = "
+                "DATE_TRUNC('day', 1e9)";
+            const std::string 整数时间 =
+                "SELECT * FROM alltable WHERE DATE_TRUNC('day', ModTime) = "
+                "DATE_TRUNC('day', 1000000000)";
+            const auto 浮点结果 = 迅捷搜::SQL::编译SQL查询(浮点时间);
+            const auto 整数结果 = 迅捷搜::SQL::编译SQL查询(整数时间);
+            断言(浮点结果.成功 && 整数结果.成功 && 浮点结果.条件 != nullptr &&
+                     整数结果.条件 != nullptr && 浮点结果.条件->子.size() == 2 &&
+                     整数结果.条件->子.size() == 2 &&
+                     浮点结果.条件->子[0].常量.整数 > 0 &&
+                     浮点结果.条件->子[0].常量.整数 == 整数结果.条件->子[0].常量.整数 &&
+                     浮点结果.条件->子[1].常量.整数 == 整数结果.条件->子[1].常量.整数,
+                 "DATE_TRUNC 的 fval 时间常量 1e9 按数值折叠为同一区间");
+        }
+        {
+            const std::string 非间隔 =
+                "SELECT * FROM alltable WHERE ModTime > NOW() + CAST('7 days' AS TEXT)";
+            const auto 非间隔结果 = 迅捷搜::SQL::编译SQL查询(非间隔);
+            断言(!非间隔结果.成功 &&
+                     非间隔结果.错误信息.find("右侧不是常量") != std::string::npos &&
+                     非间隔结果.错误字节位置 >= 0,
+                 "非 INTERVAL 的 TypeCast 不当成时间偏移");
+        }
+        // WITH + 集合操作根：明确拒绝，不能落到子查询 FROM CTE 名的误导错误。
+        {
+            const std::string 带CTE并集 =
+                "WITH x AS (SELECT FName FROM alltable WHERE Ext = 'txt') "
+                "SELECT FName FROM x UNION ALL SELECT FName FROM alltable";
+            SQL查询计划 计划;
+            std::string 错;
+            int 位 = -1;
+            断言(!迅捷搜::SQL::解析查询计划(带CTE并集, 计划, 错, 位) &&
+                     错.find("WITH/CTE 不支持") != std::string::npos && 位 >= 0,
+                 "WITH + UNION 集合操作根明确拒绝");
+        }
+        // 聚合直通入口与查询计划同口径拒绝多语句串联。
+        {
+            const std::string 多语句 =
+                "SELECT COUNT(*) FROM alltable; SELECT FName FROM alltable";
+            const auto 多AST = 迅捷搜::SQL::解析SQL(多语句);
+            聚合计划 聚合;
+            std::string 错;
+            int 位 = -1;
+            断言(多AST.成功 &&
+                     !迅捷搜::SQL::解析聚合(多AST.解析树JSON, 聚合, 错, 位) &&
+                     错.find("多语句") != std::string::npos &&
+                     位 == static_cast<int>(多语句.rfind("FName")),
+                 "解析聚合拒绝多语句串联并定位到第二条语句");
+        }
+        // A_Const 零值/假值在 protobuf JSON 里会被省略：SELECT CASE 的 0/false 常量文本不能丢。
+        {
+            SQL查询计划 计划;
+            std::string 错;
+            int 位 = -1;
+            断言(迅捷搜::SQL::解析查询计划(
+                     "SELECT CASE WHEN Size > 0 THEN 0 ELSE false END AS k FROM alltable",
+                     计划, 错, 位) &&
+                     计划.目标条件[0] != nullptr && 计划.目标条件[0]->当值 == "0" &&
+                     计划.目标条件[0]->否则值 == "false",
+                 "SELECT CASE 的 0/false 常量文本保留");
+        }
+        // 不支持的常量形态（位串 B'101'）在投影与 WHERE CASE 都必须拒绝，不能静默变空串。
+        {
+            const std::string 投影位串 =
+                "SELECT CASE WHEN Size > 0 THEN B'101' ELSE 'x' END FROM alltable";
+            SQL查询计划 计划;
+            std::string 错;
+            int 位 = -1;
+            断言(!迅捷搜::SQL::解析查询计划(投影位串, 计划, 错, 位) &&
+                     错.find("不支持的常量") != std::string::npos &&
+                     位 == static_cast<int>(投影位串.find("B'101'")),
+                 "SELECT CASE 不支持的常量拒绝并定位");
+        }
+        {
+            const std::string 条件位串 =
+                "SELECT * FROM alltable WHERE CASE WHEN Size > 0 THEN B'101' ELSE 'x' END = 'x'";
+            const auto 位串结果 = 迅捷搜::SQL::编译SQL查询(条件位串);
+            断言(!位串结果.成功 && 位串结果.错误信息.find("不支持的常量") != std::string::npos &&
+                     位串结果.错误字节位置 == static_cast<int>(条件位串.find("B'101'")),
+                 "WHERE CASE 不支持的常量拒绝并定位");
+        }
+        // 集合操作两侧列数不一致：右侧为叶查询或嵌套集合节点都必须定位到右子树首个目标。
+        {
+            const std::string 叶列差 =
+                "SELECT FName FROM alltable UNION ALL SELECT FName, Ext FROM alltable";
+            SQL查询计划 计划;
+            std::string 错;
+            int 位 = -1;
+            断言(!迅捷搜::SQL::解析查询计划(叶列差, 计划, 错, 位) &&
+                     错.find("列数不一致") != std::string::npos &&
+                     位 == static_cast<int>(叶列差.rfind("FName")),
+                 "集合列数不一致定位到右侧叶查询目标");
+        }
+        {
+            const std::string 嵌套列差 =
+                "SELECT FName FROM alltable UNION ALL "
+                "(SELECT FName, Ext FROM alltable INTERSECT SELECT FName, Ext FROM alltable)";
+            SQL查询计划 计划;
+            std::string 错;
+            int 位 = -1;
+            断言(!迅捷搜::SQL::解析查询计划(嵌套列差, 计划, 错, 位) &&
+                     错.find("列数不一致") != std::string::npos &&
+                     位 == static_cast<int>(嵌套列差.find("FName, Ext")),
+                 "集合列数不一致定位到右侧嵌套集合的首个目标");
+        }
+        // 时间偏移 0：A_Const 零值 ival 在 JSON 里内层数字省略，必须仍按 0 天偏移折叠。
+        {
+            const std::string 零偏移 =
+                "SELECT * FROM alltable WHERE ModTime > NOW() + 0";
+            const std::string 基准偏移 =
+                "SELECT * FROM alltable WHERE ModTime > NOW()";
+            const auto 零结果 = 迅捷搜::SQL::编译SQL查询(零偏移);
+            const auto 基准结果 = 迅捷搜::SQL::编译SQL查询(基准偏移);
+            断言(零结果.成功 && 基准结果.成功 && 零结果.条件 != nullptr &&
+                     基准结果.条件 != nullptr &&
+                     零结果.条件->类型 == 基准结果.条件->类型 &&
+                     零结果.条件->常量.整数 == 基准结果.条件->常量.整数,
+                 "NOW() + 0 的零值时间偏移正确折叠");
+        }
+        // INTERVAL 常量必须是字符串且非 NULL：非字符串 CAST 不能静默按 0 秒放行。
+        {
+            const std::string 数值间隔 =
+                "SELECT * FROM alltable WHERE ModTime > NOW() + CAST(1 AS INTERVAL)";
+            const auto 数值结果 = 迅捷搜::SQL::编译SQL查询(数值间隔);
+            断言(!数值结果.成功 &&
+                     数值结果.错误信息.find("INTERVAL 常量必须是字符串") != std::string::npos &&
+                     数值结果.错误字节位置 == static_cast<int>(数值间隔.find("1 AS")),
+                 "非字符串 INTERVAL 常量拒绝并定位");
+        }
+        {
+            const std::string 空间隔 =
+                "SELECT * FROM alltable WHERE ModTime > NOW() + CAST(NULL AS INTERVAL)";
+            const auto 空结果 = 迅捷搜::SQL::编译SQL查询(空间隔);
+            断言(!空结果.成功 &&
+                     空结果.错误信息.find("INTERVAL 常量不能是 NULL") != std::string::npos &&
+                     空结果.错误字节位置 == static_cast<int>(空间隔.find("NULL")),
+                 "NULL INTERVAL 常量拒绝并定位");
+        }
+        // 标准 DATE 字面量（TypeCast A_Const sval）：比较/镜像/IN 支持，非法日期明确报错。
+        {
+            const std::string 日期比较 =
+                "SELECT * FROM alltable WHERE ModTime > DATE '2026-01-01'";
+            const std::string 文本比较 =
+                "SELECT * FROM alltable WHERE ModTime > '2026-01-01'";
+            const std::string 镜像比较 =
+                "SELECT * FROM alltable WHERE DATE '2026-01-01' < ModTime";
+            const auto 日期结果 = 迅捷搜::SQL::编译SQL查询(日期比较);
+            const auto 文本结果 = 迅捷搜::SQL::编译SQL查询(文本比较);
+            const auto 镜像结果 = 迅捷搜::SQL::编译SQL查询(镜像比较);
+            断言(日期结果.成功 && 文本结果.成功 && 镜像结果.成功 &&
+                     日期结果.条件 != nullptr && 文本结果.条件 != nullptr &&
+                     镜像结果.条件 != nullptr &&
+                     日期结果.条件->类型 == 谓词类型::比较 &&
+                     日期结果.条件->常量.整数 == 文本结果.条件->常量.整数 &&
+                     镜像结果.条件->类型 == 谓词类型::比较 &&
+                     镜像结果.条件->常量.整数 == 文本结果.条件->常量.整数,
+                 "DATE 字面量与字符串日期比较折叠一致，镜像比较正确反转");
+            const std::string 坏日期 =
+                "SELECT * FROM alltable WHERE ModTime > DATE 'not-a-date'";
+            const auto 坏日期结果 = 迅捷搜::SQL::编译SQL查询(坏日期);
+            断言(!坏日期结果.成功 &&
+                     坏日期结果.错误信息.find("时间常量不是合法日期") != std::string::npos &&
+                     坏日期结果.错误字节位置 ==
+                         static_cast<int>(坏日期.find("'not-a-date'")),
+                 "非法 DATE 字面量报时间常量错误并定位字面量");
+            const std::string 日期IN =
+                "SELECT * FROM alltable WHERE ModTime IN "
+                "(DATE '2026-01-01', DATE '2026-01-02')";
+            const auto 日期IN结果 = 迅捷搜::SQL::编译SQL查询(日期IN);
+            断言(日期IN结果.成功 && 日期IN结果.条件 != nullptr &&
+                     日期IN结果.条件->类型 == 谓词类型::集合 &&
+                     日期IN结果.条件->常量列表.size() == 2 &&
+                     !日期IN结果.条件->常量列表[0].是空值 &&
+                     !日期IN结果.条件->常量列表[1].是空值 &&
+                     日期IN结果.条件->常量列表[0].整数 <
+                         日期IN结果.条件->常量列表[1].整数,
+                 "IN 列表支持 DATE 字面量");
+        }
+        // LENGTH/OCTET_LENGTH 右侧文本整数必须严格解析：空白/溢出不能静默折算。
+        {
+            const std::string 空白整数 =
+                "SELECT * FROM alltable WHERE LENGTH(FName) = ' 5'";
+            const auto 空白结果 = 迅捷搜::SQL::编译SQL查询(空白整数);
+            断言(!空白结果.成功 &&
+                     空白结果.错误信息.find("LENGTH/OCTET_LENGTH 右侧必须是整数") !=
+                         std::string::npos &&
+                     空白结果.错误字节位置 == static_cast<int>(空白整数.find("' 5'")),
+                 "LENGTH 右侧带空白数字文本拒绝并定位");
+            const std::string 溢出整数 =
+                "SELECT * FROM alltable WHERE OCTET_LENGTH(FName) = "
+                "'99999999999999999999999999'";
+            const auto 溢出结果 = 迅捷搜::SQL::编译SQL查询(溢出整数);
+            断言(!溢出结果.成功 &&
+                     溢出结果.错误信息.find("LENGTH/OCTET_LENGTH 右侧必须是整数") !=
+                         std::string::npos &&
+                     溢出结果.错误字节位置 ==
+                         static_cast<int>(溢出整数.find("'99999999999999999999999999'")),
+                 "LENGTH 右侧溢出整数文本拒绝并定位");
+        }
+        // LIKE ESCAPE 错误位置：非法转义串定位转义字面量，悬空转义符定位模式字面量。
+        {
+            const std::string 悬空 =
+                "SELECT * FROM alltable WHERE FName LIKE 'a#' ESCAPE '#'";
+            const auto 悬空结果 = 迅捷搜::SQL::编译SQL查询(悬空);
+            断言(!悬空结果.成功 &&
+                     悬空结果.错误信息.find("LIKE ESCAPE函数无效") != std::string::npos &&
+                     悬空结果.错误字节位置 == static_cast<int>(悬空.find("'a#'")),
+                 "LIKE ESCAPE 悬空转义定位到模式字面量");
+            const std::string 多字符 =
+                "SELECT * FROM alltable WHERE FName LIKE 'a%' ESCAPE '！！'";
+            const auto 多字符结果 = 迅捷搜::SQL::编译SQL查询(多字符);
+            断言(!多字符结果.成功 &&
+                     多字符结果.错误信息.find("LIKE ESCAPE函数无效") != std::string::npos &&
+                     多字符结果.错误字节位置 == static_cast<int>(多字符.find("'！！'")),
+                 "LIKE ESCAPE 多字符转义串定位到转义字面量");
+            const std::string 非常量模式 =
+                "SELECT * FROM alltable WHERE FName LIKE Ext ESCAPE '#'";
+            const auto 非常量结果 = 迅捷搜::SQL::编译SQL查询(非常量模式);
+            断言(!非常量结果.成功 &&
+                     非常量结果.错误信息.find("LIKE ESCAPE函数无效") != std::string::npos &&
+                     非常量结果.错误字节位置 == static_cast<int>(非常量模式.find("Ext")),
+                 "LIKE ESCAPE 非常量模式定位到模式表达式");
+        }
+        // CTE 内多级集合操作：定位沿左子树循环下探到最左叶子目标，不能只拆一层得到 -1。
+        {
+            const std::string CTE三级并集 =
+                "WITH x AS (SELECT FName FROM alltable UNION ALL SELECT FName FROM alltable "
+                "UNION ALL SELECT FName FROM alltable) SELECT FName FROM x";
+            SQL查询计划 多级集合计划;
+            std::string 错;
+            int 位 = -1;
+            断言(!迅捷搜::SQL::解析查询计划(CTE三级并集, 多级集合计划, 错, 位) &&
+                     错.find("集合操作") != std::string::npos &&
+                     位 == static_cast<int>(CTE三级并集.find("FName")),
+                 "CTE 多级集合操作定位到最左叶子目标");
         }
     }
 

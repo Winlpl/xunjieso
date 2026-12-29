@@ -48,10 +48,94 @@ namespace {
 
 using namespace 谓词编译内部;
 
-bool 编译节点(const JSON值 &节点, 谓词 &出, std::string &错误, bool 允许聚合 = false);
-bool 编译SubLink(const JSON值 &节点, 谓词 &出, std::string &错误);
+// 编译期错误位置跟踪：只记录最先命中的具体失败节点（最深优先），供 WHERE/HAVING 错误高亮。
+struct 错误位置跟踪 {
+    int 位置 = -1;
+};
 
-bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许聚合) {
+bool 编译节点(const JSON值 &节点, 谓词 &出, std::string &错误, bool 允许聚合 = false,
+             错误位置跟踪 *跟踪 = nullptr);
+bool 编译SubLink(const JSON值 &节点, 谓词 &出, std::string &错误, 错误位置跟踪 *跟踪 = nullptr);
+
+void 记录位置(错误位置跟踪 *跟踪, int 位置) {
+    if (跟踪 != nullptr && 跟踪->位置 < 0 && 位置 >= 0) {
+        跟踪->位置 = 位置;
+    }
+}
+
+// 取节点位置：AST 常把具体节点包在单键对象里（如 whereClause={"A_Expr":{...,"location":33}}），
+// 先按正常节点取，取不到再解一层单键包装。
+int 取节点位置(const JSON值 &节点) {
+    const int 位置 = AST::取位置(&节点);
+    if (位置 >= 0) return 位置;
+    if (节点.类型 == JSON类型::对象 && 节点.对象值.size() == 1) {
+        return AST::取位置(&节点.对象值[0]);
+    }
+    return -1;
+}
+
+bool 编译列引用带位置(const JSON值 &节点, 列类型 &列, std::string &错误, 错误位置跟踪 *跟踪) {
+    if (编译列引用(节点, 列, 错误)) return true;
+    记录位置(跟踪, AST::取位置(&节点));
+    return false;
+}
+
+bool 编译常量带位置(const JSON值 &节点, 常量值 &常量, std::string &错误, 错误位置跟踪 *跟踪) {
+    if (编译常量(节点, 常量, 错误)) return true;
+    记录位置(跟踪, AST::取位置(&节点));
+    return false;
+}
+
+bool 取函数首列带位置(const JSON值 *节点, 列类型 &列, std::string &错误, 错误位置跟踪 *跟踪) {
+    if (取函数首列(节点, 列, 错误)) return true;
+    const JSON值 *参数 = 取函数参数(节点, 0);
+    int 位置 = 参数 != nullptr ? AST::取位置(参数) : -1;
+    if (位置 < 0 && 节点 != nullptr) 位置 = AST::取位置(节点);
+    记录位置(跟踪, 位置);
+    return false;
+}
+
+bool 取函数第列带位置(const JSON值 *节点, std::size_t 序号, 列类型 &列, std::string &错误,
+                   错误位置跟踪 *跟踪) {
+    if (取函数第列(节点, 序号, 列, 错误)) return true;
+    const JSON值 *参数 = 取函数参数(节点, 序号);
+    int 位置 = 参数 != nullptr ? AST::取位置(参数) : -1;
+    if (位置 < 0 && 节点 != nullptr) 位置 = AST::取位置(节点);
+    记录位置(跟踪, 位置);
+    return false;
+}
+
+bool 解析聚合函数项带位置(const JSON值 *节点, 聚合项 &出, std::string &错误,
+                       错误位置跟踪 *跟踪) {
+    int 位置 = -1;
+    if (解析聚合函数项(节点, 出, 错误, &位置)) return true;
+    记录位置(跟踪, 位置 >= 0 ? 位置 : (节点 != nullptr ? AST::取位置(节点) : -1));
+    return false;
+}
+
+bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许聚合,
+               错误位置跟踪 *跟踪) {
+    // 同名局部 lambda 遮蔽内部工具函数，在原有调用点自动记录具体操作数位置，避免到处改调用。
+    auto 编译列引用 = [&](const JSON值 &节点, 列类型 &列, std::string &局部错误) {
+        return 编译列引用带位置(节点, 列, 局部错误, 跟踪);
+    };
+    auto 编译常量 = [&](const JSON值 &节点, 常量值 &常量, std::string &局部错误) {
+        return 编译常量带位置(节点, 常量, 局部错误, 跟踪);
+    };
+    auto 取函数首列 = [&](const JSON值 *节点, 列类型 &列, std::string &局部错误) {
+        return 取函数首列带位置(节点, 列, 局部错误, 跟踪);
+    };
+    auto 取函数第列 = [&](const JSON值 *节点, std::size_t 序号, 列类型 &列,
+                        std::string &局部错误) {
+        return 取函数第列带位置(节点, 序号, 列, 局部错误, 跟踪);
+    };
+    auto 解析聚合函数项 = [&](const JSON值 *节点, 聚合项 &聚合出, std::string &局部错误) {
+        return 解析聚合函数项带位置(节点, 聚合出, 局部错误, 跟踪);
+    };
+    // 编译期语义错误的定位：显式记录出错的节点（节点包装/数组均可解）。
+    auto 记位置 = [&](const JSON值 *节点) {
+        记录位置(跟踪, 节点 != nullptr ? AST::取位置(节点) : -1);
+    };
     const JSON值 *kind = a.取("kind");
     if (kind == nullptr) {
         错误 = "A_Expr 缺少 kind";
@@ -89,7 +173,9 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
     // （'a%' LIKE Name 被误改成 Name LIKE 'a%'），故这类保持原 operand 顺序、不交换。
     const bool 可镜像比较 = 操作符 == "=" || 操作符 == "<>" || 操作符 == "!=" ||
                           操作符 == "<" || 操作符 == "<=" || 操作符 == ">" || 操作符 == ">=";
-    if (可镜像比较 && lexpr->取("A_Const") != nullptr && rexpr->取("A_Const") == nullptr) {
+    if (可镜像比较 &&
+        (lexpr->取("A_Const") != nullptr || 是日期时间字面量(lexpr)) &&
+        rexpr->取("A_Const") == nullptr && !是日期时间字面量(rexpr)) {
         std::swap(lexpr, rexpr);
         if (操作符 == "<") 操作符 = ">";
         else if (操作符 == "<=") 操作符 = ">=";
@@ -104,11 +190,13 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
         出.是聚合 = true;
         if (取对象(左函数, "agg_filter") != nullptr) {
             错误 = "HAVING 聚合不支持 FILTER";
+            记位置(左函数);
             return false;
         }
         if (!解析聚合函数项(左函数, 出.聚合, 错误)) return false;
         if (k != "AEXPR_OP") {
             错误 = "HAVING 的聚合只支持比较运算";
+            记位置(&a);
             return false;
         }
         出.类型 = 谓词类型::比较;
@@ -120,12 +208,14 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
         else if (操作符 == ">=") 出.运算 = 比较运算::大于等于;
         else {
             错误 = "HAVING 不支持的运算符: " + std::string(操作符);
+            记位置(&a);
             return false;
         }
         if (是聚合函数节点(rexpr)) {
             出.右是聚合 = true;
             if (取对象(rexpr->取("FuncCall"), "agg_filter") != nullptr) {
                 错误 = "HAVING 聚合不支持 FILTER";
+                记位置(rexpr);
                 return false;
             }
             if (!解析聚合函数项(rexpr->取("FuncCall"), 出.右聚合, 错误)) return false;
@@ -139,7 +229,10 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
             return true;
         }
         if (const JSON值 *右常量 = rexpr->取("A_Const"); 右常量 != nullptr) {
-            if (!编译常量(*右常量, 出.常量, 错误)) return false;
+            if (!编译常量(*右常量, 出.常量, 错误)) {
+                记位置(右常量);
+                return false;
+            }
             const 聚合项 &项 = 出.聚合;
             // COUNT / 长度类聚合的结果恒为整数，不随目标列折叠；
             // 其余聚合（SUM/AVG/MIN/MAX）按目标列类型折叠文本常量。
@@ -150,6 +243,7 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
             if (计数结果) {
                 if (出.常量.是空值) {
                     错误 = "比较右侧不能是 NULL（请用 IS NULL / IS NOT NULL）";
+                    记位置(右常量);
                     return false;
                 }
                 if (出.常量.是文本) {
@@ -159,6 +253,7 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
                     if (结果.ec != std::errc() ||
                         结果.ptr != 出.常量.文本.data() + 出.常量.文本.size()) {
                         错误 = "整数常量不是合法数值: " + 出.常量.文本;
+                        记位置(右常量);
                         return false;
                     }
                     出.常量.整数 = 值;
@@ -166,14 +261,19 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
                     出.常量.是浮点 = false;
                 }
             } else if (!项.目标为星号 && 项.目标列 != 列类型::未知) {
-                if (!按列折叠常量(项.目标列, 出.常量, 错误)) return false;
+                if (!按列折叠常量(项.目标列, 出.常量, 错误)) {
+                    记位置(右常量);
+                    return false;
+                }
             } else if (出.常量.是空值) {
                 错误 = "比较右侧不能是 NULL（请用 IS NULL / IS NOT NULL）";
+                记位置(右常量);
                 return false;
             }
             return true;
         }
         错误 = "HAVING 的聚合只能与聚合/列/常量比较";
+        记位置(rexpr);
         return false;
     }
     谓词标量函数 标量 = 谓词标量函数::无;
@@ -186,16 +286,50 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
     } else if (const JSON值 *左函数 = lexpr->取("FuncCall"); 左函数 != nullptr) {
         if (取对象(左函数, "over") != nullptr) {
             错误 = "窗口函数 OVER 暂不支持";
+            记录位置(跟踪, AST::取位置(左函数));
             return false;
         }
         if (取对象(左函数, "agg_filter") != nullptr) {
             错误 = "标量函数不支持 FILTER";
+            记录位置(跟踪, AST::取位置(左函数));
             return false;
         }
         标量 = 函数名到谓词标量(取函数名末段(左函数));
         if (标量 == 谓词标量函数::无) {
+            if (取函数名末段(左函数) == "date_trunc") {
+                if (const JSON值 *多余 = AST::取函数多余参数(左函数, 2)) {
+                    错误 = "DATE_TRUNC 只支持两个参数";
+                    记位置(多余);
+                    记位置(左函数);
+                    return false;
+                }
+            }
             错误 = "WHERE 不支持该标量函数: " + std::string(取函数名末段(左函数));
+            记录位置(跟踪, AST::取位置(左函数));
             return false;
+        }
+        {
+            std::size_t 最大参数数 = 1;
+            if (标量 == 谓词标量函数::子串) 最大参数数 = 3;
+            else if (标量 == 谓词标量函数::合并空 || 标量 == 谓词标量函数::空值如果相等) {
+                最大参数数 = 2;
+            }
+            if (const JSON值 *多余 = AST::取函数多余参数(左函数, 最大参数数)) {
+                if (标量 == 谓词标量函数::子串) {
+                    错误 = "SUBSTRING 只支持最多三个参数";
+                } else if (标量 == 谓词标量函数::合并空) {
+                    错误 = "COALESCE 只支持两个参数";
+                } else if (标量 == 谓词标量函数::空值如果相等) {
+                    错误 = "NULLIF 只支持两个参数";
+                } else {
+                    错误 = "WHERE 标量函数 ";
+                    错误 += 取函数名末段(左函数);
+                    错误 += " 只支持一个参数";
+                }
+                记位置(多余);
+                记位置(左函数);
+                return false;
+            }
         }
         if (!取函数首列(左函数, 出.列, 错误)) {
             return false;
@@ -204,25 +338,22 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
         出.列是时间 = 是否时间列(出.列);
         出.函数 = 标量;
         if (标量 == 谓词标量函数::子串) {
-            常量值 起点;
             const JSON值 *a1 = 取函数参数(左函数, 1);
             const JSON值 *起点常量 = a1 == nullptr ? nullptr : a1->取("A_Const");
-            if (起点常量 == nullptr || !编译常量(*起点常量, 起点, 错误)) {
+            std::int64_t 起点值 = 0;
+            if (起点常量 == nullptr || !AST::取常量整数(起点常量, 起点值)) {
                 错误 = "SUBSTRING 需要整数起点";
+                记位置(起点常量 != nullptr ? 起点常量 : (a1 != nullptr ? a1 : 左函数));
                 return false;
             }
-            const std::int64_t 起点值 =
-                起点.是文本 ? std::strtoll(起点.文本.c_str(), nullptr, 10) : 起点.整数;
             const JSON值 *a2 = 取函数参数(左函数, 2);
             const JSON值 *长度常量 = a2 == nullptr ? nullptr : a2->取("A_Const");
-            const bool 有长度 = 长度常量 != nullptr;
+            const bool 有长度 = a2 != nullptr;
             std::int64_t 长度值 = 0;
             if (有长度) {
-                常量值 长度;
-                if (!编译常量(*长度常量, 长度, 错误)) return false;
-                长度值 = 长度.是文本 ? std::strtoll(长度.文本.c_str(), nullptr, 10) : 长度.整数;
-                if (长度值 < 0) {
+                if (长度常量 == nullptr || !AST::取常量整数(长度常量, 长度值) || 长度值 < 0) {
                     错误 = "SUBSTRING 长度必须是非负整数常量";
+                    记位置(长度常量 != nullptr ? 长度常量 : a2);
                     return false;
                 }
             }
@@ -232,13 +363,17 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
             if (a1 != nullptr) {
                 if (const JSON值 *常量 = a1->取("A_Const")) {
                     常量值 回退;
-                    if (!编译常量(*常量, 回退, 错误)) return false;
+                    if (!编译常量(*常量, 回退, 错误)) {
+                        记位置(a1);
+                        return false;
+                    }
                     出.参数文本 = std::move(回退.文本);
                 } else if (const JSON值 *回退列 = a1->取("ColumnRef")) {
                     if (!编译列引用(*回退列, 出.参数列, 错误)) return false;
                     出.参数列有效 = true;
                 } else {
                     错误 = "COALESCE/NULLIF 第二参数不支持";
+                    记位置(a1);
                     return false;
                 }
             }
@@ -250,6 +385,7 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
         // 静默放行）——静默时 `WHEN b THEN y` 落进 ELSE，用户拿到的是错值不是报错。
         if (条件们 != nullptr && 条件们->类型 == JSON类型::数组 && 条件们->数组.size() > 1) {
             错误 = "CASE WHEN 仅支持单分支（多 WHEN 不支持）";
+            记位置(条件表达式);
             return false;
         }
         const JSON值 *第一条件 =
@@ -259,12 +395,14 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
         const JSON值 *条件节点 = 第一条件 == nullptr ? nullptr : 第一条件->取("expr");
         if (条件节点 == nullptr) {
             错误 = "CASE WHEN 缺少条件";
+            记位置(条件表达式);
             return false;
         }
         int 条件位置 = -1;
         auto 条件谓词 = 编译WHERE节点(*条件节点, 错误, 条件位置);
         if (!条件谓词) {
             错误 = "CASE WHEN 条件不支持: " + 错误;
+            记录位置(跟踪, 条件位置);
             return false;
         }
         出.子条件 = std::shared_ptr<谓词>(std::move(条件谓词));
@@ -273,10 +411,15 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
             第一条件 == nullptr ? nullptr : 第一条件->取("result");
         if (结果节点 != nullptr && 取对象(结果节点, "A_Const") == nullptr) {
             错误 = "CASE WHEN THEN 只支持常量结果";
+            记位置(结果节点);
             return false;
         }
         const JSON值 *结果常量 = 结果节点 == nullptr ? nullptr : 结果节点->取("A_Const");
-        if (结果常量 != nullptr && 编译常量(*结果常量, 当值, 错误)) {
+        if (结果常量 != nullptr) {
+            if (!编译常量(*结果常量, 当值, 错误)) {
+                记位置(结果节点);
+                return false;
+            }
             // 与 SELECT 投影和旧源 取常量文本 同口径：数值/布尔结果也转文本参与比较。
             出.参数文本 = std::move(当值.文本);
         }
@@ -284,20 +427,28 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
         const JSON值 *否则节点 = 条件表达式->取("defresult");
         if (否则节点 != nullptr && 取对象(否则节点, "A_Const") == nullptr) {
             错误 = "CASE WHEN ELSE 只支持常量结果";
+            记位置(否则节点);
             return false;
         }
         const JSON值 *否则常量 = 否则节点 == nullptr ? nullptr : 否则节点->取("A_Const");
-        if (否则常量 != nullptr && 编译常量(*否则常量, 否则值, 错误)) {
+        if (否则常量 != nullptr) {
+            if (!编译常量(*否则常量, 否则值, 错误)) {
+                记位置(否则节点);
+                return false;
+            }
             出.另一文本 = std::move(否则值.文本);
         }
     } else if (const JSON值 *类型转换 = lexpr->取("TypeCast"); 类型转换 != nullptr) {
         出.函数 = 谓词标量函数::类型转换;
         const JSON值 *参数列 = 类型转换->取("arg");
         const JSON值 *列引用 = 参数列 == nullptr ? nullptr : 参数列->取("ColumnRef");
-        if (列引用 == nullptr || !编译列引用(*列引用, 出.列, 错误)) {
+        if (列引用 == nullptr) {
             错误 = "CAST 需要列参数";
+            记位置(参数列 != nullptr ? 参数列 : 类型转换);
             return false;
         }
+        // 不吞掉 编译列引用 的“未知列名”等具体错误，位置由 lambda 记录到列节点。
+        if (!编译列引用(*列引用, 出.列, 错误)) return false;
         std::string_view 目标类型;
         const JSON值 *类型名 = 类型转换->取("typeName");
         const JSON值 *名们 = 类型名 == nullptr ? nullptr : 类型名->取("names");
@@ -307,6 +458,7 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
         }
         if (目标类型.empty()) {
             错误 = "CAST 缺少目标类型";
+            记位置(类型转换);
             return false;
         }
         // P2-36 / 旧源 SQL编译：CAST 仅支持整型族与文本族，其余目标类型拒绝。
@@ -320,12 +472,14 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
         if (!转整数 && !转文本) {
             错误 = "CAST 目标类型不支持: ";
             错误 += 目标类型;
+            记位置(类型转换);
             return false;
         }
         // 文本列转整数需要逐值解析，解析失败必须报错；WHERE 求值端会统一取整数得到 0，
         // 等于把非法转换静默成合法值。与 SELECT 投影路径同口径，直接明确拒绝。
         if (转整数 && 是否文本列(出.列)) {
             错误 = "CAST 文本列为整数不支持，请先确认列内容为数值";
+            记位置(列引用);
             return false;
         }
         出.参数2 = 转整数 ? 1 : 2;
@@ -335,10 +489,13 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
         if (合并参数 == nullptr || 合并参数->类型 != JSON类型::数组 ||
             合并参数->数组.size() < 2) {
             错误 = "COALESCE 至少需要两个参数";
+            记位置(合并);
             return false;
         }
         if (合并参数->数组.size() > 2) {
             错误 = "COALESCE 暂只支持两个参数";
+            记位置(&合并参数->数组[2]);
+            记位置(合并);
             return false;
         }
         if (!取函数第列(合并, 0, 出.列, 错误)) return false;
@@ -348,12 +505,16 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
         const JSON值 *a1 = 取函数参数(合并, 1);
         if (a1 == nullptr) {
             错误 = "COALESCE 缺少第二参数";
+            记位置(合并);
             return false;
         }
         if (const JSON值 *回退常量 = a1->取("A_Const")) {
             // 与 SELECT 投影和旧源 取常量文本 同口径：常量第二参不论文本/数值/布尔都转文本，
             // 否则 COALESCE(列, 0) 会静默退化成空串回退，与投影结果不一致。
-            if (!编译常量(*回退常量, 回退, 错误)) return false;
+            if (!编译常量(*回退常量, 回退, 错误)) {
+                记位置(a1);
+                return false;
+            }
             出.参数文本 = std::move(回退.文本);
         } else if (const JSON值 *回退列 = a1->取("ColumnRef")) {
             // P2-36：COALESCE(列A, 列B) 第二参数为列引用时走列回退，不再当空串。
@@ -361,6 +522,7 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
             出.参数列有效 = true;
         } else {
             错误 = "COALESCE 第二参数不支持";
+            记位置(a1);
             return false;
         }
     } else if (const JSON值 *空值 = lexpr->取("A_Expr"); 空值 != nullptr &&
@@ -368,18 +530,27 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
         出.函数 = 谓词标量函数::空值如果相等;
         const JSON值 *左 = 空值->取("lexpr");
         const JSON值 *左引用 = 左 == nullptr ? nullptr : 左->取("ColumnRef");
-        if (左引用 == nullptr || !编译列引用(*左引用, 出.列, 错误)) return false;
+        if (左引用 == nullptr) {
+            错误 = "NULLIF 第一参数不是列引用";
+            记位置(左 != nullptr ? 左 : 空值);
+            return false;
+        }
+        if (!编译列引用(*左引用, 出.列, 错误)) return false;
         出.列是文本 = 是否文本列(出.列);
         出.列是时间 = 是否时间列(出.列);
         常量值 等值;
         const JSON值 *右节点 = 空值->取("rexpr");
         if (右节点 == nullptr) {
             错误 = "NULLIF 缺少第二参数";
+            记位置(空值);
             return false;
         }
         if (const JSON值 *右 = 右节点->取("A_Const")) {
             // 数值/布尔第二参同样按文本常量参与比较（旧源 取常量文本 / SELECT 投影口径）。
-            if (!编译常量(*右, 等值, 错误)) return false;
+            if (!编译常量(*右, 等值, 错误)) {
+                记位置(右节点);
+                return false;
+            }
             出.参数文本 = std::move(等值.文本);
         } else if (const JSON值 *右列 = 右节点->取("ColumnRef")) {
             // 旧源 SQL编译 支持 NULLIF(列, 列)：逐行取第二列文本与左列比较。
@@ -387,10 +558,12 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
             出.参数列有效 = true;
         } else {
             错误 = "NULLIF 第二参数不支持";
+            记位置(右节点);
             return false;
         }
     } else {
         错误 = "表达式左侧不是列引用";
+        记位置(lexpr);
         return false;
     }
     // 文本标量函数只能作用于文本列：非文本列上取文本恒为空串，LOWER/LENGTH/MD5/
@@ -401,16 +574,19 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
         出.函数 == 谓词标量函数::合并空 || 出.函数 == 谓词标量函数::空值如果相等) {
         if (!是否文本列(出.列)) {
             错误 = "WHERE 标量函数仅支持文本列";
+            记位置(lexpr);
             return false;
         }
         if (出.函数 == 谓词标量函数::合并空 && 出.参数列有效 &&
             (!是否文本列(出.参数列) || 出.参数列 == 列类型::任何父名称)) {
             错误 = "COALESCE 第二参数列仅支持单值文本列";
+            记位置(lexpr);
             return false;
         }
         if (出.函数 == 谓词标量函数::空值如果相等 && 出.参数列有效 &&
             (!是否文本列(出.参数列) || 出.参数列 == 列类型::任何父名称)) {
             错误 = "NULLIF 第二参数列仅支持单值文本列";
+            记位置(lexpr);
             return false;
         }
     }
@@ -422,17 +598,21 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
         const JSON值 *右常量 = rexpr->取("A_Const");
         if (右常量 == nullptr) {
             错误 = "正则运算右侧不是常量";
+            记位置(rexpr);
             return false;
         }
         常量值 常量;
         if (!编译常量(*右常量, 常量, 错误)) {
+            记位置(右常量);
             return false;
         }
         if (!折叠标量常量(出.函数, 常量, 错误)) {
+            记位置(右常量);
             return false;
         }
         if (!常量.是文本) {
             错误 = "正则运算右侧必须是字符串";
+            记位置(右常量);
             return false;
         }
         auto 正则 = std::make_shared<迅捷搜::匹配::正则引擎>();
@@ -443,6 +623,7 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
         if (!正则->创建(常量.文本, 选项, &编译错误码, &出错位置)) {
             错误 = "正则表达式无效（位置 " + std::to_string(出错位置) + "）：" +
                   迅捷搜::匹配::取匹配失败原因(编译错误码);
+            记位置(右常量);
             return false;
         }
         正则->启用JIT();
@@ -471,6 +652,7 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
             出.运算 = 比较运算::大于等于;
         } else {
             错误 = "不支持的运算符: " + std::string(操作符);
+            记位置(&a);
             return false;
         }
         出.类型 = 谓词类型::比较;
@@ -482,6 +664,7 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
             if (出.函数 != 谓词标量函数::无 && 出.函数 != 谓词标量函数::小写 &&
                 出.函数 != 谓词标量函数::大写) {
                 错误 = "列对列比较不支持该标量函数";
+                记位置(lexpr);
                 return false;
             }
             列类型 右列 = 列类型::未知;
@@ -503,10 +686,12 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
             if (左布尔 || 右布尔) {
                 if (左布尔 != 右布尔) {
                     错误 = "布尔列只能与布尔列比较";
+                    记位置(rexpr);
                     return false;
                 }
                 if (出.运算 != 比较运算::等于 && 出.运算 != 比较运算::不等于) {
                     错误 = "布尔列对列比较只支持 = / <>";
+                    记位置(&a);
                     return false;
                 }
             }
@@ -525,22 +710,26 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
             };
             if (左时间 && 右时间 && 时间域(出.列) != 时间域(右列)) {
                 错误 = "列对列比较两侧时间类型不兼容";
+                记位置(rexpr);
                 return false;
             }
             // AnyParent 与任意文本列可配对；其余必须同为文本/时间/整数类别。
             if (左任意父) {
                 if (!右文本) {
                     错误 = "AnyParent 只能与文本列比较";
+                    记位置(rexpr);
                     return false;
                 }
             } else if (右任意父) {
                 if (!左文本) {
                     错误 = "AnyParent 只能与文本列比较";
+                    记位置(lexpr);
                     return false;
                 }
             } else if (左文本 != 右文本 || 左时间 != 右时间 ||
                        (!左文本 && !右文本 && 左时间 != 右时间)) {
                 错误 = "列对列比较两侧类型不兼容";
+                记位置(rexpr);
                 return false;
             }
             出.右列 = 右列;
@@ -550,23 +739,40 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
         const JSON值 *右常量 = rexpr->取("A_Const");
         if (右常量 != nullptr) {
             if (!编译常量(*右常量, 出.常量, 错误)) {
+                记位置(右常量);
                 return false;
             }
             if (!按列折叠常量(出.列, 出.常量, 错误)) {
+                记位置(右常量);
+                记位置(rexpr);
                 return false;
             }
-            return 折叠标量常量(出.函数, 出.常量, 错误);
+            if (!折叠标量常量(出.函数, 出.常量, 错误)) {
+                记位置(右常量);
+                记位置(rexpr);
+                return false;
+            }
+            return true;
         }
         // P1-16：时间列右侧 NOW()/CURRENT_DATE/INTERVAL/日期算术在编译期折叠。
         if (是否时间列(出.列) && 出.函数 == 谓词标量函数::无) {
             std::int64_t 时间常量 = 0;
-            if (取时间常量值(*rexpr, 时间常量, 错误)) {
+            std::string 时间错误;
+            int 时间错误位置 = -1;
+            if (取时间常量值(*rexpr, 时间常量, 时间错误, &时间错误位置)) {
                 出.常量 = 常量值{};
                 出.常量.整数 = 时间常量;
                 return true;
             }
+            if (!时间错误.empty()) {
+                错误 = 时间错误;
+                记录位置(跟踪, 时间错误位置);
+                记位置(rexpr);
+                return false;
+            }
         }
         错误 = "比较右侧不是常量";
+        记位置(rexpr);
         return false;
     }
 
@@ -579,14 +785,21 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
         const bool 默认反斜杠转义 = (右常量 != nullptr);
         if (右常量 != nullptr) {
             if (!编译常量(*右常量, 常量, 错误)) {
+                记位置(右常量);
                 return false;
             }
         } else {
             // P1-20：LIKE ... ESCAPE 在 AST 里是 rexpr=FuncCall(like_escape, 模式, 转义符)。
             std::string 转义模式;
-            if (!取LIKE转义模式(*rexpr, 转义模式, 错误)) {
-                if (!错误.empty()) return false;
+            int 转义错误位置 = -1;
+            if (!取LIKE转义模式(*rexpr, 转义模式, 错误, 转义错误位置)) {
+                if (!错误.empty()) {
+                    记录位置(跟踪, 转义错误位置);
+                    记位置(rexpr);
+                    return false;
+                }
                 错误 = "LIKE 右侧不是常量";
+                记位置(rexpr);
                 return false;
             }
             常量 = 常量值{};
@@ -594,10 +807,13 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
             常量.文本 = std::move(转义模式);
         }
         if (!折叠标量常量(出.函数, 常量, 错误)) {
+            记位置(右常量 != nullptr ? 右常量 : rexpr);
+            记位置(rexpr);
             return false;
         }
         if (!常量.是文本) {
             错误 = "LIKE 右侧必须是字符串";
+            记位置(右常量 != nullptr ? 右常量 : rexpr);
             return false;
         }
         if (默认反斜杠转义 && !常量.文本.empty()) {
@@ -609,6 +825,7 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
             }
             if ((尾反斜杠 & 1u) != 0) {
                 错误 = "LIKE 模式不能以未转义的反斜杠结尾";
+                记位置(右常量 != nullptr ? 右常量 : rexpr);
                 return false;
             }
         }
@@ -657,11 +874,13 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
         const JSON值 *列表 = rexpr->取("List");
         if (列表 == nullptr) {
             错误 = "BETWEEN 右侧不是列表";
+            记位置(rexpr);
             return false;
         }
         const JSON值 *items = 列表->取("items");
         if (items == nullptr || items->类型 != JSON类型::数组 || items->数组.size() != 2) {
             错误 = "BETWEEN 需要两个边界";
+            记位置(rexpr);
             return false;
         }
         常量值 下界;
@@ -673,14 +892,24 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
                 边界 = items->数组[i].取("TypeCast")->取("arg");
                 边界 = 边界 != nullptr ? 边界->取("A_Const") : nullptr;
             }
-            if (边界 == nullptr || !编译常量(*边界, i == 0 ? 下界 : 上界, 错误)) {
+            if (边界 == nullptr) {
                 错误 = "BETWEEN 边界不是常量";
+                记位置(&items->数组[i]);
+                return false;
+            }
+            if (!编译常量(*边界, i == 0 ? 下界 : 上界, 错误)) {
+                记位置(边界);
+                记位置(&items->数组[i]);
                 return false;
             }
             if (!按列折叠常量(出.列, i == 0 ? 下界 : 上界, 错误)) {
+                记位置(边界);
+                记位置(&items->数组[i]);
                 return false;
             }
             if (!折叠标量常量(出.函数, i == 0 ? 下界 : 上界, 错误)) {
+                记位置(边界);
+                记位置(&items->数组[i]);
                 return false;
             }
         }
@@ -765,6 +994,7 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
         const JSON值 *右常量 = rexpr->取("A_Const");
         if (右常量 == nullptr || 右常量->取("isnull") == nullptr) {
             错误 = "IS DISTINCT FROM 右侧只支持 NULL 常量";
+            记位置(rexpr);
             return false;
         }
         出.类型 = 谓词类型::空测试;
@@ -777,11 +1007,13 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
         const JSON值 *列表 = rexpr->取("List");
         if (列表 == nullptr) {
             错误 = "IN 右侧不是列表";
+            记位置(rexpr);
             return false;
         }
         const JSON值 *items = 列表->取("items");
         if (items == nullptr || items->类型 != JSON类型::数组) {
             错误 = "IN 列表为空";
+            记位置(rexpr);
             return false;
         }
         谓词 内层;
@@ -793,14 +1025,25 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
         if (出.函数 != 谓词标量函数::无 && 出.函数 != 谓词标量函数::小写 &&
             出.函数 != 谓词标量函数::大写) {
             错误 = "IN 左侧只支持 LOWER/UPPER 标量函数";
+            记位置(lexpr);
             return false;
         }
         内层.函数 = 出.函数;
         for (const JSON值 &项 : items->数组) {
             const JSON值 *c = 项.取("A_Const");
+            if (c == nullptr && 是日期时间字面量(&项)) {
+                const JSON值 *参数 = 项.取("TypeCast")->取("arg");
+                c = 参数 != nullptr ? 参数->取("A_Const") : nullptr;
+            }
             常量值 常量;
-            if (c == nullptr || !编译常量(*c, 常量, 错误)) {
+            if (c == nullptr) {
                 错误 = "IN 列表含非常量";
+                记位置(&项);
+                return false;
+            }
+            if (!编译常量(*c, 常量, 错误)) {
+                记位置(c);
+                记位置(&项);
                 return false;
             }
             // IN 列表允许 NULL（三值逻辑）：求值时跳过 NULL，不命中后由外层返回 UNKNOWN；
@@ -810,9 +1053,11 @@ bool 编译AExpr(const JSON值 &a, 谓词 &出, std::string &错误, bool 允许
                 continue;
             }
             if (!按列折叠常量(出.列, 常量, 错误)) {
+                记位置(&项);
                 return false;
             }
             if (!折叠标量常量(内层.函数, 常量, 错误)) {
+                记位置(&项);
                 return false;
             }
             内层.常量列表.push_back(std::move(常量));
@@ -983,7 +1228,8 @@ int 谓词代价估计(const 谓词 &p) {
     return 2;
 }
 
-bool 编译BoolExpr(const JSON值 &b, 谓词 &出, std::string &错误, bool 允许聚合) {
+bool 编译BoolExpr(const JSON值 &b, 谓词 &出, std::string &错误, bool 允许聚合,
+                  错误位置跟踪 *跟踪) {
     const JSON值 *op = b.取("boolop");
     if (op == nullptr) {
         错误 = "BoolExpr 缺少 boolop";
@@ -1002,7 +1248,7 @@ bool 编译BoolExpr(const JSON值 &b, 谓词 &出, std::string &错误, bool 允
         }
         出.类型 = 谓词类型::非;
         出.子.resize(1);
-        return 编译节点(args->数组[0], 出.子[0], 错误, 允许聚合);
+        return 编译节点(args->数组[0], 出.子[0], 错误, 允许聚合, 跟踪);
     }
     if (名 != "AND_EXPR" && 名 != "OR_EXPR") {
         错误 = "不支持的布尔运算: " + std::string(名);
@@ -1011,7 +1257,7 @@ bool 编译BoolExpr(const JSON值 &b, 谓词 &出, std::string &错误, bool 允
     出.类型 = (名 == "AND_EXPR") ? 谓词类型::与 : 谓词类型::或;
     出.子.resize(args->数组.size());
     for (std::size_t i = 0; i < args->数组.size(); ++i) {
-        if (!编译节点(args->数组[i], 出.子[i], 错误, 允许聚合)) {
+        if (!编译节点(args->数组[i], 出.子[i], 错误, 允许聚合, 跟踪)) {
             return false;
         }
     }
@@ -1042,7 +1288,7 @@ bool 编译BoolExpr(const JSON值 &b, 谓词 &出, std::string &错误, bool 允
     return true;
 }
 
-bool 编译NullTest(const JSON值 &n, 谓词 &出, std::string &错误) {
+bool 编译NullTest(const JSON值 &n, 谓词 &出, std::string &错误, 错误位置跟踪 *跟踪) {
     const JSON值 *arg = n.取("arg");
     if (arg == nullptr) {
         错误 = "NullTest 缺少 arg";
@@ -1051,9 +1297,10 @@ bool 编译NullTest(const JSON值 &n, 谓词 &出, std::string &错误) {
     const JSON值 *列引用 = arg->取("ColumnRef");
     if (列引用 == nullptr) {
         错误 = "IS NULL 左侧不是列引用";
+        记录位置(跟踪, AST::取位置(arg));
         return false;
     }
-    if (!编译列引用(*列引用, 出.列, 错误)) {
+    if (!编译列引用带位置(*列引用, 出.列, 错误, 跟踪)) {
         return false;
     }
     const JSON值 *类型 = n.取("nulltesttype");
@@ -1067,28 +1314,51 @@ bool 编译NullTest(const JSON值 &n, 谓词 &出, std::string &错误) {
 }
 
 // 裸列（布尔列）或裸常量
-bool 编译节点(const JSON值 &节点, 谓词 &出, std::string &错误, bool 允许聚合) {
+bool 编译节点(const JSON值 &节点, 谓词 &出, std::string &错误, bool 允许聚合,
+             错误位置跟踪 *跟踪) {
+    auto 编译列引用 = [&](const JSON值 &子节点, 列类型 &列, std::string &局部错误) {
+        return 编译列引用带位置(子节点, 列, 局部错误, 跟踪);
+    };
+    auto 编译常量 = [&](const JSON值 &子节点, 常量值 &常量, std::string &局部错误) {
+        return 编译常量带位置(子节点, 常量, 局部错误, 跟踪);
+    };
+    const int 本节点位置 = 取节点位置(节点);
+    auto 失败 = [&]() {
+        记录位置(跟踪, 本节点位置);
+        return false;
+    };
     if (const JSON值 *s = 节点.取("SubLink")) {
-        return 编译SubLink(*s, 出, 错误);
+        if (编译SubLink(*s, 出, 错误, 跟踪)) return true;
+        return 失败();
     }
     if (const JSON值 *a = 节点.取("A_Expr")) {
-        if (auto 截断 = 尝试编译日期截断等式(*a, 错误); 截断 != nullptr) {
+        bool 已识别截断 = false;
+        int 截断位置 = -1;
+        if (auto 截断 = 尝试编译日期截断等式(*a, 错误, 截断位置, 已识别截断);
+            截断 != nullptr) {
             出 = std::move(*截断);
             return true;
         }
-        return 编译AExpr(*a, 出, 错误, 允许聚合);
+        if (已识别截断) {
+            记录位置(跟踪, 截断位置);
+            return false;
+        }
+        if (编译AExpr(*a, 出, 错误, 允许聚合, 跟踪)) return true;
+        return 失败();
     }
     if (const JSON值 *b = 节点.取("BoolExpr")) {
-        return 编译BoolExpr(*b, 出, 错误, 允许聚合);
+        if (编译BoolExpr(*b, 出, 错误, 允许聚合, 跟踪)) return true;
+        return 失败();
     }
     if (const JSON值 *n = 节点.取("NullTest")) {
-        return 编译NullTest(*n, 出, 错误);
+        if (编译NullTest(*n, 出, 错误, 跟踪)) return true;
+        return 失败();
     }
     if (const JSON值 *c = 节点.取("ColumnRef")) {
         // 形如 WHERE IsDir —— 等价于 IsDir = true
         列类型 列 = 列类型::未知;
         if (!编译列引用(*c, 列, 错误)) {
-            return false;
+            return 失败();
         }
         出.类型 = 谓词类型::比较;
         出.列 = 列;
@@ -1100,64 +1370,94 @@ bool 编译节点(const JSON值 &节点, 谓词 &出, std::string &错误, bool 
     if (const JSON值 *k = 节点.取("A_Const")) {
         常量值 常量;
         if (!编译常量(*k, 常量, 错误)) {
-            return false;
+            return 失败();
         }
         if (常量.是文本) {
             错误 = "WHERE 不能是字符串常量";
-            return false;
+            return 失败();
         }
-        出.类型 = (常量.整数 != 0) ? 谓词类型::恒真 : 谓词类型::恒假;
+        const bool 为真 = 常量.是浮点 ? (常量.浮点 != 0.0) : (常量.整数 != 0);
+        出.类型 = 为真 ? 谓词类型::恒真 : 谓词类型::恒假;
         return true;
     }
     错误 = "不支持的 WHERE 构造";
-    return false;
+    return 失败();
 }
 
 
 // 旧源 SQL编译:4147-4209 子查询形态门禁：只读 WHERE 与 targetList，
 // 其余子句一律拒绝，FROM 必须是单个无别名 alltable（拒绝别名即关闭相关子查询静默错果路径）。
-bool 校验子查询形态(const JSON值 &select, std::string &错误) {
+bool 校验子查询形态(const JSON值 &select, std::string &错误, 错误位置跟踪 *跟踪) {
+    auto 记 = [&](const JSON值 *节点) {
+        记录位置(跟踪, 节点 != nullptr ? 取节点位置(*节点) : -1);
+    };
     const JSON值 *op = select.取("op");
     if (op != nullptr && select.取文本("op") != "SETOP_NONE") {
         错误 = "子查询不支持 UNION/INTERSECT/EXCEPT 集合操作；请拆成多条查询";
+        // 集合根自身无 targetList，沿左子树下探到最左叶子目标定位。
+        const JSON值 *叶 = &select;
+        while (const JSON值 *larg = 取对象(叶, "larg")) {
+            const JSON值 *内层 = 取对象(larg, "SelectStmt");
+            叶 = 内层 != nullptr ? 内层 : larg;
+        }
+        const JSON值 *目标 = 取对象(叶, "targetList");
+        if (目标 != nullptr) 记(目标);
+        if (跟踪 != nullptr && 跟踪->位置 < 0) {
+            if (const JSON值 *来源 = 取对象(叶, "fromClause")) 记(来源);
+        }
+        if (跟踪 != nullptr && 跟踪->位置 < 0) 记(&select);
         return false;
     }
-    if (select.取("withClause") != nullptr) {
+    if (const JSON值 *withClause = select.取("withClause")) {
         错误 = "子查询不支持 WITH/CTE";
+        记(withClause);
         return false;
     }
-    if (select.取("groupClause") != nullptr) {
+    if (const JSON值 *groupClause = select.取("groupClause")) {
         错误 = "子查询不支持 GROUP BY；聚合请作为主查询";
+        记(groupClause);
         return false;
     }
-    if (select.取("havingClause") != nullptr) {
+    if (const JSON值 *havingClause = select.取("havingClause")) {
         错误 = "子查询不支持 HAVING";
+        记(havingClause);
         return false;
     }
-    if (select.取("limitCount") != nullptr || select.取("limitOffset") != nullptr) {
+    if (const JSON值 *limitCount = select.取("limitCount")) {
         错误 = "子查询不支持 LIMIT/OFFSET";
+        记(limitCount);
         return false;
     }
-    if (select.取("valuesLists") != nullptr) {
+    if (const JSON值 *limitOffset = select.取("limitOffset")) {
+        错误 = "子查询不支持 LIMIT/OFFSET";
+        记(limitOffset);
+        return false;
+    }
+    if (const JSON值 *valuesLists = select.取("valuesLists")) {
         错误 = "子查询不支持 VALUES；请改用 IN 常量列表";
+        记(valuesLists);
         return false;
     }
     const JSON值 *from = select.取("fromClause");
     if (from == nullptr || from->类型 != JSON类型::数组 || from->数组.size() != 1) {
         错误 = "子查询必须写 FROM alltable(单表引擎)";
+        记(from != nullptr ? from : &select);
         return false;
     }
     const JSON值 *range = from->数组[0].取("RangeVar");
     if (range == nullptr) {
         错误 = "子查询 FROM 只支持普通表 alltable";
+        记(&from->数组[0]);
         return false;
     }
     if (比不区分(range->取文本("relname"), "alltable") != 0) {
         错误 = "子查询只支持 FROM alltable";
+        记(range);
         return false;
     }
     if (range->取("alias") != nullptr) {
         错误 = "子查询不支持表别名: 单表引擎无需别名，不支持相关子查询";
+        记(range);
         return false;
     }
     return true;
@@ -1170,20 +1470,24 @@ std::string_view 取子查询操作符(const JSON值 &节点) {
     return 取sval(opers->数组.back());
 }
 
-bool 编译SubLink(const JSON值 &节点, 谓词 &出, std::string &错误) {
+bool 编译SubLink(const JSON值 &节点, 谓词 &出, std::string &错误, 错误位置跟踪 *跟踪) {
+    auto 记 = [&](const JSON值 *节点指针) {
+        记录位置(跟踪, 节点指针 != nullptr ? 取节点位置(*节点指针) : -1);
+    };
     const std::string_view 子查询类型 = 节点.取文本("subLinkType");
     const JSON值 *子select = 节点.取("subselect");
     const JSON值 *select = 子select != nullptr ? 子select->取("SelectStmt") : nullptr;
     if (select == nullptr) {
         错误 = "子查询路径不存在: subselect.SelectStmt";
+        记(&节点);
         return false;
     }
-    if (!校验子查询形态(*select, 错误)) {
+    if (!校验子查询形态(*select, 错误, 跟踪)) {
         return false;
     }
     std::shared_ptr<谓词> 子条件 = std::make_shared<谓词>();
     if (const JSON值 *where = select->取("whereClause")) {
-        if (!编译节点(*where, *子条件, 错误)) {
+        if (!编译节点(*where, *子条件, 错误, false, 跟踪)) {
             return false;
         }
     } else {
@@ -1197,6 +1501,7 @@ bool 编译SubLink(const JSON值 &节点, 谓词 &出, std::string &错误) {
     }
     if (子查询类型 != "ANY_SUBLINK" && 子查询类型 != "ALL_SUBLINK") {
         错误 = "不支持的子查询类型: " + std::string(子查询类型);
+        记(&节点);
         return false;
     }
 
@@ -1205,29 +1510,43 @@ bool 编译SubLink(const JSON值 &节点, 谓词 &出, std::string &错误) {
     const JSON值 *外列 = testexpr != nullptr ? testexpr->取("ColumnRef") : nullptr;
     if (外列 == nullptr) {
         错误 = "子查询外部表达式不是列引用";
+        记(testexpr != nullptr ? testexpr : &节点);
         return false;
     }
     列类型 外部列 = 列类型::未知;
-    if (!编译列引用(*外列, 外部列, 错误)) {
+    if (!编译列引用带位置(*外列, 外部列, 错误, 跟踪)) {
         return false;
     }
     // 子查询目标列 targetList[0].ResTarget.val.ColumnRef
     const JSON值 *targets = select->取("targetList");
-    const JSON值 *targetNode = (targets != nullptr && targets->类型 == JSON类型::数组 && !targets->数组.empty())
-                                   ? targets->数组[0].取("ResTarget")
-                                   : nullptr;
+    if (targets == nullptr || targets->类型 != JSON类型::数组 || targets->数组.empty()) {
+        错误 = "子查询目标列缺失";
+        记(targets != nullptr ? targets : select);
+        return false;
+    }
+    if (targets->数组.size() > 1) {
+        // ANY/ALL/IN 是标量子查询：返回多列会被静默忽略第二列起的目标，PG 也直接报错。
+        错误 = "子查询只能返回一列";
+        const JSON值 *第二目标 = targets->数组[1].取("ResTarget");
+        const JSON值 *第二值 = 第二目标 != nullptr ? 第二目标->取("val") : nullptr;
+        记(第二值 != nullptr ? 第二值 : &targets->数组[1]);
+        return false;
+    }
+    const JSON值 *targetNode = targets->数组[0].取("ResTarget");
     const JSON值 *targetVal = targetNode != nullptr ? targetNode->取("val") : nullptr;
     const JSON值 *目标列节点 = targetVal != nullptr ? targetVal->取("ColumnRef") : nullptr;
     if (目标列节点 == nullptr) {
         错误 = "子查询目标不是列引用";
+        记(targetVal != nullptr ? targetVal : (targets != nullptr ? targets : select));
         return false;
     }
     列类型 目标列 = 列类型::未知;
-    if (!编译列引用(*目标列节点, 目标列, 错误)) {
+    if (!编译列引用带位置(*目标列节点, 目标列, 错误, 跟踪)) {
         return false;
     }
     if (是否文本列(外部列) != 是否文本列(目标列)) {
         错误 = "子查询值类型不匹配";
+        记(targetVal != nullptr ? targetVal : select);
         return false;
     }
 
@@ -1252,6 +1571,7 @@ bool 编译SubLink(const JSON值 &节点, 谓词 &出, std::string &错误) {
     else if (操作符 == ">=") 运算 = 比较运算::大于等于;
     else {
         错误 = "ANY/ALL 不支持运算符: " + std::string(操作符);
+        记(&节点);
         return false;
     }
     出.类型 = 谓词类型::任意子查询;
@@ -1384,6 +1704,7 @@ std::unique_ptr<谓词> 编译WHERE_自AST(const JSON值 &AST根, std::string &�
     const JSON值 *select = stmt->取("SelectStmt");
     if (select == nullptr) {
         错误 = "只支持 SELECT 语句";
+        错误字节位置 = AST::找首个位置(stmt);
         return nullptr;
     }
     const JSON值 *where = select->取("whereClause");
@@ -1393,17 +1714,21 @@ std::unique_ptr<谓词> 编译WHERE_自AST(const JSON值 &AST根, std::string &�
         return 恒真;
     }
     auto 出 = std::make_unique<谓词>();
-    if (!编译节点(*where, *出, 错误)) {
-        // D-345：AST 的 whereClause 是 `{"A_Expr":{...,"location":37}}` 的单键包装，
-        // 位置在里层节点上；旧实现只在包装层取 location → 所有 WHERE 编译错误位置恒 -1
-        // （宿主报错位置 -1 / 长度 0，无法高亮）。这里先解一层单键包装再取。
-        const JSON值 *定位 = where;
-        if (定位->类型 == JSON类型::对象 && 定位->取("location") == nullptr &&
-            定位->对象值.size() == 1) {
-            定位 = &定位->对象值[0];
-        }
-        if (const JSON值 *位置 = 定位->取("location")) {
-            错误字节位置 = static_cast<int>(位置->数字);
+    错误位置跟踪 跟踪;
+    if (!编译节点(*where, *出, 错误, false, &跟踪)) {
+        // 优先用递归编译记录的具体失败节点（如未知列指向列名、常量错误指向字面量）；
+        // 未记录时退回 old 口径：解开 whereClause 的单键包装再取 location。
+        if (跟踪.位置 >= 0) {
+            错误字节位置 = 跟踪.位置;
+        } else {
+            const JSON值 *定位 = where;
+            if (定位->类型 == JSON类型::对象 && 定位->取("location") == nullptr &&
+                定位->对象值.size() == 1) {
+                定位 = &定位->对象值[0];
+            }
+            if (const JSON值 *位置 = 定位->取("location")) {
+                错误字节位置 = static_cast<int>(位置->数字);
+            }
         }
         return nullptr;
     }
@@ -1424,9 +1749,12 @@ std::unique_ptr<谓词> 编译WHERE(std::string_view ASTJSON, std::string &错�
 
 std::unique_ptr<谓词> 编译WHERE节点(const 公共::JSON值 &节点, std::string &错误,
                                    int &错误字节位置) {
+    错误.clear();
     错误字节位置 = -1;
     std::unique_ptr<谓词> 结果 = std::make_unique<谓词>();
-    if (!编译节点(节点, *结果, 错误)) {
+    错误位置跟踪 跟踪;
+    if (!编译节点(节点, *结果, 错误, false, &跟踪)) {
+        错误字节位置 = 跟踪.位置 >= 0 ? 跟踪.位置 : 取节点位置(节点);
         return nullptr;
     }
     return 结果;
@@ -1434,9 +1762,12 @@ std::unique_ptr<谓词> 编译WHERE节点(const 公共::JSON值 &节点, std::st
 
 std::unique_ptr<谓词> 编译HAVING节点(const 公共::JSON值 &节点, std::string &错误,
                                     int &错误字节位置) {
+    错误.clear();
     错误字节位置 = -1;
     std::unique_ptr<谓词> 结果 = std::make_unique<谓词>();
-    if (!编译节点(节点, *结果, 错误, true)) {
+    错误位置跟踪 跟踪;
+    if (!编译节点(节点, *结果, 错误, true, &跟踪)) {
+        错误字节位置 = 跟踪.位置 >= 0 ? 跟踪.位置 : 取节点位置(节点);
         return nullptr;
     }
     return 结果;

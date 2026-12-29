@@ -325,9 +325,35 @@ bool 搜索结果集::SQL_设置错误位置(std::int32_t 错误位置, std::int
     return true;
 }
 
+bool 搜索结果集::SQL_设置错误(std::string_view 错误信息, std::int32_t 错误位置,
+                           std::int32_t 错误长度) {
+    std::lock_guard<std::mutex> 锁(m_互斥锁);
+    m_SQL错误信息.assign(错误信息);
+    m_SQL错误位置 = 错误位置;
+    m_SQL错误长度 = 错误长度;
+    return true;
+}
+
+void 搜索结果集::SQL_复位错误() {
+    std::lock_guard<std::mutex> 锁(m_互斥锁);
+    m_SQL错误信息.clear();
+    m_SQL错误位置 = -1;
+    m_SQL错误长度 = 0;
+}
+
 std::string 搜索结果集::SQL_取错误信息() const {
     std::lock_guard<std::mutex> 锁(m_互斥锁);
     return m_SQL错误信息;
+}
+
+std::int32_t 搜索结果集::SQL_取错误位置() const {
+    std::lock_guard<std::mutex> 锁(m_互斥锁);
+    return m_SQL错误位置;
+}
+
+std::int32_t 搜索结果集::SQL_取错误长度() const {
+    std::lock_guard<std::mutex> 锁(m_互斥锁);
+    return m_SQL错误长度;
 }
 
 }  // namespace 迅捷搜::结果

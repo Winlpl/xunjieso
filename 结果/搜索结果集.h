@@ -291,9 +291,13 @@ public:
     // ── SQL 读回区（旧源 :1030-1033 + :1015-1017）──
     bool SQL_设置错误信息(std::string_view 错误信息);
     bool SQL_设置错误位置(std::int32_t 错误位置, std::int32_t 错误长度);
+    // 原子设置整套 SQL 错误（信息 + 位置/长度），避免分两次调用期间被并发读到半套值。
+    bool SQL_设置错误(std::string_view 错误信息, std::int32_t 错误位置, std::int32_t 错误长度);
+    // 新一轮搜索开始时复位上一轮的 SQL 错误区间（完成事件不再清，避免执行期错误被吞）。
+    void SQL_复位错误();
     std::string SQL_取错误信息() const;
-    std::int32_t SQL_取错误位置() const { return m_SQL错误位置; }
-    std::int32_t SQL_取错误长度() const { return m_SQL错误长度; }
+    std::int32_t SQL_取错误位置() const;
+    std::int32_t SQL_取错误长度() const;
     void SQL_设置是否聚合查询(bool 值) { m_SQL是否聚合查询 = 值; }
     bool SQL_取是否聚合查询() const { return m_SQL是否聚合查询; }
     // 宿主分组视图：只要每组一行字段值，避免把每个成员展开进列式 SQL 输出（5M 成员 × 多列会吃数百 MB）。

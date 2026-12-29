@@ -5,6 +5,7 @@
 #include "搜索参数.h"
 
 #include "../SQL/PG解析.h"
+#include "../SQL/SQL词法工具.h"
 #include "../公共/JSON读取.h"
 #include "../存储/数据库内存.h"
 #include "../存储/名字池.h"
@@ -77,67 +78,116 @@ bool 正则是否查询路径(std::string_view 正则) noexcept {
 // 旧源 :442 指针处是否关键字（不区分大小写，且后面不是标识符字符）
 bool 指针处是否关键字(std::string_view 文本, std::size_t 起始位置, std::string_view 关键字) noexcept {
     const std::size_t 长度 = 文本.size();
-    if (起始位置 + 关键字.size() >= 长度) return false;  // 后面必须还有至少一个字符用于判定边界
+    if (起始位置 >= 长度 || 起始位置 + 关键字.size() > 长度) return false;
     auto 折小写 = [](char c) noexcept -> char { return (c >= 'A' && c <= 'Z') ? c + 32 : c; };
     for (std::size_t i = 0; i < 关键字.size(); ++i) {
         if (折小写(文本[起始位置 + i]) != 关键字[i]) return false;
     }
-    const char 后 = 折小写(文本[起始位置 + 关键字.size()]);
+    const std::size_t 词尾 = 起始位置 + 关键字.size();
+    if (词尾 == 长度) return true;  // 关键字恰好到文本末尾同样成立
+    const char 后 = 折小写(文本[词尾]);
     if ((后 >= 'a' && 后 <= 'z') || (后 >= '0' && 后 <= '9') || 后 == '_') return false;
     return true;
 }
 
 // 旧源 :211 计算SQL错误跨度（从出错位置向后扫描，顶层分隔符/子句关键字止；字面量内不截断）
 std::size_t 计算SQL错误跨度(std::string_view 文本, std::int64_t 起始位置) noexcept {
-    const std::int64_t 长度 = static_cast<std::int64_t>(文本.size());
-    if (起始位置 < 0 || 起始位置 >= 长度) return 0;
+    using namespace 迅捷搜::SQL::词法;
+    const std::size_t 长度 = 文本.size();
+    if (起始位置 < 0 || static_cast<std::size_t>(起始位置) >= 长度) return 0;
     static const char *const 关键字表[] = {"and", "or", "order", "limit", "offset", "group",
                                            "having", "union", "intersect", "except", "values",
                                            "from", "where", "select", "with"};
+    // 从 起点 跳过空白与注释后，是否紧跟子句关键字（AND/OR/ORDER BY/FROM 等）。
+    auto 后续是子句关键字 = [&](std::size_t 起点) noexcept -> bool {
+        std::size_t p = 起点;
+        while (p < 长度) {
+            const char c = 文本[p];
+            if (是空白(c)) {
+                ++p;
+                continue;
+            }
+            if (c == '-' && p + 1 < 长度 && 文本[p + 1] == '-') {
+                p = 跳行注释(文本, p);
+                continue;
+            }
+            if (c == '/' && p + 1 < 长度 && 文本[p + 1] == '*') {
+                p = 跳块注释(文本, p);
+                continue;
+            }
+            break;
+        }
+        if (p >= 长度) return false;
+        for (const char *k : 关键字表) {
+            if (指针处是否关键字(文本, p, k)) return true;
+        }
+        return false;
+    };
+    const std::size_t 起点 = static_cast<std::size_t>(起始位置);
+    std::size_t 索引 = 起点;
+    std::size_t 末尾 = 起点;  // 最后一个有效内容字节之后（排除尾部空白与注释）
     std::int64_t 深度 = 0;
-    bool 在字符串字面量 = false;
-    std::int64_t 索引 = 起始位置;
-    for (; 索引 < 长度; ++索引) {
-        const unsigned char 当前 = static_cast<unsigned char>(文本[static_cast<std::size_t>(索引)]);
-        if (在字符串字面量) {
-            if (当前 == '\'') 在字符串字面量 = false;  // SQL字符串内''转义: 退出后紧邻的下一个'会重新进入
+    while (索引 < 长度) {
+        const char 当前 = 文本[索引];
+        if (当前 == '\'') {
+            索引 = 跳单引号串(文本, 索引);
+            末尾 = 索引;
             continue;
         }
-        if (当前 == '\'') {
-            在字符串字面量 = true;
-        } else if (当前 == '(') {
+        if (当前 == '"') {
+            索引 = 跳双引号(文本, 索引);
+            末尾 = 索引;
+            continue;
+        }
+        if (当前 == '$') {
+            const std::size_t 之后 = 跳美元引号(文本, 索引);
+            if (之后 != 索引) {
+                索引 = 之后;
+                末尾 = 索引;
+                continue;
+            }
+        }
+        if (当前 == '-' && 索引 + 1 < 长度 && 文本[索引 + 1] == '-') {
+            if (深度 == 0 && 后续是子句关键字(索引)) break;
+            索引 = 跳行注释(文本, 索引);
+            continue;
+        }
+        if (当前 == '/' && 索引 + 1 < 长度 && 文本[索引 + 1] == '*') {
+            if (深度 == 0 && 后续是子句关键字(索引)) break;
+            索引 = 跳块注释(文本, 索引);
+            continue;
+        }
+        if (当前 == '(') {
             深度 += 1;
-        } else if (当前 == ')') {
+            ++索引;
+            末尾 = 索引;
+            continue;
+        }
+        if (当前 == ')') {
             if (深度 > 0) {
                 深度 -= 1;
-            } else {
-                break;  // 越过了表达式右括号
+                ++索引;
+                末尾 = 索引;
+                continue;
             }
-        } else if (深度 == 0 && (当前 == ',' || 当前 == ';')) {
-            break;
-        } else if (深度 == 0 && (当前 == ' ' || 当前 == '\t' || 当前 == '\r' || 当前 == '\n')) {
-            // 空白: 检查其后是否为SQL关键字
-            bool 命中关键字 = false;
-            for (const char *k : 关键字表) {
-                if (指针处是否关键字(文本, static_cast<std::size_t>(索引) + 1, k)) {
-                    命中关键字 = true;
-                    break;
-                }
+            break;  // 越过了表达式右括号
+        }
+        if (深度 == 0) {
+            if (当前 == ',' || 当前 == ';') break;
+            if (是空白(当前)) {
+                if (后续是子句关键字(索引)) break;
+                ++索引;
+                continue;
             }
-            if (命中关键字) break;
         }
+        ++索引;
+        末尾 = 索引;
     }
-    std::int64_t 跨度 = 索引 - 起始位置;
-    while (跨度 > 0) {  // 去掉尾部空白
-        const unsigned char 尾 = static_cast<unsigned char>(文本[static_cast<std::size_t>(起始位置 + 跨度 - 1)]);
-        if (尾 == ' ' || 尾 == '\t' || 尾 == '\r' || 尾 == '\n') {
-            跨度 -= 1;
-        } else {
-            break;
-        }
-    }
-    if (跨度 <= 0) 跨度 = 1;  // 至少高亮1个字节
-    return static_cast<std::size_t>(跨度);
+    std::size_t 跨度 = 末尾 > 起点 ? 末尾 - 起点 : 0;
+    if (跨度 == 0) 跨度 = 索引 > 起点 ? 索引 - 起点 : 1;
+    // 若停在空白/注释前的有效内容为空（极端位置），按已扫描长度兜底并至少高亮 1 字节。
+    if (跨度 == 0) 跨度 = 1;
+    return 跨度;
 }
 
 void 填SQL错误JSON(std::string &目标, const std::string &错误信息, std::int64_t 出错位置,
@@ -326,8 +376,11 @@ bool 并行搜索参数::初始化(const 初始化输入 &输入, std::string &�
                 }
             } else {
                 m_SQL编译失败 = true;  // 强制SQL: 解析失败即编译失败, 按SQL错误上报
-                m_SQL错误位置 = static_cast<std::int32_t>(
-                    SQL::光标位置转字节偏移(m_搜索内容, 解析.错误.光标位置));
+                // cursorpos<=0 = PG 没给出位置 → 按契约写 -1（无位置信息）
+                m_SQL错误位置 = 解析.错误.光标位置 > 0
+                                  ? static_cast<std::int32_t>(
+                                        SQL::光标位置转字节偏移(m_搜索内容, 解析.错误.光标位置))
+                                  : -1;
                 m_SQL错误信息 = !解析.错误.消息.empty() ? 解析.错误.消息 : "PG SQL解析失败";
             }
         }

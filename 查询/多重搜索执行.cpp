@@ -104,8 +104,8 @@ void 触发失败(const 多重搜索环境 &环境, const 并行搜索参数 &�
               const 多重搜索错误 &错误, std::int32_t 搜索指纹) {
     if (环境.结果 == nullptr) return;
     if (阶段参数.m_SQL编译失败) {
-        环境.结果->SQL_设置错误信息(阶段参数.m_SQL错误信息);
-        环境.结果->SQL_设置错误位置(阶段参数.m_SQL错误位置, 阶段参数.m_SQL错误长度);
+        环境.结果->SQL_设置错误(阶段参数.m_SQL错误信息, 阶段参数.m_SQL错误位置,
+                                阶段参数.m_SQL错误长度);
     }
     std::string JSON;
     if (错误.有错误) {
@@ -126,6 +126,7 @@ void 触发失败(const 多重搜索环境 &环境, const 并行搜索参数 &�
 
 bool 多重搜索函数(const 多重搜索环境 &环境, std::string_view JSON文本, std::int32_t 搜索指纹) {
     if (环境.结果 == nullptr) return false;
+    环境.结果->SQL_复位错误();  // 新一轮多重搜索开始复位上一轮 SQL 错误区间
 
     // 旧源 :2606-2611 解析：<= 0 → 空参数触发失败
     std::vector<多重搜索阶段> 阶段列表;
@@ -449,8 +450,7 @@ bool 多重搜索函数(const 多重搜索环境 &环境, std::string_view JSON�
                 // P2-40 / 旧源 SQL 执行失败：置 SQL 错误 + 清输出，不发 [搜索失败]，
                 // 仍走 [搜索完成]（空结果），由宿主读 SQL 错误信息展示。
                 const std::string 错误文本 = !执行错误.empty() ? 执行错误 : "SQL执行失败";
-                环境.结果->SQL_设置错误信息(错误文本);
-                环境.结果->SQL_设置错误位置(0, 0);
+                环境.结果->SQL_设置错误(错误文本, -1, 0);
                 阶段SQL输出.清空();
                 阶段输出.clear();
                 if (k == 阶段数 - 1) 末阶段是否SQL = true;

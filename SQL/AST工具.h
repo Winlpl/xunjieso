@@ -29,6 +29,11 @@ const JSON值 *取数组元素(const JSON值 *数组, std::size_t 位);
 // 错误位置：location；缺失时按旧源回退链 lexpr → arg → testexpr → args[0]。
 int 取位置(const JSON值 *节点);
 
+// 在节点子树内按广度优先找第一个带数字 location 的节点（不递归、带深度与节点数上限）。
+// 用于语句级错误（如“只支持 SELECT”）定位：PG 的非 SELECT 语句节点自身通常没有
+// location，但 relation/selectStmt 等子节点带有具体标识符位置；找不到返回 -1。
+int 找首个位置(const JSON值 *节点);
+
 // funcname 数组的末段（PostgreSQL 会给标准函数加 pg_catalog 前缀）。
 std::string_view 取函数名末段(const JSON值 *funcCall);
 
@@ -39,6 +44,10 @@ bool 取常量整数(const JSON值 *常量节点, std::int64_t &值);
 
 // 函数节点 args[序号]；不是函数/越界返回 nullptr。
 const JSON值 *取函数参数(const JSON值 *函数节点, std::size_t 序号);
+
+// 函数调用参数数量上限检查：返回第一个超出 最大参数数 的参数节点；
+// 未超限或没有 args 返回 nullptr。供各编译入口拒绝被静默忽略的多余实参。
+const JSON值 *取函数多余参数(const JSON值 *函数节点, std::size_t 最大参数数);
 
 // `{"String":{"sval":"x"}}` 里的 sval。
 std::string_view 取sval(const JSON值 &值);

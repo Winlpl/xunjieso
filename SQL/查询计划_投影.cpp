@@ -15,6 +15,26 @@ namespace 查询计划内部 {
 bool 解析投影目标(const JSON值 &select, SQL查询计划 &输出, std::string &错误,
                  int &错误字节位置) {
     const bool 聚合分组查询 = 取对象(&select, "groupClause") != nullptr;
+    auto 报列参数错 = [&](const 列参数读取结果 &诊断, std::string_view 说明,
+                          const JSON值 *兜底节点) {
+        switch (诊断.状态) {
+            case 列参数读取结果::状态::未知列:
+                错误 = "未知列名: " + 诊断.列名;
+                break;
+            case 列参数读取结果::状态::缺参数:
+                错误 = std::string(说明) + "缺少参数";
+                break;
+            case 列参数读取结果::状态::不是列引用:
+                错误 = std::string(说明) + "需要列引用参数";
+                break;
+            case 列参数读取结果::状态::列名为空:
+                错误 = std::string(说明) + "列参数为空";
+                break;
+            case 列参数读取结果::状态::成功:
+                break;
+        }
+        错误字节位置 = 诊断.位置 >= 0 ? 诊断.位置 : 取位置(兜底节点);
+    };
     // SELECT * 判定（旧源 是否目标星号）
     // 实测 AST：SELECT * 的 val 是 ColumnRef{fields:[{A_Star:{}}]}，不是裸 A_Star
     if (const JSON值 *targets = 取对象(&select, "targetList")) {
@@ -87,47 +107,112 @@ bool 解析投影目标(const JSON值 &select, SQL查询计划 &输出, std::str
                         错误字节位置 = 取位置(val);
                         return false;
                     }
+                    {
+                        std::size_t 最大参数数 = 1;
+                        if (函数 == 标量函数::日期截断) 最大参数数 = 2;
+                        else if (函数 == 标量函数::子串) 最大参数数 = 3;
+                        else if (函数 == 标量函数::合并空 || 函数 == 标量函数::空值如果相等) {
+                            最大参数数 = 2;
+                        }
+                        if (const JSON值 *多余 = 取函数多余参数(函数节点, 最大参数数)) {
+                            if (函数 == 标量函数::日期截断) {
+                                错误 = "DATE_TRUNC 只支持两个参数";
+                            } else if (函数 == 标量函数::子串) {
+                                错误 = "SUBSTRING 只支持最多三个参数";
+                            } else if (函数 == 标量函数::合并空) {
+                                错误 = "COALESCE 只支持两个参数";
+                            } else if (函数 == 标量函数::空值如果相等) {
+                                错误 = "NULLIF 只支持两个参数";
+                            } else {
+                                错误 = "标量函数 ";
+                                错误 += 取函数名末段(函数节点);
+                                错误 += " 只支持一个参数";
+                            }
+                            错误字节位置 = 取位置(多余);
+                            if (错误字节位置 < 0) 错误字节位置 = 取位置(val);
+                            return false;
+                        }
+                    }
                     列类型 列 = 列类型::未知;
+                    int 文本列位置 = -1;
                     std::int64_t 参数1 = 0;
                     std::int64_t 参数2 = 0;
                     std::string 参数文本;
                     列类型 参数列 = 列类型::未知;
                     if (函数 == 标量函数::日期截断) {
-                        if (!取日期截断参数(函数节点, 列, 参数1)) {
-                            错误 = "DATE_TRUNC 参数不支持";
+                        const JSON值 *单位参数 = 取函数参数(函数节点, 0);
+                        if (单位参数 == nullptr) {
+                            错误 = "DATE_TRUNC 缺少单位参数";
                             错误字节位置 = 取位置(val);
                             return false;
                         }
+                        const JSON值 *单位节点 = 取对象(单位参数, "A_Const");
+                        if (单位节点 == nullptr || 取对象(单位节点, "sval") == nullptr) {
+                            错误 = "DATE_TRUNC 单位必须是字符串常量";
+                            错误字节位置 = 取位置(单位参数);
+                            if (错误字节位置 < 0) 错误字节位置 = 取位置(val);
+                            return false;
+                        }
+                        const std::string_view 单位文本 = 取常量文本(单位节点);
+                        const 时间截断单位 单位 = 解析时间单位(单位文本);
+                        if (单位 == 时间截断单位::无) {
+                            错误 = "DATE_TRUNC 单位不支持: ";
+                            错误 += 单位文本;
+                            错误字节位置 = 取位置(单位参数);
+                            if (错误字节位置 < 0) 错误字节位置 = 取位置(val);
+                            return false;
+                        }
+                        const 列参数读取结果 目标列 = 读取列参数(函数节点, 1);
+                        if (目标列.状态 != 列参数读取结果::状态::成功) {
+                            报列参数错(目标列, "DATE_TRUNC 目标", val);
+                            return false;
+                        }
+                        if (!是否时间列(目标列.列) || 是自定义时间列(目标列.列)) {
+                            错误 = "DATE_TRUNC 目标必须是内置时间列(ModTime/CreateTime/AccessTime)";
+                            错误字节位置 = 目标列.位置 >= 0 ? 目标列.位置 : 取位置(val);
+                            return false;
+                        }
+                        文本列位置 = 目标列.位置;
+                        列 = 目标列.列;
+                        参数1 = static_cast<std::int64_t>(单位);
                     } else if (函数 == 标量函数::子串) {
-                        if (!取函数首列(函数节点, 列)) {
-                            错误 = "SUBSTRING 缺少有效列参数";
-                            错误字节位置 = 取位置(val);
+                        const 列参数读取结果 目标列 = 读取列参数(函数节点, 0);
+                        if (目标列.状态 != 列参数读取结果::状态::成功) {
+                            报列参数错(目标列, "SUBSTRING 目标", val);
                             return false;
                         }
+                        文本列位置 = 目标列.位置;
+                        列 = 目标列.列;
                         std::int64_t 起点 = 0;
-                        const JSON值 *第一 = 取对象(取函数参数(函数节点, 1), "A_Const");
+                        const JSON值 *起点参数 = 取函数参数(函数节点, 1);
+                        const JSON值 *第一 = 取对象(起点参数, "A_Const");
                         if (第一 == nullptr || !取常量整数(第一, 起点)) {
                             错误 = "SUBSTRING 起点必须是整数常量";
-                            错误字节位置 = 取位置(val);
+                            错误字节位置 = 取位置(起点参数);
+                            if (错误字节位置 < 0) 错误字节位置 = 取位置(val);
                             return false;
                         }
-                        const JSON值 *第二 = 取对象(取函数参数(函数节点, 2), "A_Const");
+                        const JSON值 *长度参数 = 取函数参数(函数节点, 2);
+                        const JSON值 *第二 = 取对象(长度参数, "A_Const");
                         std::int64_t 长度 = 0;
-                        const bool 有长度 = 第二 != nullptr;
-                        if (有长度 && (!取常量整数(第二, 长度) || 长度 < 0)) {
+                        const bool 有长度 = 长度参数 != nullptr;
+                        if (有长度 && (第二 == nullptr || !取常量整数(第二, 长度) || 长度 < 0)) {
                             错误 = "SUBSTRING 长度必须是非负整数常量";
-                            错误字节位置 = 取位置(val);
+                            错误字节位置 = 取位置(长度参数);
+                            if (错误字节位置 < 0) 错误字节位置 = 取位置(val);
                             return false;
                         }
                         // SQL 的 SUBSTRING 从 1 开始；起点 <= 0 越界部分计入长度，
                         // 未给长度用 参数2=-1 表示到文尾（显式长度 0 不能混作到文尾）。
                         子串范围参数(起点, 有长度, 长度, 参数1, 参数2);
                     } else if (函数 == 标量函数::合并空 || 函数 == 标量函数::空值如果相等) {
-                        if (!取函数首列(函数节点, 列)) {
-                            错误 = "COALESCE/NULLIF 缺少有效列参数";
-                            错误字节位置 = 取位置(val);
+                        const 列参数读取结果 首列 = 读取列参数(函数节点, 0);
+                        if (首列.状态 != 列参数读取结果::状态::成功) {
+                            报列参数错(首列, "COALESCE/NULLIF 第一参数", val);
                             return false;
                         }
+                        文本列位置 = 首列.位置;
+                        列 = 首列.列;
                         const JSON值 *第二节点 = 取函数参数(函数节点, 1);
                         if (第二节点 == nullptr) {
                             错误 = "COALESCE/NULLIF 缺少第二参数";
@@ -136,60 +221,96 @@ bool 解析投影目标(const JSON值 &select, SQL查询计划 &输出, std::str
                         }
                         if (const JSON值 *第二 = 取对象(第二节点, "A_Const")) {
                             参数文本 = 取常量文本(第二);
-                        } else if (取函数第列(函数节点, 1, 参数列)) {
-                            if (!是否文本列(参数列) || 参数列 == 列类型::任何父名称) {
-                                错误 = "COALESCE/NULLIF 第二参数列仅支持单值文本列";
-                                错误字节位置 = 取位置(val);
+                        } else {
+                            const 列参数读取结果 第二列 = 读取列参数(函数节点, 1);
+                            if (第二列.状态 == 列参数读取结果::状态::成功) {
+                                参数列 = 第二列.列;
+                                if (!是否文本列(参数列) || 参数列 == 列类型::任何父名称) {
+                                    错误 = "COALESCE/NULLIF 第二参数列仅支持单值文本列";
+                                    错误字节位置 = 第二列.位置 >= 0 ? 第二列.位置 : 取位置(val);
+                                    return false;
+                                }
+                            } else if (第二列.状态 == 列参数读取结果::状态::未知列) {
+                                报列参数错(第二列, "COALESCE/NULLIF 第二参数", val);
+                                return false;
+                            } else {
+                                错误 = "COALESCE/NULLIF 第二参数不支持";
+                                错误字节位置 = 第二列.位置 >= 0 ? 第二列.位置 : 取位置(val);
                                 return false;
                             }
-                        } else {
-                            错误 = "COALESCE/NULLIF 第二参数不支持";
-                            错误字节位置 = 取位置(val);
-                            return false;
                         }
-                    } else if (函数 == 标量函数::大写 && !取函数首列(函数节点, 列)) {
+                    } else if (函数 == 标量函数::大写) {
                         // UPPER(SUBSTRING(文本列,1,1))：@分组:首字母 的 SELECT/ORDER BY 形态。
                         // 投影值仍按“首字符再大写”的口径填（参数2=取几个字符），
                         // 聚合查询的组名另由 聚合计划/分组键文本 给出。
-                        const JSON值 *内层 = 取对象(取函数参数(函数节点, 0), "FuncCall");
+                        const JSON值 *首参 = 取函数参数(函数节点, 0);
+                        const JSON值 *内层 = 取对象(首参, "FuncCall");
                         const std::string_view 内名 =
                             内层 != nullptr ? 取函数名末段(内层) : std::string_view{};
-                        if (内层 == nullptr || (内名 != "substring" && 内名 != "substr") ||
-                            !取函数首列(内层, 列)) {
-                            错误 = "函数缺少有效列参数: ";
-                            错误 += 取函数名末段(函数节点);
-                            错误字节位置 = 取位置(val);
+                        if (内层 != nullptr && (内名 == "substring" || 内名 == "substr")) {
+                            if (const JSON值 *多余 = 取函数多余参数(内层, 3)) {
+                                错误 = "SUBSTRING 只支持最多三个参数";
+                                错误字节位置 = 取位置(多余);
+                                if (错误字节位置 < 0) 错误字节位置 = 取位置(val);
+                                return false;
+                            }
+                            const 列参数读取结果 内列 = 读取列参数(内层, 0);
+                            if (内列.状态 != 列参数读取结果::状态::成功) {
+                                报列参数错(内列, "SUBSTRING 目标", val);
+                                return false;
+                            }
+                            文本列位置 = 内列.位置;
+                            列 = 内列.列;
+                            std::int64_t 起点 = 0;
+                            const JSON值 *起点参数 = 取函数参数(内层, 1);
+                            const JSON值 *起点常量 = 取对象(起点参数, "A_Const");
+                            if (起点常量 == nullptr || !取常量整数(起点常量, 起点)) {
+                                错误 = "SUBSTRING 起点必须是整数常量";
+                                错误字节位置 = 取位置(起点参数);
+                                if (错误字节位置 < 0) 错误字节位置 = 取位置(val);
+                                return false;
+                            }
+                            std::int64_t 长度 = 0;
+                            const JSON值 *长度参数 = 取函数参数(内层, 2);
+                            const JSON值 *长度常量 = 取对象(长度参数, "A_Const");
+                            const bool 有长度 = 长度参数 != nullptr;
+                            if (有长度 &&
+                                (长度常量 == nullptr || !取常量整数(长度常量, 长度) || 长度 < 0)) {
+                                错误 = "SUBSTRING 长度必须是非负整数常量";
+                                错误字节位置 = 取位置(长度参数);
+                                if (错误字节位置 < 0) 错误字节位置 = 取位置(val);
+                                return false;
+                            }
+                            子串范围参数(起点, 有长度, 长度, 参数1, 参数2);
+                            函数 = 标量函数::大写子串;
+                        } else {
+                            const 列参数读取结果 首列 = 读取列参数(函数节点, 0);
+                            if (首列.状态 != 列参数读取结果::状态::成功) {
+                                const std::string 说明 =
+                                    "标量函数 " + std::string(取函数名末段(函数节点)) + " ";
+                                报列参数错(首列, 说明, val);
+                                return false;
+                            }
+                            文本列位置 = 首列.位置;
+                            列 = 首列.列;
+                        }
+                    } else {
+                        const 列参数读取结果 首列 = 读取列参数(函数节点, 0);
+                        if (首列.状态 != 列参数读取结果::状态::成功) {
+                            const std::string 说明 =
+                                "标量函数 " + std::string(取函数名末段(函数节点)) + " ";
+                            报列参数错(首列, 说明, val);
                             return false;
                         }
-                        std::int64_t 起点 = 0;
-                        const JSON值 *起点常量 = 取对象(取函数参数(内层, 1), "A_Const");
-                        if (起点常量 == nullptr || !取常量整数(起点常量, 起点)) {
-                            错误 = "SUBSTRING 起点必须是整数常量";
-                            错误字节位置 = 取位置(val);
-                            return false;
-                        }
-                        std::int64_t 长度 = 0;
-                        const JSON值 *长度常量 = 取对象(取函数参数(内层, 2), "A_Const");
-                        const bool 有长度 = 长度常量 != nullptr;
-                        if (有长度 && (!取常量整数(长度常量, 长度) || 长度 < 0)) {
-                            错误 = "SUBSTRING 长度必须是非负整数常量";
-                            错误字节位置 = 取位置(val);
-                            return false;
-                        }
-                        子串范围参数(起点, 有长度, 长度, 参数1, 参数2);
-                        函数 = 标量函数::大写子串;
-                    } else if (!取函数首列(函数节点, 列)) {
-                        错误 = "函数缺少有效列参数: ";
-                        错误 += 取函数名末段(函数节点);
-                        错误字节位置 = 取位置(val);
-                        return false;
+                        文本列位置 = 首列.位置;
+                        列 = 首列.列;
                     }
                     // 其余标量函数均以文本列求值：非文本列上静默返回空串/0 会掩盖错用
                     // （例如 LOWER(Size) 恒空、LENGTH(Size) 恒 0），编译期直接拒绝。
                     if (函数 != 标量函数::日期截断 && !是否文本列(列)) {
                         错误 = "标量函数仅支持文本列: ";
                         错误 += 取函数名末段(函数节点);
-                        错误字节位置 = 取位置(val);
+                        错误字节位置 = 文本列位置 >= 0 ? 文本列位置 : 取位置(val);
                         return false;
                     }
                     const std::string_view 别名 = res != nullptr ? res->取文本("name") : std::string_view{};
@@ -222,7 +343,7 @@ bool 解析投影目标(const JSON值 &select, SQL查询计划 &输出, std::str
                             条件们->数组.size() > 1) {
                             if (聚合分组查询) continue;
                             错误 = "CASE WHEN 仅支持单分支（多 WHEN 不支持）";
-                            错误字节位置 = -1;
+                            错误字节位置 = 取位置(val);
                             return false;
                         }
                         const JSON值 *第一条件 =
@@ -239,7 +360,7 @@ bool 解析投影目标(const JSON值 &select, SQL查询计划 &输出, std::str
                         分支->条件 = 编译WHERE节点(*条件节点, 条件错误, 条件位置);
                         if (!分支->条件) {
                             错误 = "CASE WHEN 条件不支持: " + 条件错误;
-                            错误字节位置 = 条件位置;
+                            错误字节位置 = 条件位置 >= 0 ? 条件位置 : 取位置(val);
                             return false;
                         }
                         if (!聚合分组查询) {
@@ -256,10 +377,20 @@ bool 解析投影目标(const JSON值 &select, SQL查询计划 &输出, std::str
                                 return false;
                             }
                         }
-                        分支->当值 = 取常量文本值(取对象(取对象(第一条件, "result"), "A_Const"));
-                        const JSON值 *否则 =
-                            取对象(取对象(条件表达式, "defresult"), "A_Const");
-                        if (否则 != nullptr) 分支->否则值 = 取常量文本值(否则);
+                        const JSON值 *结果节点 = 取对象(第一条件, "result");
+                        const JSON值 *结果常量节点 = 取对象(结果节点, "A_Const");
+                        if (!取常量文本值(结果常量节点, 分支->当值)) {
+                            错误 = "不支持的常量";
+                            错误字节位置 = 取位置(结果节点);
+                            return false;
+                        }
+                        const JSON值 *否则节点 = 取对象(条件表达式, "defresult");
+                        const JSON值 *否则常量节点 = 取对象(否则节点, "A_Const");
+                        if (!取常量文本值(否则常量节点, 分支->否则值)) {
+                            错误 = "不支持的常量";
+                            错误字节位置 = 取位置(否则节点);
+                            return false;
+                        }
                         const std::string_view 别名 =
                             res != nullptr ? res->取文本("name") : std::string_view{};
                         输出.目标列名.emplace_back(别名.empty() ? "CASE" : std::string{别名});
@@ -275,12 +406,12 @@ bool 解析投影目标(const JSON值 &select, SQL查询计划 &输出, std::str
                     // CAST(列 AS 类型)（旧源 SQL查询:1502 段；当前只做文本/整数两种输出）
                     if (const JSON值 *类型转换 = 取对象(val, "TypeCast")) {
                         const JSON值 *参数列 = 取对象(类型转换, "arg");
-                        列类型 列 = 列类型::未知;
-                        if (!取列引用类型(参数列, 列)) {
-                            错误 = "CAST 缺少有效列参数";
-                            错误字节位置 = 取位置(val);
+                        const 列参数读取结果 源列 = 读取列节点(参数列);
+                        if (源列.状态 != 列参数读取结果::状态::成功) {
+                            报列参数错(源列, "CAST 第一参数", val);
                             return false;
                         }
+                        const 列类型 列 = 源列.列;
                         const JSON值 *类型名 = 取对象(类型转换, "typeName");
                         const JSON值 *名们 = 取对象(类型名, "names");
                         std::string_view 目标类型;
@@ -300,14 +431,15 @@ bool 解析投影目标(const JSON值 &select, SQL查询计划 &输出, std::str
                         if (!转整数 && !转文本) {
                             错误 = "CAST 目标类型不支持: ";
                             错误 += 目标类型;
-                            错误字节位置 = 取位置(val);
+                            错误字节位置 = 取位置(类型名);
+                            if (错误字节位置 < 0) 错误字节位置 = 取位置(val);
                             return false;
                         }
                         if (转整数 && 是否文本列(列)) {
                             // 文本列转整数需要逐值解析，解析失败必须报错；当前实现会
                             // 统一返回 0，等于把非法转换静默成合法值。这里先明确拒绝。
                             错误 = "CAST 文本列为整数不支持，请先确认列内容为数值";
-                            错误字节位置 = 取位置(val);
+                            错误字节位置 = 源列.位置 >= 0 ? 源列.位置 : 取位置(val);
                             return false;
                         }
                         const std::string_view 别名 =
@@ -331,6 +463,7 @@ bool 解析投影目标(const JSON值 &select, SQL查询计划 &输出, std::str
                     const JSON值 *空值 = 取对象(val, "A_Expr");
                     标量函数 函数 = 标量函数::无;
                     列类型 列 = 列类型::未知;
+                    int 文本列位置 = -1;
                     std::string 参数文本;
                     列类型 参数列 = 列类型::未知;
                     if (合并 != nullptr) {
@@ -344,14 +477,17 @@ bool 解析投影目标(const JSON值 &select, SQL查询计划 &输出, std::str
                         }
                         if (合并参数->数组.size() > 2) {
                             错误 = "COALESCE 暂只支持两个参数";
-                            错误字节位置 = 取位置(val);
+                            错误字节位置 = 取位置(&合并参数->数组[2]);
+                            if (错误字节位置 < 0) 错误字节位置 = 取位置(val);
                             return false;
                         }
-                        if (!取函数第列(合并, 0, 列)) {
-                            错误 = "COALESCE 缺少有效列参数";
-                            错误字节位置 = 取位置(val);
+                        const 列参数读取结果 首列 = 读取列参数(合并, 0);
+                        if (首列.状态 != 列参数读取结果::状态::成功) {
+                            报列参数错(首列, "COALESCE 第一参数", val);
                             return false;
                         }
+                        文本列位置 = 首列.位置;
+                        列 = 首列.列;
                         const JSON值 *第二节点 = 取函数参数(合并, 1);
                         if (第二节点 == nullptr) {
                             错误 = "COALESCE 缺少第二参数";
@@ -359,27 +495,40 @@ bool 解析投影目标(const JSON值 &select, SQL查询计划 &输出, std::str
                             return false;
                         }
                         if (const JSON值 *第二 = 取对象(第二节点, "A_Const")) {
-                            参数文本 = 取常量文本值(第二);
-                        } else if (取函数第列(合并, 1, 参数列)) {
-                            if (!是否文本列(参数列) || 参数列 == 列类型::任何父名称) {
-                                错误 = "COALESCE 第二参数列仅支持单值文本列";
-                                错误字节位置 = 取位置(val);
+                            if (!取常量文本值(第二, 参数文本)) {
+                                错误 = "不支持的常量";
+                                错误字节位置 = 取位置(第二节点);
                                 return false;
                             }
                         } else {
-                            错误 = "COALESCE 第二参数不支持";
-                            错误字节位置 = 取位置(val);
-                            return false;
+                            const 列参数读取结果 第二列 = 读取列参数(合并, 1);
+                            if (第二列.状态 == 列参数读取结果::状态::成功) {
+                                参数列 = 第二列.列;
+                                if (!是否文本列(参数列) || 参数列 == 列类型::任何父名称) {
+                                    错误 = "COALESCE 第二参数列仅支持单值文本列";
+                                    错误字节位置 = 第二列.位置 >= 0 ? 第二列.位置 : 取位置(val);
+                                    return false;
+                                }
+                            } else if (第二列.状态 == 列参数读取结果::状态::未知列) {
+                                报列参数错(第二列, "COALESCE 第二参数", val);
+                                return false;
+                            } else {
+                                错误 = "COALESCE 第二参数不支持";
+                                错误字节位置 = 第二列.位置 >= 0 ? 第二列.位置 : 取位置(val);
+                                return false;
+                            }
                         }
                     } else if (空值 != nullptr &&
                                空值->取文本("kind") == "AEXPR_NULLIF") {
                         函数 = 标量函数::空值如果相等;
                         const JSON值 *左 = 取对象(空值, "lexpr");
-                        if (!取列引用类型(左, 列)) {
-                            错误 = "NULLIF 缺少有效列参数";
-                            错误字节位置 = 取位置(val);
+                        const 列参数读取结果 左列 = 读取列节点(左);
+                        if (左列.状态 != 列参数读取结果::状态::成功) {
+                            报列参数错(左列, "NULLIF 第一参数", val);
                             return false;
                         }
+                        文本列位置 = 左列.位置;
+                        列 = 左列.列;
                         const JSON值 *右节点 = 取对象(空值, "rexpr");
                         if (右节点 == nullptr) {
                             错误 = "NULLIF 缺少第二参数";
@@ -387,17 +536,28 @@ bool 解析投影目标(const JSON值 &select, SQL查询计划 &输出, std::str
                             return false;
                         }
                         if (const JSON值 *右 = 取对象(右节点, "A_Const")) {
-                            参数文本 = 取常量文本值(右);
-                        } else if (取列引用类型(右节点, 参数列)) {
-                            if (!是否文本列(参数列) || 参数列 == 列类型::任何父名称) {
-                                错误 = "NULLIF 第二参数列仅支持单值文本列";
-                                错误字节位置 = 取位置(val);
+                            if (!取常量文本值(右, 参数文本)) {
+                                错误 = "不支持的常量";
+                                错误字节位置 = 取位置(右节点);
                                 return false;
                             }
                         } else {
-                            错误 = "NULLIF 第二参数不支持";
-                            错误字节位置 = 取位置(val);
-                            return false;
+                            const 列参数读取结果 右列 = 读取列节点(右节点);
+                            if (右列.状态 == 列参数读取结果::状态::成功) {
+                                参数列 = 右列.列;
+                                if (!是否文本列(参数列) || 参数列 == 列类型::任何父名称) {
+                                    错误 = "NULLIF 第二参数列仅支持单值文本列";
+                                    错误字节位置 = 右列.位置 >= 0 ? 右列.位置 : 取位置(val);
+                                    return false;
+                                }
+                            } else if (右列.状态 == 列参数读取结果::状态::未知列) {
+                                报列参数错(右列, "NULLIF 第二参数", val);
+                                return false;
+                            } else {
+                                错误 = "NULLIF 第二参数不支持";
+                                错误字节位置 = 右列.位置 >= 0 ? 右列.位置 : 取位置(val);
+                                return false;
+                            }
                         }
                     }
                     if (函数 == 标量函数::无) {
@@ -427,7 +587,7 @@ bool 解析投影目标(const JSON值 &select, SQL查询计划 &输出, std::str
                     if (!是否文本列(列) && !聚合分组查询) {
                         错误 = 函数 == 标量函数::合并空 ? "COALESCE 仅支持文本列"
                                                        : "NULLIF 仅支持文本列";
-                        错误字节位置 = 取位置(val);
+                        错误字节位置 = 文本列位置 >= 0 ? 文本列位置 : 取位置(val);
                         return false;
                     }
                     std::string 默认名 =

@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -146,8 +147,16 @@ bool 编译常量(const JSON值 &aConst, 常量值 &出, std::string &错误) {
             }
         }
         if (纯整数) {
-            出.是浮点 = false;
-            出.整数 = std::strtoll(数.c_str(), nullptr, 10);
+            std::int64_t 整数值 = 0;
+            if (解析整数文本(数, 整数值)) {
+                出.是浮点 = false;
+                出.整数 = 整数值;
+                return true;
+            }
+            // 超出 int64 的十进制整数文本：退回浮点常量按数值比较，绝不能走
+            // strtoll 静默饱和成 INT64_MAX（会把超界常量误当成恰好等于 int64 上界）。
+            出.是浮点 = true;
+            出.浮点 = std::strtod(数.c_str(), nullptr);
             return true;
         }
         出.是浮点 = true;
@@ -426,27 +435,74 @@ bool 日数到时间戳(int 年, int 月, int 日, std::int64_t &秒) {
     return 解析时间秒(文本, 秒);
 }
 
-// DATE_TRUNC('单位', 列/时间常量)：给出单位、列侧与常量侧时间值。
+// DATE_TRUNC('单位', 列/时间常量)：校验实参并给出单位、列侧或常量侧时间值。
+// 失败时写入具体错误与最先命中的节点位置，不再静默回落到“不支持该标量函数”。
 bool 取日期截断调用(const JSON值 &函数, std::string_view &单位, 列类型 &列, bool &列在左,
-                    std::int64_t &时间常量, std::string &错误) {
+                    std::int64_t &时间常量, int &常量位置, std::string &错误,
+                    int &错误位置) {
     if (取函数名末段(&函数) != "date_trunc") return false;
     const JSON值 *args = 函数.取("args");
-    if (args == nullptr || args->类型 != JSON类型::数组 || args->数组.size() < 2) return false;
-    const JSON值 *单位常量 = args->数组[0].取("A_Const");
-    if (单位常量 == nullptr) return false;
+    if (args == nullptr || args->类型 != JSON类型::数组 || args->数组.empty()) {
+        错误 = "DATE_TRUNC 缺少单位参数";
+        错误位置 = AST::取位置(&函数);
+        return false;
+    }
+    if (const JSON值 *多余 = AST::取函数多余参数(&函数, 2)) {
+        错误 = "DATE_TRUNC 只支持两个参数";
+        错误位置 = AST::取位置(多余);
+        return false;
+    }
+    if (args->数组.size() < 2) {
+        错误 = "DATE_TRUNC 缺少时间参数";
+        错误位置 = AST::取位置(&函数);
+        return false;
+    }
+    const JSON值 *单位参数 = &args->数组[0];
+    const JSON值 *单位常量 = 单位参数->取("A_Const");
+    if (单位常量 == nullptr || 单位常量->取("sval") == nullptr) {
+        错误 = "DATE_TRUNC 单位必须是字符串常量";
+        错误位置 = AST::取位置(单位参数);
+        return false;
+    }
     单位 = 单位常量->取("sval") != nullptr ? 单位常量->取("sval")->取文本("sval")
                                             : 单位常量->取文本("sval");
-    if (单位.empty()) return false;
+    std::string 单位小写(单位);
+    for (auto &字符 : 单位小写) {
+        字符 = static_cast<char>(std::tolower(static_cast<unsigned char>(字符)));
+    }
+    // WHERE 的 DATE_TRUNC 等式走 [起点, 下一格) 范围编译，只支持日/周/月/年四档。
+    if (单位小写 != "day" && 单位小写 != "days" && 单位小写 != "week" &&
+        单位小写 != "weeks" && 单位小写 != "month" && 单位小写 != "months" &&
+        单位小写 != "year" && 单位小写 != "years") {
+        错误 = "WHERE DATE_TRUNC 等式单位不支持: ";
+        错误 += 单位;
+        错误位置 = AST::取位置(单位参数);
+        return false;
+    }
     const JSON值 *值节点 = &args->数组[1];
     if (const JSON值 *引用 = 值节点->取("ColumnRef")) {
-        if (!编译列引用(*引用, 列, 错误)) return false;
+        if (!编译列引用(*引用, 列, 错误)) {
+            错误位置 = AST::取位置(引用);
+            return false;
+        }
         // 自定义时间列是独立存储域（天数/当天毫秒/UTC 毫秒），不能套内置 1601 秒区间截断。
-        if (是自定义时间列(列)) return false;
+        if (!是否时间列(列) || 是自定义时间列(列)) {
+            错误 = "DATE_TRUNC 目标必须是内置时间列(ModTime/CreateTime/AccessTime)";
+            错误位置 = AST::取位置(值节点);
+            return false;
+        }
         列在左 = true;
-        return 是否时间列(列);
+        return true;
     }
     // 常量侧（如 DATE_TRUNC('day', NOW())）：编译期取值。
-    return 取时间常量值(*值节点, 时间常量, 错误);
+    int 局部位置 = -1;
+    if (!取时间常量值(*值节点, 时间常量, 错误, &局部位置)) {
+        if (错误.empty()) 错误 = "DATE_TRUNC 第二参数必须是时间常量或内置时间列";
+        错误位置 = 局部位置 >= 0 ? 局部位置 : AST::取位置(值节点);
+        return false;
+    }
+    常量位置 = AST::取位置(值节点);
+    return true;
 }
 
 bool 计算截断区间(std::string_view 单位文本, std::int64_t 时间, std::int64_t &起点,
@@ -457,7 +513,12 @@ bool 计算截断区间(std::string_view 单位文本, std::int64_t 时间, std:
     }
     // 旧源 rg_JieDuanShiJianChuo：年/月/周/日按**本地民用**取界——先把 UTC 秒换成本地
     // 民用 naive 秒（-Bias*60），在民用域取界后加回 Bias*60 输出 UTC 域界值。
+    // 本地民用时间换算/日历分解只在公元 0..9999 内有意义，同时避免极端 int64
+    // 常量在 时间-偏移秒 发生有符号溢出 UB。
     const std::int64_t 偏移秒 = static_cast<std::int64_t>(平台::取时区偏移分钟()) * 60;
+    constexpr std::int64_t 最小本地秒 = -62167219200LL;   // 0000-01-01 00:00:00
+    constexpr std::int64_t 最大本地秒 = 253402300799LL;   // 9999-12-31 23:59:59
+    if (时间 < 最小本地秒 + 偏移秒 || 时间 > 最大本地秒 + 偏移秒) return false;
     const std::int64_t 本地时间 = 时间 - 偏移秒;
     std::int64_t 日数 = 本地时间 / 86400;
     // floor 修正必须判 本地时间（除法所在域），不是 UTC 时间：UTC+8 下 时间=3600 →
@@ -498,44 +559,80 @@ bool 计算截断区间(std::string_view 单位文本, std::int64_t 时间, std:
 
 // P1-17 旧源 vpkg_SQL编译.cpp:2697-2823：DATE_TRUNC(单位,列) = DATE_TRUNC(单位,时间值)
 // 编译成 [起点, 下一格) 两条比较，避免逐行做日期截断。
-std::unique_ptr<谓词> 尝试编译日期截断等式(const JSON值 &表达式, std::string &错误) {
+std::unique_ptr<谓词> 尝试编译日期截断等式(const JSON值 &表达式, std::string &错误,
+                                       int &错误位置, bool &已识别) {
+    已识别 = false;
+    错误位置 = -1;
     if (表达式.取文本("kind") != "AEXPR_OP") return nullptr;
-    const JSON值 *名 = 表达式.取("name");
-    if (名 == nullptr || 名->类型 != JSON类型::数组 || 名->数组.empty()) return nullptr;
-    const std::string_view 操作符 =
-        名->数组[0].取("String") != nullptr ? 名->数组[0].取("String")->取文本("sval")
-                                            : 名->数组[0].取文本("sval");
-    if (操作符 != "=") return nullptr;
     const JSON值 *左 = 表达式.取("lexpr");
     const JSON值 *右 = 表达式.取("rexpr");
     if (左 == nullptr || 右 == nullptr) return nullptr;
     const JSON值 *左函数 = 左->取("FuncCall");
-    const JSON值 *右函数 = 右->取("FuncCall");
-    if (左函数 == nullptr || 右函数 == nullptr) return nullptr;
-    if (取函数名末段(左函数) != "date_trunc" || 取函数名末段(右函数) != "date_trunc") return nullptr;
+    // 只接管左侧为 DATE_TRUNC 的比较；其余 A_Expr 原样交回通用编译，不动既有口径。
+    if (左函数 == nullptr || 取函数名末段(左函数) != "date_trunc") return nullptr;
+    已识别 = true;
+
+    std::string_view 操作符;
+    if (const JSON值 *名 = 表达式.取("name");
+        名 != nullptr && 名->类型 == JSON类型::数组 && !名->数组.empty()) {
+        操作符 = 名->数组[0].取("String") != nullptr
+                     ? 名->数组[0].取("String")->取文本("sval")
+                     : 名->数组[0].取文本("sval");
+    }
+    if (操作符 != "=") {
+        错误 = "WHERE DATE_TRUNC 只支持等值比较";
+        错误位置 = AST::取位置(左函数);
+        return nullptr;
+    }
 
     std::string_view 左单位, 右单位;
     列类型 左列 = 列类型::未知, 右列 = 列类型::未知;
     bool 左有列 = false, 右有列 = false;
     std::int64_t 左常量 = 0, 右常量 = 0;
-    std::string 局部错误;
-    if (!取日期截断调用(*左函数, 左单位, 左列, 左有列, 左常量, 局部错误)) {
+    int 左常量位置 = -1, 右常量位置 = -1;
+    if (!取日期截断调用(*左函数, 左单位, 左列, 左有列, 左常量, 左常量位置,
+                        错误, 错误位置)) {
         return nullptr;
     }
-    if (!取日期截断调用(*右函数, 右单位, 右列, 右有列, 右常量, 局部错误)) {
+    const JSON值 *右函数 = 右->取("FuncCall");
+    if (右函数 == nullptr || 取函数名末段(右函数) != "date_trunc") {
+        错误 = "WHERE DATE_TRUNC 等式两侧必须都使用 DATE_TRUNC";
+        错误位置 = AST::取位置(右);
+        if (错误位置 < 0) 错误位置 = AST::取位置(左函数);
         return nullptr;
     }
-    if (左单位.empty() || 右单位.empty()) return nullptr;
+    if (!取日期截断调用(*右函数, 右单位, 右列, 右有列, 右常量, 右常量位置,
+                        错误, 错误位置)) {
+        return nullptr;
+    }
     std::string 左单位小写(左单位), 右单位小写(右单位);
-    for (auto &字符 : 左单位小写) 字符 = static_cast<char>(std::tolower(static_cast<unsigned char>(字符)));
-    for (auto &字符 : 右单位小写) 字符 = static_cast<char>(std::tolower(static_cast<unsigned char>(字符)));
-    if (左单位小写 != 右单位小写) return nullptr;
-    if (左有列 == 右有列) return nullptr;  // 必须一侧列、一侧时间常量
+    for (auto &字符 : 左单位小写) {
+        字符 = static_cast<char>(std::tolower(static_cast<unsigned char>(字符)));
+    }
+    for (auto &字符 : 右单位小写) {
+        字符 = static_cast<char>(std::tolower(static_cast<unsigned char>(字符)));
+    }
+    if (左单位小写 != 右单位小写) {
+        错误 = "WHERE DATE_TRUNC 等式两侧单位必须一致";
+        const JSON值 *右单位节点 = 取函数参数(右函数, 0);
+        错误位置 = AST::取位置(右单位节点);
+        if (错误位置 < 0) 错误位置 = AST::取位置(右函数);
+        return nullptr;
+    }
+    if (左有列 == 右有列) {
+        错误 = "WHERE DATE_TRUNC 等式必须一侧为时间列、一侧为时间常量";
+        错误位置 = AST::取位置(右函数);
+        return nullptr;
+    }
 
     const 列类型 列 = 左有列 ? 左列 : 右列;
     const std::int64_t 时间 = 左有列 ? 右常量 : 左常量;
     std::int64_t 起点 = 0, 下一格 = 0;
-    if (!计算截断区间(右单位小写, 时间, 起点, 下一格)) return nullptr;
+    if (!计算截断区间(右单位小写, 时间, 起点, 下一格)) {
+        错误 = "DATE_TRUNC 时间常量超出可截断范围";
+        错误位置 = 左有列 ? 右常量位置 : 左常量位置;
+        return nullptr;
+    }
 
     auto 与 = std::make_unique<谓词>();
     与->类型 = 谓词类型::与;
@@ -552,7 +649,6 @@ std::unique_ptr<谓词> 尝试编译日期截断等式(const JSON值 &表达式,
     与->子[1].列是时间 = 是否时间列(列);
     与->子[1].运算 = 比较运算::小于;
     与->子[1].常量.整数 = 下一格;
-    (void)错误;
     return 与;
 }
 
@@ -587,70 +683,225 @@ bool 是日期函数(std::string_view 名) {
     return 名 == "current_date";
 }
 
-std::int64_t 解析间隔文本(std::string_view 文本) {
-    while (!文本.empty() && 文本.front() == ' ') 文本.remove_prefix(1);
-    while (!文本.empty() && 文本.back() == ' ') 文本.remove_suffix(1);
-    if (文本.empty()) return 0;
-    const std::size_t 空格 = 文本.find(' ');
-    if (空格 == std::string_view::npos) {
-        return static_cast<std::int64_t>(std::strtoll(文本.data(), nullptr, 10));
+bool 解析间隔文本(std::string_view 文本, std::int64_t &秒) {
+    while (!文本.empty() && (文本.front() == ' ' || 文本.front() == '\t')) {
+        文本.remove_prefix(1);
     }
-    const std::int64_t 数值 = std::strtoll(文本.data(), nullptr, 10);
-    std::string 单位(文本.substr(空格 + 1));
+    while (!文本.empty() && (文本.back() == ' ' || 文本.back() == '\t')) {
+        文本.remove_suffix(1);
+    }
+    if (文本.empty()) {
+        秒 = 0;
+        return true;
+    }
+    std::size_t 位 = 0;
+    if (文本[位] == '+' || 文本[位] == '-') ++位;
+    const std::size_t 数字起 = 位;
+    while (位 < 文本.size() && 文本[位] >= '0' && 文本[位] <= '9') ++位;
+    if (位 == 数字起) return false;
+    std::int64_t 数值 = 0;
+    // 用 解析整数文本 而不是 from_chars：后者对带符号整数不接受前导 '+'，
+    // 会把合法的 INTERVAL '+5 days' 误判成非法间隔；同时统一处理 int64 溢出。
+    if (!解析整数文本(文本.substr(0, 位), 数值)) return false;
+    while (位 < 文本.size() && (文本[位] == ' ' || 文本[位] == '\t')) ++位;
+    if (位 == 文本.size()) {
+        秒 = 数值;
+        return true;
+    }
+    std::string 单位(文本.substr(位));
     for (auto &字符 : 单位) {
         if (字符 >= 'A' && 字符 <= 'Z') 字符 = static_cast<char>(字符 + 32);
     }
-    if (单位 == "day" || 单位 == "days") return 数值 * 86400;
-    if (单位 == "hour" || 单位 == "hours") return 数值 * 3600;
-    if (单位 == "week" || 单位 == "weeks") return 数值 * 604800;
-    if (单位 == "minute" || 单位 == "minutes") return 数值 * 60;
-    if (单位 == "second" || 单位 == "seconds") return 数值;
-    if (单位 == "month" || 单位 == "months") return 数值 * 2592000;
-    if (单位 == "year" || 单位 == "years") return 数值 * 31536000;
-    return 数值;
+    std::int64_t 倍数 = 0;
+    if (单位 == "day" || 单位 == "days") 倍数 = 86400;
+    else if (单位 == "hour" || 单位 == "hours") 倍数 = 3600;
+    else if (单位 == "week" || 单位 == "weeks") 倍数 = 604800;
+    else if (单位 == "minute" || 单位 == "minutes") 倍数 = 60;
+    else if (单位 == "second" || 单位 == "seconds") 倍数 = 1;
+    else if (单位 == "month" || 单位 == "months") 倍数 = 2592000;
+    else if (单位 == "year" || 单位 == "years") 倍数 = 31536000;
+    else return false;
+    if (数值 > 0 && 数值 > std::numeric_limits<std::int64_t>::max() / 倍数) return false;
+    if (数值 < 0 && 数值 < std::numeric_limits<std::int64_t>::min() / 倍数) return false;
+    秒 = 数值 * 倍数;
+    return true;
 }
 
-bool 取时间偏移秒(const JSON值 &节点, std::int64_t &秒) {
+namespace {
+
+std::string_view 取类型转换末段名(const JSON值 &类型转换) {
+    const JSON值 *类型名 = 类型转换.取("typeName");
+    const JSON值 *名们 = 类型名 == nullptr ? nullptr : 类型名->取("names");
+    if (名们 == nullptr || 名们->类型 != JSON类型::数组 || 名们->数组.empty()) return {};
+    const JSON值 *末名 = 名们->数组.back().取("String");
+    return 末名 != nullptr ? 末名->取文本("sval") : std::string_view{};
+}
+
+bool 是日期时间类型名(std::string_view 名) {
+    return 名 == "date" || 名 == "timestamp" || 名 == "timestamptz";
+}
+
+bool 取字符串常量文本(const JSON值 *常量, std::string_view &文本) {
+    if (常量 == nullptr) return false;
+    const JSON值 *sv = 常量->取("sval");
+    if (sv == nullptr) return false;
+    if (sv->类型 == JSON类型::对象) {
+        文本 = sv->取文本("sval");
+        return true;
+    }
+    if (sv->类型 == JSON类型::字符串) {
+        文本 = sv->字符串;
+        return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+bool 是日期时间字面量(const JSON值 *节点) {
+    if (节点 == nullptr) return false;
+    const JSON值 *类型转换 = 节点->取("TypeCast");
+    if (类型转换 == nullptr || !是日期时间类型名(取类型转换末段名(*类型转换))) return false;
+    const JSON值 *参数 = 类型转换->取("arg");
+    return 参数 != nullptr && 参数->取("A_Const") != nullptr;
+}
+
+bool 取时间偏移秒(const JSON值 &节点, std::int64_t &秒, std::string &错误,
+                int *错误位置) {
     if (const JSON值 *类型转换 = 节点.取("TypeCast")) {
         const JSON值 *参数 = 类型转换->取("arg");
         if (参数 != nullptr) {
+            // 只把 INTERVAL 类型转换当作时间偏移；任意 CAST('7 days' AS TEXT) 不能被
+            // 当成 INTERVAL 折叠（否则 NOW() + CAST('604800' AS BIGINT) 会静默算偏移）。
+            const std::string_view 类型名文本 = 取类型转换末段名(*类型转换);
+            if (类型名文本 != "interval") return false;
             if (const JSON值 *常量 = 参数->取("A_Const")) {
-                const std::string_view 文本 = 常量->取("sval") != nullptr
-                                                  ? 常量->取("sval")->取文本("sval")
-                                                  : 常量->取文本("sval");
-                秒 = 解析间隔文本(文本);
+                if (常量->取("isnull") != nullptr) {
+                    错误 = "INTERVAL 常量不能是 NULL";
+                    if (错误位置 != nullptr) *错误位置 = AST::取位置(常量);
+                    return false;
+                }
+                std::string_view 文本;
+                if (!取字符串常量文本(常量, 文本)) {
+                    错误 = "INTERVAL 常量必须是字符串";
+                    if (错误位置 != nullptr) *错误位置 = AST::取位置(常量);
+                    return false;
+                }
+                if (!解析间隔文本(文本, 秒)) {
+                    错误 = "INTERVAL 文本不是合法间隔: " + std::string(文本);
+                    if (错误位置 != nullptr) *错误位置 = AST::取位置(常量);
+                    return false;
+                }
                 return true;
             }
         }
     }
     if (const JSON值 *常量 = 节点.取("A_Const")) {
-        const JSON值 *ival = 常量->取("ival");
-        const JSON值 *数 = (ival != nullptr) ? ival->取("ival") : nullptr;
-        if (数 != nullptr && 数->类型 == JSON类型::数字) {
-            秒 = static_cast<std::int64_t>(数->数字) * 86400;  // 原版裸整数按天
+        // 整数 0 在 protobuf JSON 里是 {"ival":{}}（内层数字被省略），不能靠内层数字
+        // 是否非空来判断，否则 NOW() + 0 会被拒成“右侧不是常量”。
+        if (常量->取("ival") != nullptr) {
+            std::int64_t 天数整数 = 0;
+            if (!AST::取常量整数(常量, 天数整数)) {
+                错误 = "时间偏移溢出";
+                if (错误位置 != nullptr) *错误位置 = AST::取位置(&节点);
+                return false;
+            }
+            if (天数整数 > std::numeric_limits<std::int64_t>::max() / 86400 ||
+                天数整数 < std::numeric_limits<std::int64_t>::min() / 86400) {
+                错误 = "时间偏移溢出";
+                if (错误位置 != nullptr) *错误位置 = AST::取位置(&节点);
+                return false;
+            }
+            秒 = 天数整数 * 86400;  // 原版裸整数按天
             return true;
         }
         const JSON值 *fval = 常量->取("fval");
         if (fval != nullptr) {
-            秒 = static_cast<std::int64_t>(
-                std::strtod(std::string(fval->取文本("fval")).c_str(), nullptr) * 86400.0);
+            constexpr double 双精度上限 = 9223372036854775808.0;
+            const double 秒值 = std::strtod(std::string(fval->取文本("fval")).c_str(), nullptr) * 86400.0;
+            if (!std::isfinite(秒值) || 秒值 >= 双精度上限 || 秒值 < -双精度上限) {
+                错误 = "时间偏移溢出";
+                if (错误位置 != nullptr) *错误位置 = AST::取位置(&节点);
+                return false;
+            }
+            秒 = static_cast<std::int64_t>(秒值);
             return true;
         }
     }
     return false;
 }
 
-bool 取时间常量值(const JSON值 &节点, std::int64_t &秒, std::string &错误) {
+// 时间算术出错时定位到真正的常量字面量：TypeCast(INTERVAL '...') 外层可能带关键字位置。
+int 时间操作数位置(const JSON值 &节点) {
+    if (const JSON值 *类型转换 = 节点.取("TypeCast")) {
+        const JSON值 *参数 = 类型转换->取("arg");
+        if (参数 != nullptr) {
+            const int 参数位置 = AST::取位置(参数);
+            if (参数位置 >= 0) return 参数位置;
+        }
+    }
+    return AST::取位置(&节点);
+}
+
+bool 取时间常量值(const JSON值 &节点, std::int64_t &秒, std::string &错误,
+                int *错误位置) {
     if (const JSON值 *常量 = 节点.取("A_Const")) {
         常量值 值;
         if (!编译常量(*常量, 值, 错误)) return false;
+        if (值.是空值) {
+            错误 = "时间常量不能是 NULL";
+            if (错误位置 != nullptr) *错误位置 = AST::取位置(常量);
+            return false;
+        }
         if (值.是文本) {
             if (解析时间秒(值.文本, 秒)) return true;
             错误 = "时间常量不是合法日期";
+            if (错误位置 != nullptr) *错误位置 = AST::取位置(常量);
             return false;
+        }
+        // fval 浮点常量（如 1e9）不能退回未赋值的 整数=0；与比较列常量同口径先饱和转
+        // int64 再归一到秒，避免 DATE_TRUNC/日期算术把 1e9 当成 1970-01-01。
+        if (值.是浮点) {
+            秒 = 时间常量归一到秒(双精度饱和转整数(值.浮点));
+            return true;
         }
         秒 = 时间常量归一到秒(值.整数);
         return true;
+    }
+    if (const JSON值 *类型转换 = 节点.取("TypeCast")) {
+        // 标准 DATE/TIMESTAMP 字面量在 PG AST 里是 TypeCast(A_Const, date/timestamp)；
+        // 不支持时会把 `ModTime = DATE '2026-01-01'` 误报成“右侧不是常量”。
+        const std::string_view 类型名 = 取类型转换末段名(*类型转换);
+        if (是日期时间类型名(类型名)) {
+            const JSON值 *参数 = 类型转换->取("arg");
+            const JSON值 *常量 = 参数 == nullptr ? nullptr : 参数->取("A_Const");
+            if (常量 == nullptr) {
+                错误 = "时间常量只支持日期字符串字面量";
+                if (错误位置 != nullptr) *错误位置 = 时间操作数位置(节点);
+                return false;
+            }
+            if (常量->取("isnull") != nullptr) {
+                错误 = "时间常量不能是 NULL";
+                if (错误位置 != nullptr) *错误位置 = AST::取位置(常量);
+                return false;
+            }
+            std::string_view 文本;
+            if (!取字符串常量文本(常量, 文本)) {
+                错误 = "时间常量必须是字符串";
+                if (错误位置 != nullptr) *错误位置 = AST::取位置(常量);
+                return false;
+            }
+            if (解析时间秒(文本, 秒)) return true;
+            错误 = "时间常量不是合法日期";
+            if (错误位置 != nullptr) *错误位置 = AST::取位置(常量);
+            return false;
+        }
+        if (类型名 == "interval") {
+            错误 = "时间常量不能是 INTERVAL";
+            if (错误位置 != nullptr) *错误位置 = 时间操作数位置(节点);
+            return false;
+        }
+        return false;
     }
     if (const JSON值 *函数 = 节点.取("FuncCall")) {
         const JSON值 *args = 函数->取("args");
@@ -688,18 +939,109 @@ bool 取时间常量值(const JSON值 &节点, std::int64_t &秒, std::string &�
                          ? 名->数组[0].取("String")->取文本("sval")
                          : 名->数组[0].取文本("sval");
         }
-        std::int64_t 时间 = 0, 偏移 = 0;
+        auto 安全加 = [](std::int64_t 甲, std::int64_t 乙, std::int64_t &结果) -> bool {
+            if ((乙 > 0 && 甲 > std::numeric_limits<std::int64_t>::max() - 乙) ||
+                (乙 < 0 && 甲 < std::numeric_limits<std::int64_t>::min() - 乙)) {
+                return false;
+            }
+            结果 = 甲 + 乙;
+            return true;
+        };
+        auto 安全减 = [](std::int64_t 甲, std::int64_t 乙, std::int64_t &结果) -> bool {
+            if ((乙 < 0 && 甲 > std::numeric_limits<std::int64_t>::max() + 乙) ||
+                (乙 > 0 && 甲 < std::numeric_limits<std::int64_t>::min() + 乙)) {
+                return false;
+            }
+            结果 = 甲 - 乙;
+            return true;
+        };
         if (操作符 == "+" || 操作符 == "-") {
-            if (取时间常量值(*左, 时间, 错误)) {
-                if (取时间偏移秒(*右, 偏移)) {
-                    秒 = (操作符 == "+") ? 时间 + 偏移 : 时间 - 偏移;
+            auto 弱错误 = [](const std::string &错) {
+                // 单独用 INTERVAL 当时间常量类型不匹配；在加减探测另一侧偏移时属于噪声，
+                // 不能盖掉真正具体的“日期非法/间隔文本非法”诊断。
+                return 错 == "时间常量不能是 INTERVAL";
+            };
+            auto 写错误 = [&](const std::string &错, int 位) {
+                if (错.empty()) return;
+                错误 = 错;
+                if (错误位置 != nullptr) *错误位置 = 位;
+            };
+            auto 优先报错 = [&](const std::string &甲错, int 甲位,
+                                  const std::string &乙错, int 乙位) {
+                if (!甲错.empty() && !弱错误(甲错)) {
+                    写错误(甲错, 甲位);
+                    return;
+                }
+                if (!乙错.empty() && !弱错误(乙错)) {
+                    写错误(乙错, 乙位);
+                    return;
+                }
+                if (!甲错.empty()) {
+                    写错误(甲错, 甲位);
+                    return;
+                }
+                写错误(乙错, 乙位);
+            };
+            auto 探另一侧日期错误 = [&](const JSON值 &节点) {
+                // 时间常量 ± 非偏移时，若另一侧是畸形日期字面量，应报日期错误而不是泛化
+                // “不是常量”；本地错误串避免探测过程污染成功路径。
+                std::string 探测错误;
+                int 探测位置 = -1;
+                std::int64_t 忽略 = 0;
+                (void)取时间常量值(节点, 忽略, 探测错误, &探测位置);
+                if (!探测错误.empty() && !弱错误(探测错误)) {
+                    写错误(探测错误, 探测位置);
+                }
+            };
+            std::int64_t 时间 = 0;
+            std::int64_t 偏移 = 0;
+            std::string 左错误;
+            std::string 右错误;
+            int 左位置 = -1;
+            int 右位置 = -1;
+            if (取时间常量值(*左, 时间, 左错误, &左位置)) {
+                std::string 偏移错误;
+                int 偏移位置 = -1;
+                if (取时间偏移秒(*右, 偏移, 偏移错误, &偏移位置)) {
+                    if (!(操作符 == "+" ? 安全加(时间, 偏移, 秒)
+                                         : 安全减(时间, 偏移, 秒))) {
+                        错误 = "时间常量运算溢出";
+                        if (错误位置 != nullptr) *错误位置 = 时间操作数位置(*右);
+                        return false;
+                    }
                     return true;
                 }
-            } else if (操作符 == "+" && 取时间常量值(*右, 时间, 错误) &&
-                       取时间偏移秒(*左, 偏移)) {
-                秒 = 时间 + 偏移;
-                return true;
+                if (!偏移错误.empty()) {
+                    写错误(偏移错误, 偏移位置);
+                    return false;
+                }
+                探另一侧日期错误(*右);
+                return false;
             }
+            if (操作符 == "+") {
+                if (取时间常量值(*右, 时间, 右错误, &右位置)) {
+                    std::string 偏移错误;
+                    int 偏移位置 = -1;
+                    if (取时间偏移秒(*左, 偏移, 偏移错误, &偏移位置)) {
+                        if (!安全加(时间, 偏移, 秒)) {
+                            错误 = "时间常量运算溢出";
+                            if (错误位置 != nullptr) *错误位置 = 时间操作数位置(*左);
+                            return false;
+                        }
+                        return true;
+                    }
+                    if (!偏移错误.empty()) {
+                        写错误(偏移错误, 偏移位置);
+                        return false;
+                    }
+                    if (!左错误.empty() && !弱错误(左错误)) 写错误(左错误, 左位置);
+                    return false;
+                }
+                优先报错(左错误, 左位置, 右错误, 右位置);
+                return false;
+            }
+            if (!左错误.empty()) 写错误(左错误, 左位置);
+            return false;
         }
     }
     return false;
@@ -716,9 +1058,13 @@ bool 折叠标量常量(谓词标量函数 函数, 常量值 &常量, std::strin
     }
     if (函数 == 谓词标量函数::长度 || 函数 == 谓词标量函数::字节长度) {
         if (常量.是文本) {
-            char *尾 = nullptr;
-            const long long 值 = std::strtoll(常量.文本.c_str(), &尾, 10);
-            if (尾 == nullptr || 尾 == 常量.文本.c_str() || *尾 != '\0') {
+            // 严于 strtoll：拒绝空白/加号前缀与 int64 溢出，不能把非法文本折成 5 或
+            // 静默饱和成 INT64_MAX。
+            std::int64_t 值 = 0;
+            const auto 结果 = std::from_chars(常量.文本.data(),
+                                             常量.文本.data() + 常量.文本.size(), 值);
+            if (结果.ec != std::errc() ||
+                结果.ptr != 常量.文本.data() + 常量.文本.size()) {
                 错误 = "LENGTH/OCTET_LENGTH 右侧必须是整数";
                 return false;
             }
@@ -743,7 +1089,12 @@ bool 折叠标量常量(谓词标量函数 函数, 常量值 &常量, std::strin
 // PG AST 里 ESCAPE 不是 A_Expr 字段，而是 rexpr 包成 like_escape(pattern, escape)。
 // 校验：参数恰好 2 个、两侧都是非 NULL 常量、转义串是单个 UTF-8 字符（或空串）、
 // 转义符不能悬在模式末尾。归一化与 SQL 高亮共用 归一LIKE显式转义。
-bool 取LIKE转义模式(const JSON值 &rexpr, std::string &模式, std::string &错误) {
+bool 取LIKE转义模式(const JSON值 &rexpr, std::string &模式, std::string &错误,
+                int &错误位置) {
+    错误位置 = -1;
+    // 调用方以「错误是否为空」区分“非 like_escape 形态（回退通用错误）”与
+    // “like_escape 参数/常量非法”，不能把进入前的旧错误串当成本次诊断。
+    错误.clear();
     const JSON值 *func = rexpr.取("FuncCall");
     if (func == nullptr || 取函数名末段(func) != "like_escape") {
         return false;
@@ -751,28 +1102,83 @@ bool 取LIKE转义模式(const JSON值 &rexpr, std::string &模式, std::string 
     const JSON值 *args = func->取("args");
     if (args == nullptr || args->类型 != JSON类型::数组 || args->数组.size() != 2) {
         错误 = "LIKE ESCAPE函数无效";
+        if (args != nullptr && args->类型 == JSON类型::数组 && args->数组.size() > 2) {
+            错误位置 = AST::取位置(&args->数组[2]);
+        }
+        if (错误位置 < 0) 错误位置 = AST::取位置(func);
         return false;
     }
-    const JSON值 *模式节点 = args->数组[0].取("A_Const");
-    const JSON值 *转义节点 = args->数组[1].取("A_Const");
-    if (模式节点 == nullptr || 转义节点 == nullptr) {
+    const JSON值 *模式原文 = &args->数组[0];
+    const JSON值 *转义原文 = &args->数组[1];
+    const JSON值 *模式节点 = 模式原文->取("A_Const");
+    const JSON值 *转义节点 = 转义原文->取("A_Const");
+    if (模式节点 == nullptr) {
         错误 = "LIKE ESCAPE函数无效";
+        错误位置 = AST::取位置(模式原文);
         return false;
     }
-    if (模式节点->取("isnull") != nullptr || 转义节点->取("isnull") != nullptr) {
+    if (转义节点 == nullptr) {
         错误 = "LIKE ESCAPE函数无效";
+        错误位置 = AST::取位置(转义原文);
+        return false;
+    }
+    if (模式节点->取("isnull") != nullptr) {
+        错误 = "LIKE ESCAPE函数无效";
+        错误位置 = AST::取位置(模式节点);
+        return false;
+    }
+    if (转义节点->取("isnull") != nullptr) {
+        错误 = "LIKE ESCAPE函数无效";
+        错误位置 = AST::取位置(转义节点);
         return false;
     }
     常量值 模式常量;
     常量值 转义常量;
-    if (!编译常量(*模式节点, 模式常量, 错误) || !编译常量(*转义节点, 转义常量, 错误) ||
-        !模式常量.是文本 || !转义常量.是文本) {
+    if (!编译常量(*模式节点, 模式常量, 错误)) {
         错误 = "LIKE ESCAPE函数无效";
+        错误位置 = AST::取位置(模式节点);
+        return false;
+    }
+    if (!编译常量(*转义节点, 转义常量, 错误)) {
+        错误 = "LIKE ESCAPE函数无效";
+        错误位置 = AST::取位置(转义节点);
+        return false;
+    }
+    if (!模式常量.是文本) {
+        错误 = "LIKE ESCAPE函数无效";
+        错误位置 = AST::取位置(模式节点);
+        return false;
+    }
+    if (!转义常量.是文本) {
+        错误 = "LIKE ESCAPE函数无效";
+        错误位置 = AST::取位置(转义节点);
         return false;
     }
     if (!归一LIKE显式转义(模式常量.文本, 转义常量.文本, 模式)) {
         错误 = "LIKE ESCAPE函数无效";
         模式.clear();
+        // 区分非法转义串（定位转义字面量）与模式以悬空转义符结尾（定位模式字面量）。
+        const std::string_view 转义 = 转义常量.文本;
+        bool 转义串合法 = 转义.empty();
+        if (!转义串合法) {
+            const unsigned char 首 = static_cast<unsigned char>(转义[0]);
+            std::size_t 字符长 = 0;
+            if (首 < 0x80u) 字符长 = 1;
+            else if ((首 & 0xE0u) == 0xC0u) 字符长 = 2;
+            else if ((首 & 0xF0u) == 0xE0u) 字符长 = 3;
+            else if ((首 & 0xF8u) == 0xF0u) 字符长 = 4;
+            if (字符长 != 0 && 字符长 == 转义.size()) {
+                转义串合法 = true;
+                for (std::size_t k = 1; k < 字符长; ++k) {
+                    if ((static_cast<unsigned char>(转义[k]) & 0xC0u) != 0x80u) {
+                        转义串合法 = false;
+                        break;
+                    }
+                }
+            }
+        }
+        错误位置 = AST::取位置(转义串合法 ? 模式节点 : 转义节点);
+        if (错误位置 < 0) 错误位置 = AST::取位置(转义串合法 ? 模式原文 : 转义原文);
         return false;
     }
     return true;

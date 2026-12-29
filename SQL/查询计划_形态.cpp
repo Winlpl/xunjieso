@@ -179,14 +179,25 @@ bool 解析集合节点(const JSON值 &select, SQL查询计划 &输出, std::str
         取投影形状(*输出.右计划, 右列数, 右星号);
         if (左星号 != 右星号 || (!左星号 && 左列数 != 右列数)) {
             错误 = "集合操作两侧列数不一致";
-            错误字节位置 = 取位置(rarg);
+            // rarg 是完整的 SelectStmt（嵌套集合节点自身也没有 location），
+            // 取右子树最左叶子查询的首个 SELECT 目标作为定位点，避免恒为 -1。
+            const JSON值 *右叶 = rarg;
+            while (const JSON值 *内层larg = 取对象(右叶, "larg")) {
+                const JSON值 *内层 = 取对象(内层larg, "SelectStmt");
+                右叶 = 内层 != nullptr ? 内层 : 内层larg;
+            }
+            错误字节位置 = 取位置(取对象(右叶, "targetList"));
+            if (错误字节位置 < 0) 错误字节位置 = 取位置(取对象(右叶, "fromClause"));
+            if (错误字节位置 < 0) 错误字节位置 = 取位置(&select);
             return false;
         }
     }
     // 集合根上的 LIMIT/OFFSET（PG 把分页挂在外层 SetOperation SelectStmt）。
     if (select.取文本("limitOption") == "LIMIT_OPTION_WITH_TIES") {
         错误 = "FETCH ... WITH TIES 暂不支持（请改用 FETCH ... ONLY 或 LIMIT）";
-        错误字节位置 = 取位置(&select);
+        const JSON值 *定位节点 = 取对象(&select, "limitCount");
+        if (定位节点 == nullptr) 定位节点 = 取对象(&select, "sortClause");
+        错误字节位置 = 取位置(定位节点);
         return false;
     }
     if (const JSON值 *limit = 取对象(&select, "limitCount")) {

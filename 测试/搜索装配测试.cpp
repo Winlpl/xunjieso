@@ -242,6 +242,85 @@ int main() {
                  坏参数.m_SQL错误位置 == -1,
              "错误位置=末尾字节偏移、跨度=0（末尾错误），或无位置=-1");
 
+        // WHERE 编译期语义错误：具体错误文本与位置必须从 编译WHERE_自AST 透传到搜索参数/错误 JSON
+        //（历史回归：曾统一兜底成“PG SQL不支持或编译失败”，宿主拿不到具体原因）。
+        {
+            初始化输入 语义错 = 输入;
+            语义错.搜索内容 = "SELECT * FROM alltable WHERE ModTime = 'bad-date'";
+            并行搜索参数 语义错参数;
+            std::string 语义错JSON;
+            断言(!语义错参数.初始化(语义错, 语义错JSON), "日期常量错误：装配失败");
+            断言(语义错参数.m_SQL错误信息.find("时间常量不是合法日期") != std::string::npos,
+                 "日期常量错误：m_SQL错误信息保留具体原因");
+            断言(语义错参数.m_SQL错误位置 >= 0 && 语义错参数.m_SQL错误长度 > 0,
+                 "日期常量错误：位置有效且跨度非零");
+            断言(语义错JSON.find("时间常量不是合法日期") != std::string::npos &&
+                     语义错JSON.find("\"错误类型\":\"SQL错误\"") != std::string::npos,
+                 "日期常量错误：错误 JSON 携带 SQL错误 类型与具体原因");
+        }
+
+        // 错误跨度：顶层分隔符/子句关键字截断；双引号标识符、字符串、注释、美元引号内不截断
+        {
+            const std::string 单条件 = "SELECT * FROM alltable WHERE Foo = 1";
+            const std::string 多条件 = "SELECT * FROM alltable WHERE Foo = 1 AND Size > 2";
+            const std::string 引号标识 = "SELECT * FROM alltable WHERE \"Foo,Bar\" = 1";
+            const std::string E串 = "SELECT * FROM alltable WHERE Foo = E'a\\' AND b'";
+            const std::string 美元串 = "SELECT * FROM alltable WHERE Foo = $tag$a, AND b$tag$";
+            const std::string 注释隔断 =
+                "SELECT * FROM alltable WHERE Foo = 1 /* , AND */ AND Size > 2";
+            const std::string 尾注释 = "SELECT * FROM alltable WHERE Foo = 1 -- , AND\n";
+            const std::string 尾块注释 = "SELECT * FROM alltable WHERE Foo = 1 /* trailing, */";
+
+            auto 取错误 = [&](const std::string &SQL, 并行搜索参数 &参数, std::string &JSON) {
+                初始化输入 当前 = 输入;
+                当前.搜索内容 = SQL;
+                return 参数.初始化(当前, JSON);
+            };
+
+            并行搜索参数 p1;
+            std::string j1;
+            断言(!取错误(单条件, p1, j1), "跨度1：非法 SQL 失败");
+            断言(p1.m_SQL错误位置 == 29 && p1.m_SQL错误长度 == 7,
+                 "跨度1：未知列 Foo 位于 29，跨度覆盖整个 `Foo = 1`");
+            并行搜索参数 p2;
+            std::string j2;
+            断言(!取错误(多条件, p2, j2), "跨度2：非法 SQL 失败");
+            断言(p2.m_SQL错误位置 == 29 && p2.m_SQL错误长度 == 7,
+                 "跨度2：顶层 AND 前截断，跨度仍为 `Foo = 1`");
+            并行搜索参数 p3;
+            std::string j3;
+            断言(!取错误(引号标识, p3, j3), "跨度3：非法 SQL 失败");
+            断言(p3.m_SQL错误位置 == 29 &&
+                     p3.m_SQL错误长度 == static_cast<int>(引号标识.size() - 29),
+                 "跨度3：双引号标识符内的逗号不截断");
+            并行搜索参数 p4;
+            std::string j4;
+            断言(!取错误(E串, p4, j4), "跨度4：非法 SQL 失败");
+            断言(p4.m_SQL错误位置 == 29 && p4.m_SQL错误长度 == static_cast<int>(E串.size() - 29),
+                 "跨度4：E 字符串内 \\' 转义后的 AND 不截断");
+            并行搜索参数 p5;
+            std::string j5;
+            断言(!取错误(美元串, p5, j5), "跨度5：非法 SQL 失败");
+            断言(p5.m_SQL错误位置 == 29 &&
+                     p5.m_SQL错误长度 == static_cast<int>(美元串.size() - 29),
+                 "跨度5：美元引号串内的逗号与 AND 不截断");
+            并行搜索参数 p6;
+            std::string j6;
+            断言(!取错误(注释隔断, p6, j6), "跨度6：非法 SQL 失败");
+            断言(p6.m_SQL错误位置 == 29 && p6.m_SQL错误长度 == 7,
+                 "跨度6：注释后的顶层 AND 前截断且不含注释");
+            并行搜索参数 p7;
+            std::string j7;
+            断言(!取错误(尾注释, p7, j7), "跨度7：非法 SQL 失败");
+            断言(p7.m_SQL错误位置 == 29 && p7.m_SQL错误长度 == 7,
+                 "跨度7：尾部行注释不计入跨度");
+            并行搜索参数 p8;
+            std::string j8;
+            断言(!取错误(尾块注释, p8, j8), "跨度8：非法 SQL 失败");
+            断言(p8.m_SQL错误位置 == 29 && p8.m_SQL错误长度 == 7,
+                 "跨度8：尾部块注释不计入跨度");
+        }
+
         // 强制 SQL：带前导空白也按 SQL 执行；原版要求 SELECT 目标数量 >=1，
         // 所以必须给完整查询（裸 "SELECT" 会被拒绝）。
         初始化输入 强制 = 输入;
@@ -766,7 +845,8 @@ int main() {
         断言(结果.事件_搜索过程(1, "词", 0, 5) == -1, "对象无效恒 -1");
         结果.是否有效 = true;
 
-        // 搜索完成：交换进结果集 + SQL 空对象复位错误区间
+        // 搜索完成：交换进结果集；SQL 错误区间不随完成清空（避免吞掉本轮执行期错误），
+        // 由新一轮搜索入口的 SQL_复位错误() 复位。
         {
             const std::int32_t 本次 = 结果.m_用户输入.取本次搜索指纹();
             结果.SQL_设置错误信息("某错误");
@@ -784,8 +864,13 @@ int main() {
             断言(命中.empty(), "调用方数组被交换腾空");
             断言(!结果.是否正在搜索.load(), "完成后正在搜索复位");
             断言(完成丢弃 == 0, "指纹一致 → 未丢弃");
-            断言(结果.SQL_取错误位置() == -1 && 结果.SQL_取错误信息().empty(),
-                 "SQL 空对象 → 错误区间随清空复位");
+            断言(结果.SQL_取错误信息() == "某错误" && 结果.SQL_取错误位置() == 10 &&
+                     结果.SQL_取错误长度() == 5,
+                 "完成事件不清 SQL 错误区间（留给宿主读回）");
+            结果.SQL_复位错误();
+            断言(结果.SQL_取错误位置() == -1 && 结果.SQL_取错误长度() == 0 &&
+                     结果.SQL_取错误信息().empty(),
+                 "新一轮搜索入口复位 SQL 错误区间");
 
             // 被丢弃：指纹换代后旧批完成 → 不换入
             const std::int32_t 新指纹 = 结果.m_用户输入.写内容("新词", 搜索类型::通配符, "");
