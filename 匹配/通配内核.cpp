@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include "匹配掩码.h"
@@ -25,6 +26,13 @@ namespace {
 
 constexpr std::size_t 无效位 = static_cast<std::size_t>(-1);
 constexpr int 缩写栈深 = 16;
+
+// 星号回溯首字符跳跃的禁用掩码：任一位开启时，单个模式字符可能跨字节长度容错命中
+// （拼音首拼/全拼、全半角、简繁、同音别字、英文缩写），文本在该位置能否被吃下不再
+// 只取决于首字节相等，必须关掉跳跃让主循环逐字符试（移植 pcre2 10.47 的
+// PCRE2_OPTIM_START_OPTIMIZE 闸门口径：仅最左字面确定时才做 start-match 跳跃）。
+constexpr std::uint32_t 跳跃禁用掩码 = 掩码_全半角 | 掩码_简繁 | 掩码_拼音首字母 | 掩码_拼音全拼 |
+                                    掩码_同音别字 | 掩码_英文缩写 | 掩码_形近字保留;
 
 struct 码点 {
     std::uint32_t 值 = 0;
@@ -91,6 +99,18 @@ bool 通配核心(std::string_view 文本, std::string_view 模式, std::uint32_
 
     std::size_t 星号片数 = 0;
     bool 新段 = true;
+
+    // 星号回溯的首字符跳跃（移植 pcre2 10.47 bumpalong 首字符 memchr 跳跃：
+    // pcre2_match.c:7695-7735，双候选 memchr + memchr_found_first_cu2 位置缓存）。
+    // 启用条件（进入 '*' 分支时判定）：星号后紧跟的首个模式字符是普通字面字节，
+    // 且 跳跃禁用掩码 全关。此时无容错语义下文本能在此位置被吃下，当且仅当该位置首字节
+    // 等于字面字节（区分大小写）或属于其 ASCII 大小写折叠对（不区分大小写）；
+    // 其余位置的首字符比较必然失败并落回回溯中心，可整段 memchr 跳过。
+    bool 可跳跃 = false;
+    std::uint8_t 跳甲 = 0;  // 候选字节一：模式字面首字节
+    std::uint8_t 跳乙 = 0;  // 候选字节二：ASCII 字母的大小写折叠对；无第二候选时等于 跳甲
+    std::size_t 跳甲位置 = 无效位;  // 候选一在文本中的位置缓存（星号文只增不减，缓存可复用）
+    std::size_t 跳乙位置 = 无效位;  // 候选二在文本中的位置缓存
 
     // 当前文本区间的 [起, 止)；与上一片段紧邻且同属一段时合并，否则新开一段。
     const auto 记片段 = [&](std::size_t 起, std::size_t 止) {
@@ -190,6 +210,29 @@ bool 通配核心(std::string_view 文本, std::string_view 模式, std::uint32_
                 }
                 缩写栈顶 = 0;  // 新的 '*' 吞掉此前所有缩写分叉（旧源 :13678-13679）
                 缩写延续 = false;
+
+                // 判定本段星号回溯能否用首字符 memchr 跳跃（只在无容错掩码下成立）。
+                可跳跃 = false;
+                跳甲位置 = 无效位;
+                跳乙位置 = 无效位;
+                if (星号模 < 模式.size() && (掩码 & 跳跃禁用掩码) == 0) {
+                    const std::uint8_t 跳首 = static_cast<std::uint8_t>(模式[星号模]);
+                    const bool 是转义 = (掩码 & 掩码_反斜杠转义) != 0 && 跳首 == '\\';
+                    const bool 是问号 = (掩码 & 掩码_问号) != 0 && 跳首 == '?';
+                    if (跳首 != '*' && !是转义 && !是问号) {
+                        可跳跃 = true;
+                        跳甲 = 跳首;
+                        跳乙 = 跳首;
+                        if (!区分大小写) {
+                            if (跳首 >= 'A' && 跳首 <= 'Z') {
+                                跳乙 = static_cast<std::uint8_t>(跳首 + 32);
+                            } else if (跳首 >= 'a' && 跳首 <= 'z') {
+                                跳乙 = static_cast<std::uint8_t>(跳首 - 32);
+                            }
+                        }
+                    }
+                }
+
                 ++模位;
                 continue;
             }
@@ -300,6 +343,45 @@ bool 通配核心(std::string_view 文本, std::string_view 模式, std::uint32_
             // P2-39 / 匹配算法 星号回溯分支：换锚点时必须清掉英文连吃锚。
             缩写延续 = false;
             星号文 += UTF8长度(static_cast<std::uint8_t>(文本[星号文]));
+            if (可跳跃) {
+                // 从 星号文 起跳到下一个首字符候选位置（甲/乙取较小者）。
+                if (星号文 >= 文本.size()) {
+                    return false;  // 跳到文末无候选，等价于逐字符回溯耗尽
+                }
+                const char* const 基 = 文本.data();
+                const std::size_t 余 = 文本.size() - 星号文;
+                // 两个候选都缓存位置（移植 pcre2_match.c:7695-7735 的
+                // memchr_found_first_cu / memchr_found_first_cu2）：只向后搜，上次找到的位置
+                // （含「找不到=文末」）未落在 星号文 之前就直接复用，避免长文本 + 只存在一种
+                // 大小写时候选缺失的一方每轮回溯都扫到文末（O(n²)）。
+                if (跳甲位置 == 无效位 || 星号文 > 跳甲位置) {
+                    const char* const 得 =
+                        static_cast<const char*>(std::memchr(基 + 星号文, 跳甲, 余));
+                    跳甲位置 = (得 == nullptr) ? 文本.size()
+                                               : static_cast<std::size_t>(得 - 基);
+                }
+                const char* 甲 = (跳甲位置 < 文本.size()) ? (基 + 跳甲位置) : nullptr;
+                const char* 乙 = nullptr;
+                if (跳乙 != 跳甲) {
+                    if (跳乙位置 == 无效位 || 星号文 > 跳乙位置) {
+                        const char* const 得 =
+                            static_cast<const char*>(std::memchr(基 + 星号文, 跳乙, 余));
+                        跳乙位置 = (得 == nullptr) ? 文本.size()
+                                                   : static_cast<std::size_t>(得 - 基);
+                    }
+                    if (跳乙位置 < 文本.size()) {
+                        乙 = 基 + 跳乙位置;
+                    }
+                }
+                const char* 命中 = 甲;
+                if (乙 != nullptr && (命中 == nullptr || 乙 < 命中)) {
+                    命中 = 乙;
+                }
+                if (命中 == nullptr) {
+                    return false;  // 后面再无首字符候选，回溯不可能再命中
+                }
+                星号文 = static_cast<std::size_t>(命中 - 基);
+            }
             文位 = 星号文;
             模位 = 星号模;
             匹配字数 = 星号字数;
